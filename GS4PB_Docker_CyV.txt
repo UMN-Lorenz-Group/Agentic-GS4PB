@@ -1,0 +1,374 @@
+Run docker 
+
+docker run -it soygen2appdock /bin/bash 
+
+docker run -it gs4pbappdock /bin/bash 
+
+cd srv/shiny-server 
+mkdir www.
+mv GSPipeline.png ./www
+exit 
+
+docker ps -a
+
+docker commit 0f3bf3129a84 soygen2appdock1
+
+docker run -it soygen2appdock1 /bin/bash 
+
+docker run -it cyversevice/shiny-verse:latest /bin/bash
+
+
+####
+docker build -t soygen2appdock .
+docker run -p 3838:3838 soygen2appdock
+
+docker run -p 3838:3838 -v /home/mobaxterm/SoyGen2AppDock/InData:/srv/shiny-server/InData/ soygen2appdock
+
+### modified version not for use
+docker build -t soygen2appdock1 .
+docker run -p 3838:3838 soygen2appdock1
+
+
+docker images 
+docker image prune
+
+## 
+
+docker rmi imagename:tag
+
+## Rm all unused images
+
+docker image prune -a
+http://localhost:3838 
+docker rmi -f soygen2dock:latest
+
+from gitbash 
+
+docker run -p 3838:3838 soygen2dock
+winpty docker run -it -p 3838:3838 ivanvishnu/soygen2:tag
+
+docker tag soygen2appdock ivanvishnu/soygen2:tag
+docker push ivanvishnu/soygen2:tag
+docker pull ivanvishnu/soygen2  
+
+
+#### 07/01/2024
+
+cd ~/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/
+winpty docker build -t soygen2dock .
+
+winpty docker run -it -p 3838:3838 soygen2dock
+
+
+winpty docker tag soygen2dock ivanvishnu/soygen2:latest
+winpty docker push ivanvishnu/soygen2:latest
+winpty docker pull ivanvishnu/soygen2  
+
+######Port on vice
+
+For interactive containers like RStudio and JupyterLab, a conventional docker run execution will have the port set as -p 8888:8888 
+where the port number on the left side of the : is the external port, 
+and on the right the internal port. For VICE apps you need only be concerned about the external port number. 
+
+docker run -it soygen2appdock /bin/bash 
+docker pull cyversevice/shiny-verse:latest 
+
+
+#### 
+Troubleshoot app docker image problem:
+
+library(rJava)
+> .jinit()
+
+> .jcall("java/lang/System", "S", "getProperty", "java.runtime.name")
+# [1] "OpenJDK Runtime Environment"
+
+> .jcall("java/lang/System", "S", "getProperty", "java.runtime.version")
+[1] "11.0.19+7-post-Ubuntu-0ubuntu120.04.1"
+
+
+######### Docker Soygen2app issue
+##########################
+
+Hi, I'm creating a dockerized shiny app to be deployed on cyverse. 
+The shiny app reads a VCF file using readVCF function and also a function called 
+readGenotypeFileFromPath in a package called rTASSEL. rTASSEL depends on a package called rJava.
+Both rJava and rTASSEL load correctly inside the docker container in an interactive session. 
+All the r functions that depend on these packages also work fine. 
+
+However, when I load these files through the shiny interface, the process breaks down with an error: 
+ 
+ Warning: Error in .jfindClass: Java Exception <no description because toString() failed>jclassName(class, class.loader =
+ class.loader)new("jobjRef", jobj = <pointer: 0x5602e41d4c08>, jclass = "java/lang/Throwable")
+  236: stop
+  235: .jfindClass
+  234: jclassName
+  233: rJava::J 
+  
+  ChatGPT suggested that there is a problem in the communication between r and Java in rJAVA package.
+  I tried the suggested solutions, but the problem remains unresolved.   
+ JAVA_HOME & JRE Path and LD_LIBRARY_PATH are all set correctly. I don't get this errror while running outside 
+ docker. 
+ 
+ One possible problem is that the path of the input file is not being read correctly by rJAVA inside docker. 
+ I also tried the -v option in docker run to bind 
+ a directory to an internal one. It still didn't work. Please let me know if there is any solution to this problem. 
+ 
+ 
+#################################
+
+## 07/01/2024 
+
+http://localhost:3838 
+
+## from gitbash 
+winpty docker run -it -p 3838:3838 ivanvishnu/soygen2:tag
+
+docker pull ivanvishnu/soygen2:latest  
+docker tag soygen2appdock ivanvishnu/soygen2:tag
+docker push ivanvishnu/soygen2:tag
+
+winpty docker pull ivanvishnu/soygen2:tag 
+winpty docker run -it ivanvishnu/soygen2:tag
+
+winpty docker run -it soygen2appdock /bin/bash
+
+
+####
+
+Listening on http://127.0.0.1:36761
+log4j:WARN No appenders could be found for logger (net.maizegenetics.plugindef.AbstractPlugin).
+log4j:WARN Please initialize the log4j system properly.
+Error in .jcall("java/lang/Class", "Ljava/lang/Class;", "forName", cl,  :
+  RcallMethod: cannot determine object class
+Warning: Error in <Anonymous>: error in evaluating the argument 'x' in selecting a method for function 'ncol': Java Exception <no description because toString() failed>jcla
+ssName(class, class.loader = class.loader)new("jobjRef", jobj = <pointer: 0x564798047740>, jclass = "java/lang/Throwable")
+  1: runApp
+
+*** '/var/log/shiny-server//shiny-server-shiny-20240705-045929-36761.log' has been deleted ***
+
+
+#### 08/16/2024
+
+cd ~/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/
+
+winpty docker build -t soygen2dock .
+winpty docker run -it -p 3838:3838 soygen2dock:latest
+winpty docker run -it soygen2dock bash 
+
+R
+renv::restore()
+###
+## Terra package failed gdal-config not found 
+sudo apt-get update
+sudo apt-get install gdal-bin libgdal-dev
+
+gdal-config --version
+#3.4.1
+renv::install("terra")
+
+
+### install.packages("devtools")
+
+sudo apt-get install libharfbuzz-dev libfribidi-dev  
+
+### install.package("rJava")
+
+sudo apt-get install libbz2-dev
+
+renv::install("rJava")
+
+docker ps
+
+winpty docker run -it soygen2dock bash 
+winpty docker run -it --name SG2ContainerV2 soygen2dock bash
+
+docker commit SG2ContainerV2 soygen2dock:latest
+
+docker commit SG2ContainerV3 soygen2dock:latest
+
+## Docker 
+docker cp  container_name_or_id:/path/in/container
+docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/bWGR_2.2.9.tar.gz SG2ContainerV3/srv/shiny-server/App
+docker rm SG2ContainerV3 
+
+## 
+
+docker run -it --name SG2ContainerV3 soygen2dock bash
+
+### Save and load 
+
+docker save -o soygen2dockV3.tar soygen2dock:latest
+docker load -i soygen2dockV3.tar
+#### 
+
+sudo apt-get install gfortran
+sudo apt-get install libgfortran3
+
+
+
+
+sudo fallocate -l 1.5G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+
+
+
+sudo apt-get install -y software-properties-common
+sudo add-apt-repository ppa:ubuntu-toolchain-r/test
+sudo apt-get update
+sudo apt-get install -y gcc-11 g++-11
+
+
+############
+#Installing bWGR into the renv Project library from one dir above fixed the installation problem
+### G++ g++ (GCC) 11.3.0. 
+
+install.packages("bWGR",lib="/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu")
+renv::status()
+
+###
+
+winpty docker run -it --name SG2ContainerV3Udtd soygen2dock:latest bash
+R -e "shiny::runApp('/srv/shiny-server/App')"
+R -e "shiny::runApp('/srv/shiny-server/App', host = '0.0.0.0', port = 3838)"
+
+docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/AlphaPlantImpute2/alphaplantimpute2-1.5.3-py3-none-any.whl  SG2ContainerV3Udtd:/srv/shiny-server/
+
+### Commit the Run shiny app command to docker without rebuilding it 
+### 
+
+docker commit --change='CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\", port = 3838)"]' SG2ContainerV3Up soygen2dock:updated
+
+winpty docker run -it --name SG2ContainerV3Up soygen2dock:latest bash
+winpty docker run -it -p 3838:3838 soygen2dock:updated
+
+docker commit SG2ContainerV3Udtd soygen2dock:latest
+
+####
+
+docker tag soygen2dock:updated ivanvishnu/soygen2:updated
+docker push ivanvishnu/soygen2:updated
+
+###
+
+docker pull ivanvishnu/soygen2:updated
+winpty docker run -d -p 3838:3838 ivanvishnu/soygen2:updated
+
+
+
+### 10/02/2024
+
+docker rm SG2ContainerV3Up 
+winpty docker run -it --name SG2ContainerV3Up soygen2dock:updated bash
+docker cp /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/App/app.R SG2ContainerV3Up:/srv/shiny-server/App/
+docker cp /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/App/GS_Pipeline_Jan_2022_FnsApp.R SG2ContainerV3Up:/srv/shiny-server/App/
+docker commit --change='CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\", port = 3838)"]' SG2ContainerV3Up soygen2dock:UpV3
+docker commit SG2ContainerV3Up soygen2dock:UpV3
+winpty docker run -it -p 3838:3838 soygen2dock:UpV3 
+
+
+docker tag soygen2dock:UpV3 ivanvishnu/soygen2:updated
+docker push ivanvishnu/soygen2:updated
+
+
+### 10/16/2024
+
+
+docker rm SG2ContainerV3Up 
+winpty docker run -it --name SG2ContainerV3Up soygen2dock:UpV3 bash
+docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/App/app.R SG2ContainerV3Up:/srv/shiny-server/App/
+docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/App/GS_Pipeline_Jan_2022_FnsApp.R SG2ContainerV3Up:/srv/shiny-server/App/
+
+### docker cp used for both files and folders
+docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/App/www/ SG2ContainerV3Up:/srv/shiny-server/App/
+
+docker cp /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/App/www/GSPipeline.png SG2ContainerV3Up:/srv/shiny-server/App/www/
+
+
+docker commit --change='CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\", port = 3838)"]' SG2ContainerV3Up soygen2dock:UpV3
+docker commit SG2ContainerV3Up soygen2dock:UpV3
+winpty docker run -it -p 3838:3838 soygen2dock:UpV3 
+
+
+
+docker tag soygen2dock:UpV3 ivanvishnu/soygen2:updated
+docker push ivanvishnu/soygen2:updated
+
+winpty docker exec -it SG2ContainerV3Up /bin/bash
+
+winpty docker exec SG2ContainerV3Up ls -l  /srv/shiny-server/App/www/GSPipeline.png
+winpty docker exec SG2ContainerV3Up rm /srv/shiny-server/App/www/GSPipeline.png
+
+winpty docker cp /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/App/www/GSPipeline.png SG2ContainerV3Up:/srv/shiny-server/App/www/
+
+
+### cyversevice  /shiny-geospatial apps
+docker pull cyversevice/shiny-geospatial:latest
+docker run -it --rm -d -p 3838:3838 cyversevice/shiny-geospatial:latest 
+
+docker pull cyversevice/shiny-verse:latest 
+winpty docker run -it -p 3838:3838 cyversevice/shiny-verse:latest 
+
+winpty docker run -it --name cyVshiny cyversevice/shiny-verse:latest bash 
+
+
+### gs4pb docker image update 
+
+docker rm GS4PB2ContainerV3Up 
+
+docker pull ivanvishnu/gs4pb:updated 
+winpty docker run -it --name GS4PB2ContainerV3Up ivanvishnu/gs4pb:updated bash
+
+docker commit --change='ENV HOME=/root' GS4PB2ContainerV3Up gs4pbdock:UpV
+
+docker commit --change='CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\",port = 3838)"]' GS4PB2ContainerV3Up gs4pbdock:UpV
+docker commit GS4PB2ContainerV3Up gs4pbdock:UpV
+
+
+docker run -v /mnt/c/Users/ivanv/Desktop:/root/Desktop -it gs4pbdock:UpV
+
+winpty docker run -v $HOME/Desktop/:/root -it -p 3838:3838 gs4pbdock:UpV
+
+winpty docker run -it gs4pbdock:UpV /bin/bash
+
+winpty docker run -it -p 3838:3838 ivanvishnu/gs4pb:updated 
+
+winpty docker run --mount type=bind,source=$HOME/Downloads/,target=/root/Results -it -p 3838:3838 gs4pbdock:UpV
+### mount breaks the package symlink in cache and causes failure of renv load
+
+
+##
+docker cp lucid_goodall:/root/Results/ $HOME/Downloads/
+
+
+### Update select output directory for Cyverse version mount volume "/data-store/" 
+
+### Update app.R file in container GS4PB Cyverse version 
+
+docker rm GS4PBContainerCyVUp
+ 
+docker pull ivanvishnu/gs4pbcyv:updated 
+
+winpty docker run -it --name GS4PBContainerCyVUp ivanvishnu/gs4pbcyv:updated bash
+
+### Update app.R in App/ folder
+
+docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/GS4PBAppDockCyV/App/app.R GS4PBContainerCyVUp:/srv/shiny-server/App/
+docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/GS4PBAppDockCyV/App/GS_Pipeline_Jan_2022_FnsApp.R GS4PBContainerCyVUp:/srv/shiny-server/App/
+
+
+docker commit GS4PBContainerCyVUp gs4pbdockcyv:UpV
+docker commit --change='CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\",port = 3838)"]' GS4PBContainerCyVUp gs4pbdockcyv:UpV
+
+docker tag gs4pbdockcyv:UpV ivanvishnu/gs4pbcyv:updated
+docker push ivanvishnu/gs4pbcyv:updated 
+
+docker tag gs4pbdockcyv:UpV ivanvishnu/gs4pb:updated
+docker push ivanvishnu/gs4pb:updated 
+
+winpty docker run -it --name GS4PB2ContainerV3Up gs4pbdock:UpV bash
+winpty docker run --mount type=bind,source=$HOME/Downloads/,target=/root/Results -it -p 3838:3838 gs4pbdockcyv:UpV
+
+
