@@ -151,10 +151,13 @@ ui <- dashboardPage(skin="black",
         fluidRow(
           box(width = 6, title = "Load Genotypic Data", solidHeader = TRUE, status = "primary",
               fileInput("infileVCF", "Upload Genotypic Data (VCF Format)", accept = ".vcf"),
-              verbatimTextOutput("messageGenoStats")
+              tags$br(),
+              verbatimTextOutput("messageGenoStats"),
+              tags$br(),
           ),
           box(width = 6, title = "Load Target Info", solidHeader = TRUE, status = "primary",
               fileInput("infileTargetTable", "Upload Target Line IDs (CSV)", accept = ".csv"),
+              selectInput(inputId="TargetIDCol","Select Target ID Col",choices=NULL,multiple=FALSE),
               verbatimTextOutput("messageTargetStats")
           ),
         )    
@@ -182,6 +185,7 @@ ui <- dashboardPage(skin="black",
           
               box(width=6,title= tags$strong(tags$h4("Filter Genotype Table Taxa")),solidHeader=TRUE,status="primary",
                  numericInput(inputId="minNotMissing","Minimum Not Missing (TASSEL)",value = 0.9,min =0.5, max=1),
+                 tags$br(),
                  tags$br(),
                  tags$br(),
                  actionButton(inputId="FilterTaxa","Filter Genotype Table Taxa"),
@@ -969,7 +973,10 @@ ui <- dashboardPage(skin="black",
 		           tags$br(),
 		           tags$br(),
 		           
-		           fluidRow(column(width = 6,verbatimTextOutput("messageSTGPRun"))),
+		           fluidRow(
+		             box(width=12,title="",solidHeader = TRUE,status="info",collapsible=TRUE,
+		               verbatimTextOutput("messageSTGPRun")
+		            )),
 		           
 		           tags$br(),
 		           
@@ -990,11 +997,13 @@ ui <- dashboardPage(skin="black",
 		           ),
 		           tags$br(),
 		           
-		           plotlyOutput("plots", height = "400px", width = "100%"),
+		          
+		           
 		           #uiOutput("scatter")
 		           
 		           fluidRow(
 		            box(width=12,title="Plot ST GP",solidHeader = F,status="info",
+		                plotlyOutput("plots", height = "400px", width = "100%"),  
 		             lapply(1:10, function(i) {
 		               plotlyOutput(outputId = paste0("plot", i), height = "400px", width = "100%")
 		             })
@@ -1326,15 +1335,8 @@ server <- function(input,output,session){
   
   observeEvent(input$infileTargetTable,{updateSelectInput(inputId="TargetIDCol",choices=colnames(TargetTab()))})
   
-  #TargtIDCol <- reactive(input$TargetIDCol)
-  # TargetIDs <- eventReactive(input$infileTargetTable,{
-                  # as.character(TargetTab()[,TargtIDCol()])
-               # })
-			   
-  # observeEvent(input$infileTargetTable,{
-  #   TargtIDCol <- reactive(input$TargetIDCol)
-  #   TargetIDs(as.character(TargetTab()[,TargtIDCol()]))
-  # })
+  
+### TargetID Col 
   
   TargetIDCol <- reactive({
     req(input$TargetIDCol)
@@ -2395,8 +2397,6 @@ output$messageGenoFilt1 <- renderText({
   observeEvent(input$MergeGP,{ 
        
     print("mergeIn")
-    
-    #browser()
     if(!is.null(dim(GenoPre()))){
      t_Geno <- reactive(GenoPre())
     }else{t_Geno <-reactive(NULL)}
@@ -4582,7 +4582,7 @@ output$emCVRME <- renderTable({
     # browser()
     
     output$plots <- renderPlotly({  # Use renderPlotly for plotly plots
-      if(nSelTraits() == 1 && STGPOut() == "Target"){
+      if(nSelTraits() == 1 && STGPOut() == "Target" && !is.null(gpOutputListST()[[2]])){
         indX <- grep("Predicted Value", colnames(gpOutputListST()[[2]]))
         indY <- grep("Reliability", colnames(gpOutputListST()[[2]]))
 
