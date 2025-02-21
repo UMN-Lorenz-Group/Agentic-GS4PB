@@ -24,16 +24,29 @@ library(DT)
 
 
 # Custom CSS to make primary box black
+
 custom_css <- tags$style(HTML("
-  .box.box-primary {
+   
+   /* Center-align box titles */
+   .box.box-primary .box-header h3 {
+        text-align: center;
+        font-weight: bold;
+        width: 100%;
+   }
+  
+   .box.box-primary {
     border-top-color: black !important;
-  }
+   }
+   
   .box.box-primary > .box-header {
     background-color: black !important;
     color: white !important;
+    border-bottom: 2px solid #4CAF50;
   }
-"))
+  
+")) 
 
+###
 
 ui <- dashboardPage(skin="black",
   dashboardHeader(title = "GS4PB App"),
@@ -77,18 +90,14 @@ ui <- dashboardPage(skin="black",
       tabItem(
         tabName = "home",
         fluidRow(
-          column(12, align = "center", tags$h3(tags$strong("GS4PB App")))),
-        fluidRow(
-          column(12, align = "center", tags$h4(tags$strong("Genomic Selection For Plant Breeding Applications")))
-        ), 
-  
-		    fluidRow(
-		      box(width = 12, title = "", solidHeader = TRUE, status = "primary",
-          column(12),align="left",tags$h5("The GS4PB App implements a genomic selection pipeline. 
+          column(12, align = "center", tags$h2(tags$strong("GS4PB App")))),
+        
+  	    fluidRow(
+		      box(width = 12, title = tags$strong("Genomic Selection For Plant Breeding Applications"), solidHeader = TRUE, status = "primary",
+          tags$h4("The GS4PB App implements a genomic selection pipeline. 
                         The GS pipeline involves steps starting from data management to making selection decisions based on genome estimated breeding values.The steps 
                         in the pipeline are depicted in the schematic below.")
         )),
-        tags$br(),
         tags$br(),
         fluidRow(
 					   box(width = 12, title = "", solidHeader = TRUE, status = "primary",
@@ -126,12 +135,12 @@ ui <- dashboardPage(skin="black",
           column(8,
          
            box(width = 12, title = "GS Pipeline Instructions", solidHeader = TRUE, status = "primary",
-            tags$h5("The GS pipeline involves steps ranging from genotypic and phenotypic data processing, merging geno and pheno data, optimizing training populations, 
+            tags$h4("The GS pipeline involves steps ranging from genotypic and phenotypic data processing, merging geno and pheno data, optimizing training populations, 
                     cross-validation of genomic prediction models, and genomic prediction."),
             tags$img(src="GSPipelineInstructions.png", 
                      class = "img-fluid",  # Bootstrap class for responsive images
                      style = "max-width: 100%; height: auto;")
-                     #width="650", height="400")
+                     
            )
           )
         )
@@ -141,10 +150,10 @@ ui <- dashboardPage(skin="black",
         tabName = "loadGeno",
         fluidRow(
           box(width=12,title="Load Training and Target Data",solidHeader = TRUE,status="primary",
-          tags$h5(tags$strong("Upload genotypic data in VCF file format. Genotypic data could include the training and target data in the same file 
+          tags$h4("Upload genotypic data in VCF file format. Genotypic data could include the training and target data in the same file 
                               or just the training data alone.If your data includes a target population, please upload the line IDs of target population in the right panel. 
                               If not leave it blank. Once you upload the target line IDs in csv format, 
-                              select tehe column containing the target IDs"))
+                              select tehe column containing the target IDs")
           )
         ),
         tags$br(),
@@ -167,11 +176,11 @@ ui <- dashboardPage(skin="black",
         tabName = "filterGeno",
         fluidRow(
           box(width=12,title="Filter Genotypic Data",solidHeader = TRUE,status="primary",
-               "Filter sites (markers) and taxa (lines) in genotype table using rTASSEL (Monier et al. 2021), if you uploaded a raw genotype file or a QC genotype file that requires filtering. For example, it is common to 
+               tags$h4("Filter sites (markers) and taxa (lines) in genotype table using rTASSEL (Monier et al. 2021), if you uploaded a raw genotype file or a QC genotype file that requires filtering. For example, it is common to 
                     set minimum number of sites that are not missing to 80% of the lines in the input genotype data and set the MAF threshold to 0.02/0.05. 
-                    If you uploaded a QC genotype file, you can choose to skip this step"
+                    If you uploaded a QC genotype file, you can choose to skip this step")
              )
-         ),
+        ),
         tags$br(),
        
         fluidRow(
@@ -191,7 +200,7 @@ ui <- dashboardPage(skin="black",
                  actionButton(inputId="FilterTaxa","Filter Genotype Table Taxa"),
                  checkboxInput("setGenoFilt2Tas", "Use Filtered Genotypes From Filter Taxa For Next Steps", TRUE)
             )
-          ),
+        ),
      
         box(width=6,title="Filtered Geno Sites",solidHeader = TRUE,status = "info",
          tags$h6(verbatimTextOutput("messageGenoFilt1"))
@@ -253,26 +262,21 @@ ui <- dashboardPage(skin="black",
           column(8, 
                      conditionalPanel(condition = "input.imputeMet == 'LDKNNI' || input.imputeMet == 'Numeric'",
                                       
-                                      box(title = "Impute Genotype Table",width = 12,solidHeader = TRUE,status="primary",      
-                                      tags$br(),
-                                      tags$br(),
-                                      fluidRow(
-                                        column(width=10,tags$h5(
+                                    box(width = 12,title = "Impute Genotype Table",solidHeader = TRUE,status="primary",      
+                                     tags$h4(
                                           "Impute missing genotype scores using rTASSEL (Monier et al. 2021), if you uploaded a raw genotype file or a QC genotype file with missing scores. 
                                            Available options include numeric imputation and imputation using LD-K-Nearest Neighbors method are availble. 
                                            For LD-KNN imputation set parameters l and K (Money et al. 2015). l corresponds to the number of high LD sites  
-                                           and k corresponds to the number of neighboring samples that are used to impute scores."))
-                                      ),
-                                      
-                                      tags$br(),
-                                      tags$br(),
+                                           and k corresponds to the number of neighboring samples that are used to impute scores.")
                                     ),
                                       
-                                      fluidRow(
-                                         box(width=12,title="",solidHeader=TRUE,status="info",
-                                           tags$h6(verbatimTextOutput("messageImpGeno1")))),
-                                      tags$br(),
-                                      tags$br(),
+                                   
+                                    tags$br(),
+                                    box(width=12,title="",solidHeader=TRUE,status="info",
+                                           tags$h6(verbatimTextOutput("messageImpGeno1"))
+                                    ),
+                                    tags$br(),
+                                    
                      ),
                      conditionalPanel(condition = "input.imputeMet == 'AlphaPlantImpute'",
                                       uiOutput("APIUI"),
@@ -302,21 +306,37 @@ ui <- dashboardPage(skin="black",
 		                             br(),
 		                             tags$br(),
 		                    )
-		          )),
+		           )
+		          ),
               column(8,
 		           box(
 		            title = "Phenotypic Data Processing", width = 12, solidHeader = TRUE, status = "primary",
-		            p("Load phenotypic data and select traits for cross-validation and genomic prediction. Check the box to load data from multi-environmental trials."),
+		            tags$h4("Load phenotypic data and select traits for cross-validation and genomic prediction. Check the box to load data from multi-environmental trials."),
 		            tags$br(),
 		            conditionalPanel(condition = "input.chkPhenoME == false",
+		                tags$head(
+		                  tags$style(HTML("
+                             .info-button {
+                             font-size: 10px;         /* Smaller font size for superscript effect */
+                             margin-left: 5px;        /* Space from the text */
+                             padding: 2px 5px;        /* Adjust button size */
+                            vertical-align: super;   /* Align as superscript */
+                            }
+                    "))),
+		                
 		                fluidRow(
 		                    box(
-		                        fluidRow(fileInput("infileBLUEsSE", "Choose Phenotype File (CSV)", accept = ".csv"),
-		                         actionButton("iPh", "i")),
-		                         checkboxInput("header", "Header", TRUE),
-		                         tags$br(),
-		                         verbatimTextOutput("messagePhSE")
-		                    ),
+		                      fluidRow(
+		                        tags$label("Choose Phenotype File (CSV)"),
+		                        actionButton("iPh", "i", class = "info-button"),  # Small "i" as superscript
+		                        fileInput("infileBLUEsSE", label = NULL, accept = ".csv")
+		                      ),
+		                      checkboxInput("header", "Header", TRUE),
+		                      tags$br(),
+		                      verbatimTextOutput("messagePhSE")
+		                    ), 
+		                        # fluidRow(fileInput("infileBLUEsSE", "Choose Phenotype File (CSV)", accept = ".csv"),
+		                        #  actionButton("iPh", "i")),
 		                    box(
 		                       selectInput("trait", "Choose One or More Traits", choices = NULL, multiple = TRUE),
 		                       tags$br(),
@@ -327,31 +347,46 @@ ui <- dashboardPage(skin="black",
 		            ),
 		            conditionalPanel(condition="input.chkPhenoME == true",
 		                   tags$br(),
+		                   
+		                   tags$head(
+		                     tags$style(HTML("
+                             .info-button {
+                              font-size: 10px;         /* Smaller font size for superscript effect */
+                              margin-left: 5px;        /* Space from the text */
+                              padding: 2px 5px;        /* Adjust button size */
+                              vertical-align: super;   /* Align as superscript */
+                             }
+                        "))
+		                   ),
 		                   fluidRow(
-		                     column(8,
-		                     box(width = 12,title = "Phenotypic Data", 
-		                      fluidRow(
-		                        fileInput("infileBLUEsME", "Choose Phenotype File (CSV)", accept = ".csv"),
-		                        actionButton("iPhME", "i")),
+		                     box(width = 6,title = "Phenotypic Data", 
+		                     fluidRow(
+		                           tags$label("Choose Phenotype File (CSV)"),
+		                           actionButton("iPhME", "i", class = "info-button"),  # Small "i" as superscript
+		                           fileInput("infileBLUEsME", label = NULL, accept = ".csv")
+		                      ),
 		                      checkboxInput("headerME", "Header", TRUE),
 		                      tags$br(),
 		                      verbatimTextOutput("messagePhME")
-		                     )),
-		                     column(10,
-		                     box(width=12,title="Select trait(s)",
+		                     ),
+		                      
+		                      # fileInput("infileBLUEsME", "Choose Phenotype File (CSV)", accept = ".csv"),
+		                      # actionButton("iPhME", "i"),
+		                     box(width=6,title="Select trait(s)",
 		                      selectInput(inputId="traitME","Choose One or More Traits",choices=NULL,multiple=TRUE),
 		                      tags$br(),
 		                      tags$br(),
+		                      tags$br(),
+		                      tags$br(),
 		                      verbatimTextOutput("messageTrtME")
-		                     ))
+		                     )
 		                    )
-		                  )        
+		                )
+		              )        
 		            )
-              )
-            )
-	  ),
-    
-
+          )
+     ),
+ 
     tabItem(
       tabName = "geno_pheno_merge",
         fluidRow(
@@ -377,121 +412,76 @@ ui <- dashboardPage(skin="black",
            ),
           
            column(8, 
+                conditionalPanel(condition="input.chkPhenoME == false",
                   box(title = "Merge Genotypic and Phenotypic Data", width = 12,solidHeader = TRUE, status = "primary",
-                      tags$br(),
-                      conditionalPanel(condition="input.chkPhenoME == false",
-                                       
-                                       tags$br(),
-                                       fluidRow(
-                                         column(width=10, tags$p("Merge genotypic and phenotypic data tables and check if the merge is successful. A successful merge is contingent on proper match of Line IDs. 
-                              LineIDs with no matching IDs in either of the tables are printed in the message box.") 
-                                         )),
-                                       
-                                       fluidRow(
-                                         column(1),column(width = 4,tags$h5(tags$strong("Geno Data in Merged Table"))),
-                                         column(6),column(width = 4, tags$h5(tags$strong("Pheno Data in Merged Table")))
-                                       ),
-                                       
-                                       tags$br(),
-                                      
-                                       fluidRow(
-                                         column(width = 5,verbatimTextOutput("messageMergedGeno")),column(6),column(7),column(width=5, verbatimTextOutput("messageMergeTrtSE")),
+                     
+                     tags$h4("Merge genotypic and phenotypic data tables and check if the merge is successful. A successful merge is contingent on proper match of Line IDs. 
+                              LineIDs with no matching IDs in either of the tables are printed in the message box."),
+                      
+                     tags$br(), 
+                     fluidRow(
+                      box(width=6,title=tags$h5(tags$strong("Geno Data in Merged Table")),solidHeader=T,status="primary",
+                                verbatimTextOutput("messageMergedGeno")
+                          ),
                                          
+                      box(width=6,title=tags$h5(tags$strong("Pheno Data in Merged Table")),solidHeader=T,status="primary",
+                                          verbatimTextOutput("messageMergeTrtSE")
+                      )
+                     ),                   
+                  
+                  tags$br(),
+                              
+                  tags$head(
+                            tags$style(HTML("
+                                #MssgMergedData {
+                                color: red;
+                                }")
+                             )
+                  ),
+                        
+                  fluidRow(
+                       tags$h5(tags$strong(textOutput("MssgMergedData")))
+                      )
+                  )
+                 ),
+                  
+                 conditionalPanel(condition="input.chkPhenoME == true",
+                                       
+                          box(width=12,title="Merge Geno and Multi-environmental Pheno Data",solidHeader = T,status="primary",
+                                           tags$h4("Merge genotypic and phenotypic data tables and check if the merge is successful. A successful merge is contingent on proper match of Line IDs. 
+                                            LineIDs with no matching IDs in either of the tables are printed in the message box."),
+                                   
+                            fluidRow(
+                                       box(width=6, title=tags$h5(tags$strong("Geno Data in Merged Table")),solidHeader=T,status="info",
+                                            verbatimTextOutput("messageMergedGenoME") 
                                        ),
+                                       box(width=6,title= tags$h5(tags$strong("Pheno Data in Merged Table")),solidHeader=T,status="info",
+                                            verbatimTextOutput("messageMergeTrtME")
+                                       )
+                            ),
                                        
-                                       tags$br(),
+                            tags$br(),
                                        
-                                       # fluidRow(
-                                       #   column(width = 4), column(6),column(width=4, verbatimTextOutput("ReadResult"))),
-                                       # 
-                                       
-                                       tags$br(),
-                                       
-                                       tags$head(
-                                         tags$style(HTML("
-                                        #MssgMergedData {
-                                         color: red;
-                                        }")
-                                         )
-                                       ),
-                                       fluidRow(
-                                         column(2),column(width=8,tags$h5(tags$strong(textOutput("MssgMergedData"))))),
-                                       
-                                       tags$br(),
-                                       tags$br(),
-                      ),
-                      conditionalPanel(condition="input.chkPhenoME == true",
-                                       
-                                       tags$br(),
-                                       fluidRow(
-                                         column(width=10, tags$p("Merge genotypic and phenotypic data tables and check if the merge is successful. A successful merge is contingent on proper match of Line IDs. 
-                                        LineIDs with no matching IDs in either of the tables are printed in the message box.") 
-                                         )),
-                                       
-                                       fluidRow(
-                                         column(1),column(width = 4,tags$h5(tags$strong("Geno Data in Merged Table"))),
-                                         column(6),column(width = 4, tags$h5(tags$strong("Pheno Data in Merged Table")))
-                                       ),
-                                       
-                                       tags$br(),
-                                       # tags$head(
-                                       #   tags$style(HTML("
-                                       #    #messageMergedGenoME{
-                                       # 
-                                       #              /*max-height: 1200px; Set maximum height */
-                                       #              overflow-y: scroll; /* Enable vertical scrolling */
-                                       #              overflow-x: scroll;  /*Hide horizontal scrolling */
-                                       #              overflow-wrap: anywhere; /* Ensure long words do not cause horizontal scrolling */
-                                       #              width: 350px;
-                                       #              /*max-width: 100%; */
-                                       #              padding: 6px 12px;
-                                       #              height: 150px;
-                                       #            }
-                                       #          "))
-                                       # ),
-                                       
-                                       # tags$head(
-                                       #   tags$style(HTML("
-                                       #    #messageMergeTrtME{
-                                       # 
-                                       #        /*max-height: 1200px; Set maximum height */
-                                       #        overflow-y: scroll; /* Enable vertical scrolling */
-                                       #        overflow-x: scroll;  /*Hide horizontal scrolling */
-                                       #        overflow-wrap: anywhere; /* Ensure long words do not cause horizontal scrolling */
-                                       #        width: 350px;
-                                       #        /*max-width: 100%; */
-                                       #        padding: 6px 12px;
-                                       #        height: 150px;
-                                       #       }
-                                       #      "))
-                                       # ),
-                                       tags$br(),
-                                       
-                                       fluidRow(
-                                         column(width = 5,verbatimTextOutput("messageMergedGenoME")),column(6),column(7),column(width=5, verbatimTextOutput("messageMergeTrtME")),
-                                         
-                                       ),
-                                       tags$br(),
-                                       
-                                       tags$head(
+                            tags$head(
                                          tags$style(HTML("
                                               #MssgTrait {
                                                color: red;
                                               }")
                                          )
-                                       ), 
-                                       
-                                      conditionalPanel(condition="input.traitME == 'NULL'",
+                                      ), 
+                           ),
+                          
+                          conditionalPanel(condition="input.traitME == 'NULL'",
                                                         fluidRow(
-                                                          column(1),column(width=8,tags$h5(tags$strong(textOutput("MssgTrait"))))),
-                                      ),
-                                      box(width=12,title="Distribution of Phenotypic Values",solidHeader=TRUE, status = "info",
+                                                          column(1),column(width=6,tags$h5(tags$strong(textOutput("MssgTrait"))))),
+                          ),
+                                      
+                          box(width=12,title="Distribution of Phenotypic Values",solidHeader=TRUE, status = "primary",
                                          uiOutput("LocDistributionME")
-                                      )
-                      )
-                  )
-           )
-        )
+                          )
+                     )
+              )
+       )
       ),
       
       tabItem(
@@ -510,7 +500,7 @@ ui <- dashboardPage(skin="black",
       
        column(8,
            box(width=12,title= tags$strong(tags$h4("Enviromics Data Collection and Processing")),solidHeader=TRUE,status="primary",
-            tags$p("Extract weather data from NASA POWER database to explore weather patterns and estimate environmental relationship.
+            tags$h4("Extract weather data from NASA POWER database to explore weather patterns and estimate environmental relationship.
                                             The user needs to upload the co-ordinates file with the following columns 'Location','Country','Lat','Long','OtherLocName','LocName'. 
                                             The 'OtherLocName' and 'LocName' columns could contain abbreviations of location names.") 
            ),
@@ -532,11 +522,11 @@ ui <- dashboardPage(skin="black",
                  )
                )
              )
-        )
+         )
        )
       ),
 		
-		  tabItem( 
+		  tabItem(
 		    tabName="EnvK",title = "Enviromental Relationship", solidHeader = TRUE, status = "primary",
 		    
 		    fluidRow( 
@@ -558,7 +548,7 @@ ui <- dashboardPage(skin="black",
 		      column(8, 
 		            box(width=12,title="Estimate Environmental Relationship",solidHeader=TRUE,status="primary",
 		                
-		               tags$p("Using the extracted weather data from NASA POWER database, estimate environmental relationship matrix using the kernel 
+		               tags$h4("Using the extracted weather data from NASA POWER database, estimate environmental relationship matrix using the kernel 
                                             method. The user needs to select the weather covariates and decide whether to use processed weather variables or not. The user also needs to set the kernel 
                                             for estimating environmental relationship.") 
 		              ),
@@ -584,17 +574,15 @@ ui <- dashboardPage(skin="black",
         tabName = "optimize_training",
          fluidRow(
               column(4,
-                     box(width = 12, title = "Optimize TP Parameters", solidHeader = TRUE, status = "primary",
+                  box(width = 12, title = "Optimize TP Parameters", solidHeader = TRUE, status = "primary",
                   
                   numericInput(inputId="noCandidates","Candidate Population Size",value = 0,min =0, max=0),
-                  tags$br(),
                   numericInput(inputId="noToSelect","Training Population Size",value =0,min =0, max=0),
-                  tags$br(),
                   selectInput(inputId="optCriteria","Select Optimization Criteria",choices=c("PEVMEAN2","PEVMAX2","CDMEAN2","CDMAX2","DOpt","AOpt","EOpt"),multiple=TRUE,selected="PEVMEAN2"),
                   tags$br(),
                   actionButton(inputId="Optimize","Optimize Training Population"),
                   tags$br(),
-                  tags$br(),
+                 
                   downloadButton("ExportOptTS", "Export Optimal Training Population"),
                   tags$br(),
                   tags$br(),
@@ -625,19 +613,17 @@ ui <- dashboardPage(skin="black",
                  
             box(width = 12, title = "Optimize Training Population using 'STPGA'", solidHeader = TRUE, status = "primary",
       
-                      fluidRow(
-                        
-                        column(width=10, tags$p("A training population for genomic prediction is selected by optimizing an objective function using a genetic algorithm.
+                   tags$h4("A training population for genomic prediction is selected by optimizing an objective function using a genetic algorithm.
                               The optimization method uses the 'GenAlgForSubsetSelection' function implemented in the 'STPGA' R package (Akdemir 2017).
-                              In this implementation, the parameters for the genetic algorithm are set to default values.") 
-                        )),
+                              In this implementation, the parameters for the genetic algorithm are set to default values."
+                          ), 
+                    
                       tags$br(),
                       tags$br(),
-                      fluidRow(
-                        
-                        column(width=10, tags$p("The user needs to set the candidate and training population size. Candidate population refers to the set of genotypes with phenotypic data. The default size is set to the number of genotypes in the input genotypic data that are not in the target population set. 
-                             Training population size refers to the number of genotypes that are to be selected in the training population. The default value is set to 80% of the candidate set.") 
-                        )),
+                      tags$h4("The user needs to set the candidate and training population size. Candidate population refers to the set of genotypes with phenotypic data. The default size is set to the number of genotypes in the input genotypic data that are not in the target population set. 
+                             Training population size refers to the number of genotypes that are to be selected in the training population. The default value is set to 80% of the candidate set."
+                              ), 
+                      
                       tags$br(),
                       tags$br(),
                       tags$head(
@@ -656,27 +642,34 @@ ui <- dashboardPage(skin="black",
                       ), 
                       
                       fluidRow(
-                        column(1),column(width=8,tags$h5(tags$strong(textOutput("MssgOptTSOK"))))), 
+                      (tags$strong(textOutput("MssgOptTSOK")))), 
                       
                       fluidRow(
-                        column(1),column(width=8,tags$h5(tags$strong(textOutput("MssgOptTS"))))), 
+                      tags$h5(tags$strong(textOutput("MssgOptTS")))), 
                       
-                      
-                      fluidRow(box(width=6,tags$h6(verbatimTextOutput("messageOptTS")))
+                      fluidRow(box(width=6,solidHeader = T,status="info",
+                                   tags$h6(verbatimTextOutput("messageOptTS")))
                       ),
-                
+            ),
                       tags$br(),
                       tags$br(),
-                      fluidRow(
-                        column(2),
-                        column(6, div(
-                          tags$h5(tags$strong(textOutput("tsOptHeader"))),
-                          tags$h6(tableOutput("PredAccuracyTable")), 
-                          
-                        )))
-                  )
+            
+            fluidRow(
+                    tabBox(
+                      title = "Opt TS Out",
+                      side = "left",
+                      width = 12,  # Adjust as needed
+                      tabPanel(
+                        "Optimal TS Table",
+                        div(
+                          tableOutput("PredAccuracyTable"),
+                          style = "overflow-x: auto; width: 100%;"  # Prevents horizontal scrolling issues
+                        )
+                      )
+                    )
+              )
+            )
           )
-       )
      ),
 	
 		tabItem(
@@ -696,9 +689,8 @@ ui <- dashboardPage(skin="black",
 		     column(8,
 		        box(width=12,title="Single Trait Cross Validation",solidHeader = T,status="primary",
 		            
-		            fluidRow(
-		              column(width=10, tags$p("Perform an optional k-fold cross validation with training dataset to identify the model with the best prediction accuracy.
-                             K-fold cross validation is performed using 'emCV' function implemented in the 'bWGR' package (Xavier et al. 2020)."))),
+		            tags$h4("Perform a k-fold cross validation with training dataset to identify the model with the best prediction accuracy.
+                             K-fold cross validation is performed using 'emCV' function implemented in the 'bWGR' package (Xavier et al. 2020)."),
 		            tags$br(),
 		            fluidRow(
 		              column(1),column(width=8,tags$h5(tags$strong(textOutput("cvrHeader"))))),
@@ -723,23 +715,44 @@ ui <- dashboardPage(skin="black",
 		            fluidRow(
 		              column(1),column(width=8,tags$h5(tags$strong(textOutput("MssgST"))))),
 		            tags$br(),
-		            fluidRow(column(width = 6,verbatimTextOutput("messageST5"))),
+		            
+		            tags$head(
+		              tags$style(HTML("
+                                     #messageST5{
+                                        
+                                          /*max-height: 1200px; Set maximum height */
+                                          overflow-y: scroll; /* Enable vertical scrolling */
+                                          overflow-x: scroll;  /*Hide horizontal scrolling */
+                                          overflow-wrap: anywhere; /* Ensure long words do not cause horizontal scrolling */
+                                          width: 600px; 
+                                          /*max-width: 100%; */
+                                          padding: 6px 12px;
+                                          height: 150px;
+                                      }
+                                   "))
+		            ),
+		            
+		            fluidRow(
+		              box(width=10,title="",solidHeader=T,status="info",
+		               verbatimTextOutput("messageST5")
+		              )
+		            ),
+		        ),
 		            tags$br(),
 		            tabBox(
 		              title = "Single Trait CV ",
 		              side = "left",
 		              width = 12,  # Adjust as needed
 		              tabPanel(
-		                "Table View",
+		                "GP Output Table",
 		                div(
 		                  tags$h5(tableOutput("emCVRST")),
 		                  style = "overflow-x: auto; width: 100%;"  # Prevents horizontal scrolling issues
 		                )
 		              )
-		             )
+		            )
 		        )
 		     )
-		  )
 		),
 		
 ### MTCV		
@@ -759,7 +772,7 @@ ui <- dashboardPage(skin="black",
 		     column(8, 
 		            box(width=12,title="Cross Validation of Multitrait GP Models",solidHeader=TRUE,status="primary",
 		                fluidRow(
-		                  column(width=10, tags$p("Perform an optional k-fold cross validation with training dataset to identify the model with the best prediction accuracy.
+		                  column(width=10, tags$h4("Perform a k-fold cross validation with training dataset to identify the model with the best prediction accuracy.
                                  For multi-trait models, 'Multitrait' and 'mmer' functions implemented in BGLR and Sommer packages are used for cross validations."))),
 		                tags$br(),
 		                fluidRow(
@@ -785,12 +798,29 @@ ui <- dashboardPage(skin="black",
 		                  column(1),column(width=8,tags$h5(tags$strong(textOutput("MssgMT"))))),
 		                tags$br(),
 		                
+		                
+		                tags$head(
+		                  tags$style(HTML("
+                                     #messageMT5{
+                                        
+                                          /*max-height: 1200px; Set maximum height */
+                                          overflow-y: scroll; /* Enable vertical scrolling */
+                                          overflow-x: scroll;  /*Hide horizontal scrolling */
+                                          overflow-wrap: anywhere; /* Ensure long words do not cause horizontal scrolling */
+                                          width: 600px; 
+                                          /*max-width: 100%; */
+                                          padding: 6px 12px;
+                                          height: 150px;
+                                      }
+                                   "))
+		                ),
 
 		                fluidRow(
-		                  box(width=12,title="",solidHeader=T,status="info",
-		                        verbatimTextOutput("messageMT5"))
+		                  box(width=10,title="",solidHeader=T,status="info",collapsible=T,
+		                        verbatimTextOutput("messageMT5")
+		                  )
 		                ),
-		                
+		            ),   
 		                tags$br(),
 		                
 		                tabBox(
@@ -804,12 +834,10 @@ ui <- dashboardPage(skin="black",
 		                      style = "overflow-x: auto; width: 100%;"  # Prevents horizontal scrolling issues
 		                    )
 		                  )
-		                )
-		                
-		            )
+		                 )
+		            
 		     )
-		     
-		   )
+		    )
 		 ),
 		 
 ## ME-CV
@@ -855,10 +883,11 @@ ui <- dashboardPage(skin="black",
       column(8, 
              box(width=12,title="Cross Validation of Multi-environment GP Models",solidHeader=TRUE,status="primary",
              
-                 fluidRow(
-                   column(width=9, tags$p("Perform crossvalidation for multi-environmental models to identify the model 
-                                         with the best prediction accuracy. Crossvalidation for multi-environmental data is performed using the BGGE/EnvRtype packages.")),
-                   column(width=10,
+               tags$h4("Perform crossvalidation for multi-environmental models to identify the model 
+                         with the best prediction accuracy. Crossvalidation for multi-environmental data is performed using the BGGE/EnvRtype packages."
+               ),
+                
+               column(width=10,
                           tags$ul(
                             tags$li("CV1, where novel genotypes in tested environments are predicted."),
                             tags$li("CV2, where tested genotypes in tested environments are predicted."),
@@ -866,9 +895,9 @@ ui <- dashboardPage(skin="black",
                             tags$li("CV00, where novel genotypes in novel environments are predicted."),
                             tags$li("CV LOFO (Leave One Factor Out), eg: Leave One Test Out/ Leave One Line Out cross validation."),
                           )
-                   )
-                 ),
-                 tags$br(),
+               ),
+               
+               tags$br(),
                  tags$head(
                    tags$style(HTML("
                                               #MssgMEOK {
@@ -890,13 +919,30 @@ ui <- dashboardPage(skin="black",
                    column(1),column(width=8,tags$h5(tags$strong(textOutput("MssgME"))))),
                  
                  tags$br(),
-                 tags$br(),
+                 tags$head(
+                   tags$style(HTML("
+                                     #messageME6{
+                                        
+                                          /*max-height: 1200px; Set maximum height */
+                                          overflow-y: scroll; /* Enable vertical scrolling */
+                                          overflow-x: scroll;  /*Hide horizontal scrolling */
+                                          overflow-wrap: anywhere; /* Ensure long words do not cause horizontal scrolling */
+                                          width: 600px; 
+                                          /*max-width: 100%; */
+                                          padding: 6px 12px;
+                                          height: 150px;
+                                      }
+                                   "))
+                  ),
                  
-                 fluidRow(column(width = 6,verbatimTextOutput("messageME6"))),
+                 fluidRow(
+                   box(width=10,title="",solidHeader = T,status="info",collapsible=T,
+                       verbatimTextOutput("messageME6"))
+                 ),
+              ),
                  tags$br(),
-                 
-                 tags$br(),
-                 tabBox(
+               
+               tabBox(
                    title = "Multi-environmental CV ",
                    side = "left",
                    width = 12,  # Adjust as needed
@@ -910,29 +956,22 @@ ui <- dashboardPage(skin="black",
                  )
               )
          )   
-                 
-       )
-     ),
+    ),
 		  
 #### ST GP
      
 		 tabItem(
-		   tabName="STGP",
+		  tabName="STGP",
 		   
 		   fluidRow(
 		     column(4,
 		      box(width=12,title="Single Trait GP Parameters",solidHeader=T,status="primary", 
 		          selectInput(inputId="TrainSet","Choose Training Set",c("Complete Input Genotype Set","Optimal Train Set from Step 3","Random Train Set from Step 3"),selected="Complete Input Genotype Set"),
-		          tags$br(),
-		          tags$br(),
 		          selectInput(inputId="fixed","Choose Fixed Effect",choices=NULL),
-		          tags$br(),
-		          tags$br(),
 		          selectInput(inputId="GPModelST","Choose Prediction Model for Single Trait",c("rrBLUP (rrBLUP)","rrBLUP (bWGR)","BayesB (bWGR)","BayesLASSO (bWGR)")),
 		          tags$br(),
 		          tags$br(),
 		          actionButton("RunPredictionsST", "Predict Single Trait!"),
-		          tags$br(),
 		          tags$br(),
 		          tags$br(),
 		          tags$h5(tags$strong("View Predictions Table for Target/Training Set")),
@@ -944,11 +983,9 @@ ui <- dashboardPage(skin="black",
 		     ),
 		     column(8,
 		       box(width=12,title="Single Trait Genomic Prediction",solidHeader=T,status="primary",
-		           fluidRow(
-		             column(width=10, tags$p(" Select the statistical method to train the genomic prediction model and predict the values of target lines. rrBLUP method is implemented using the
+		           tags$h4(" Select the statistical method to train the genomic prediction model and predict the values of target lines. rrBLUP method is implemented using the
                                                     rrBLUP (Endelman 2011) package. Expectation maximization based RR-BLUP, BayesB and BayesLASSO methods are implemented using the bWGR package (Xavier et al. 2020).
-                                                "))),
-		           tags$br(),
+                                                "),
 		           tags$br(),
 		           tags$br(),
 		           tags$head(
@@ -971,15 +1008,32 @@ ui <- dashboardPage(skin="black",
 		           fluidRow(
 		             column(2),column(width=8,tags$h5(tags$strong(textOutput("MssgSTGP"))))),
 		           tags$br(),
-		           tags$br(),
+		          
+		           tags$head(
+		             tags$style(HTML("
+                                  #messageSTGPRun{
+                                        
+                                                      /*max-height: 1200px; Set maximum height */
+                                                      overflow-y: scroll; /* Enable vertical scrolling */
+                                                      overflow-x: scroll;  /*Hide horizontal scrolling */
+                                                      overflow-wrap: anywhere; /* Ensure long words do not cause horizontal scrolling */
+                                                      width: 600px; 
+                                                      /*max-width: 100%; */
+                                                      padding: 6px 12px;
+                                                      height: 150px;
+                                                    }
+                            "))
+		           ),
+		         
 		           
 		           fluidRow(
+		         
 		             box(width=12,title="",solidHeader = TRUE,status="info",collapsible=TRUE,
 		               verbatimTextOutput("messageSTGPRun")
-		            )),
+		           )),
 		           
+		        ),
 		           tags$br(),
-		           
 		           tags$h4(textOutput("RankedLinesHeader")),
 		           
 		           tags$br(),
@@ -988,30 +1042,23 @@ ui <- dashboardPage(skin="black",
 		             side = "left",
 		             width = 12,  # Adjust as needed
 		             tabPanel(
-		               "Table View",
+		               "Output Table",
 		               div(
-		                 tableOutput("Ranked_Lines_for_SelectionST"),
+		                 DTOutput("Ranked_Lines_for_SelectionST"),
 		                 style = "overflow-x: auto; width: 100%;"  # Prevents horizontal scrolling issues
 		               )
+		             ),
+		             tabPanel(
+		               "Output Plot",
+		                uiOutput("STPlotsUI")
+		               
 		             )
 		           ),
 		           tags$br(),
 		           
-		          
-		           
-		           #uiOutput("scatter")
-		           
-		           fluidRow(
-		            box(width=12,title="Plot ST GP",solidHeader = F,status="info",
-		                plotlyOutput("plots", height = "400px", width = "100%"),  
-		             lapply(1:10, function(i) {
-		               plotlyOutput(outputId = paste0("plot", i), height = "400px", width = "100%")
-		             })
-		            )
-		           )
+#### 
 		       )  
-		     )
-		  )
+		    )
 		),
 		
 ### MT-GP Panel
@@ -1036,67 +1083,76 @@ ui <- dashboardPage(skin="black",
 		  ),
 		  column(8,
 		       box(width=12,title="Multitrait Genomic Prediction",solidHeader=T,status="primary",
-		           tags$p("Select a statistical method to train the genomic prediction model 
+		           tags$h4("Select a statistical method to train the genomic prediction model 
 		                      and predict the values of target lines. Multi-trait predictions are 
 		                      implemented using the BGLR and Sommer packages. The Multitrait function in BGLR 
-		                      implements Bayesian Ridge Regression, RKHS, and Spike-Slab methods (Perez-Rodriguez P and de Los Campos G, 2022). Multi-trait GBLUP is implemented using the 'mmer' 
-		                      function in 'sommer' package (Covarrubias-Pazaran G 2016).")
-		       ),
+		                      implements Bayesian Ridge Regression, RKHS, and Spike-slab methods (Perez-Rodriguez P and de Los Campos G, 2022). Multi-trait GBLUP is implemented using the 'mmer' 
+		                      function in 'sommer' package (Covarrubias-Pazaran G 2016)."),
+		      
+		      tags$br(),
 		    
-		             tags$br(),
-		             tags$br(),
-		             tags$head(
-		               tags$style(HTML("
-                                                     #MssgMTGPOK {
-                                                        color: green;
-                                                     }")
+		      tags$head(
+		         tags$style(HTML("
+                    #MssgMTGPOK {
+                      color: green;
+                    }")
 		               )
-		             ),
-		             tags$head(
-		               tags$style(HTML("
-                                                     #MssgMTGP {
-                                                        color: red;
-                                                     }")
-		               )
-		             ),
-		             
-
-		             fluidRow(box(width=12,title="",solidHeader = FALSE,status="info",
-		                tags$h5(tags$strong(textOutput("MssgMTGPOK"))),
-		                tags$br(),
-		                tags$h5(tags$strong(textOutput("MssgMTGP"))),
+		      ),
+		      tags$head(
+		        tags$style(HTML("
+                 #MssgMTGP {
+                  color: red;
+                 }")
+		         )
+		       ),
+		            
+		       tags$head(
+		         tags$style(HTML("
+                            #messageMTGPRun{
+                            /*max-height: 1200px; Set maximum height */
+                                overflow-y: scroll; /* Enable vertical scrolling */
+                                overflow-x: scroll;  /*Hide horizontal scrolling */
+                                overflow-wrap: anywhere; /* Ensure long words do not cause horizontal scrolling */
+                                width: 600px; 
+                                /*max-width: 100%; */
+                                  padding: 6px 12px;
+                                  height: 150px;
+                            }
+                         "))
+		       ),
+		         
+		       fluidRow(
+		               box(width=12,title="",solidHeader = FALSE,status="info",collapsible=TRUE,
+		                div(
+  		                tags$h5(tags$strong(textOutput("MssgMTGPOK"))),
+  		                tags$h5(tags$strong(textOutput("MssgMTGP")))
+		                  ,style="overflow-wrap: anywhere;width: 100%;"
+		                ),
 		                tags$br(),
 		                verbatimTextOutput("messageMTGPRun")
-		               )
-		             ),
-		             tags$br(),
-		             tags$br(),
-		       
+		              )
+		       ),
+		      ), 
 		       tags$br(),
-      		       tabBox(
+      	
+		       tabBox(
       		         title = "Multitrait GP Table ",
       		         side = "left",
       		         width = 12,  # Adjust as needed
       		         tabPanel(
-      		           "Table View",
+      		           "GP Output Table",
       		           div(
-      		             tableOutput("Ranked_Lines_for_SelectionMT"),
+      		             DTOutput("Ranked_Lines_for_SelectionMT"),
       		             style = "overflow-x: auto; width: 100%;"  # Prevents horizontal scrolling issues
       		           )
+      		         ),
+      		         tabPanel(
+      		           "GP Output Plots",
+      		           uiOutput("MTPlotsUI")
       		         )
-      		       ),
-		             
-		             tags$br(),
-		             
-		             fluidRow(
-		               box(width=12,title="MTGP_Plots",solidHeader = FALSE,status="info",
-		                lapply(1:10, function(i) {
-		                 plotlyOutput(outputId = paste0("plotMT", i), height = "400px", width = "100%")
-		                })
-		               )
-		             )
-		           )
-		        )
+      		 )
+		    )
+		  )
 		),
 		
 ### ME GP Panel
@@ -1106,40 +1162,29 @@ ui <- dashboardPage(skin="black",
 		  fluidRow(
 		    column(4,
 		           box(width=12,title="Multi-environmental GP Parameters",solidHeader=T,status="primary",
-		               tags$br(),
-		               selectInput(inputId="Package","Choose Package for MultiEnvironment GP Modeling ",c("BGGE-EnvRType")),
-		               conditionalPanel(condition="input.Package == 'BGGE-EnvRType'",
-		                                
-		                                selectInput(inputId="GKernelMet","Choose Genotype Kernel Method",c("Linear","Gaussian"),selected="Linear",multiple=FALSE),
-		                                tags$br(),
-		                                checkboxInput("fitEnvCov", "Include Enviromics Kernel from Step 2", FALSE),
-		                                tags$br(),
-		                                tags$br(),
-		               ),
 		               
-		               tags$br(),
+		            selectInput(inputId="Package","Choose Package for MultiEnvironment GP Modeling ",c("BGGE-EnvRType")),
+		            conditionalPanel(condition="input.Package == 'BGGE-EnvRType'",
+		                  selectInput(inputId="GKernelMet","Choose Genotype Kernel Method",c("Linear","Gaussian"),selected="Linear",multiple=FALSE),
+		                  tags$br(),
+		                  checkboxInput("fitEnvCov", "Include Enviromics Kernel from Step 2", FALSE),
+		                  
+		            ),
+		            tags$br(),
 		           ),
 		           box(width=12,title="Subset Data",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
-		           #        tags$h5(tags$strong("Subset Data")),
-		               selectInput(inputId="YearME","Select Year/Years",choices="All",selected="All",multiple=TRUE),
-		               tags$br(),
-		               selectInput(inputId="LocationME","Select Location/Locations",choices="All",selected="All",multiple=TRUE),
-		               tags$br(),
+		             selectInput(inputId="YearME","Select Year/Years",choices="All",selected="All",multiple=TRUE),
+		             selectInput(inputId="LocationME","Select Location/Locations",choices="All",selected="All",multiple=TRUE),
 		           ),
+		           tags$br(),
 		           box(width=12,title="Choose Covariates",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
-		           
-		              #tags$h5(tags$strong("Choose Covariates")),
 		               selectInput(inputId = "EnvVarID", "Environmental Factor", choices = NULL, multiple = FALSE),
-		               tags$br(),
 		               selectInput(inputId = "fixedME", "Fixed Effect", choices = NULL, multiple = FALSE),
-		               tags$br(),
 		           ),
-		               
 		           tags$br(),
 		           box(width=12,title="Fit ME Model",solidHeader=T,status="primary",collapsible = FALSE,collapsed = FALSE,
-		           actionButton("RunPredictionsME", "Fit Multi-environmental Model!"),
-		               tags$br(),
-		               tags$br(),
+		              actionButton("RunPredictionsME", "Fit Multi-environmental Model!"),
+		           tags$br(),
 		           ),
 		           box(width=12,title="View Output Table",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
 		               #tags$h5(tags$strong("View Output Table from Model")),
@@ -1149,21 +1194,17 @@ ui <- dashboardPage(skin="black",
 		               conditionalPanel(condition="input.fitEnvCov == true",
 		                                selectInput(inputId="MEModelEnvR","Choose ME Model ",c("Main Effect (G+E+W)","Homogeneous Variance (G+E+GxE+W)","Heterogeneous Variance (G+E+GxEi+W)"),selected = "Main Effect (G+E+W)",multiple = FALSE)
 		               ),
-		           ),
-		               tags$br(),
-		               tags$br(),
-		               downloadButton("ExportOutME", "Export Predictions Table")
-		               
-		           
+		             tags$br(),
+		             downloadButton("ExportOutME", "Export Predictions Table")
+		           )
 		    ),
 		    column(8,
 		           box(width=12,title="Multi-environment Genomic Prediction",solidHeader=T,status="primary",
-		               fluidRow(
-		                 column(width=10, tags$p("Environments are defined as combinations of year and locations in which phenotypic data are collected.
-                                                  Multi-environmental models are implemented using the EnvRType/BGGE pipeline as well as 'mmer' function in 'sommer' package.
-                                                  Fit genomic prediction models taking into account only the main effects or the main effects + GxE effects.
-                                                  The user needs to select one or many years and locations and the type of variance-covariance structure for fitting the model"))),
-		               tags$br(),
+		               tags$h4("Environments are defined as combinations of year and locations in which phenotypic data are collected.
+                              Multi-environmental models are implemented using the EnvRType/BGGE pipeline as well as 'mmer' function in 'sommer' package.
+                              Fit genomic prediction models taking into account only the main effects or the main effects + GxE effects.
+                              The user needs to select one or many years and locations and the type of variance-covariance structure for fitting the model"
+		               ),
 		               tags$br(),
 		               tags$br(),
 		               tags$head(
@@ -1185,16 +1226,30 @@ ui <- dashboardPage(skin="black",
 		               fluidRow(
 		                 column(2),column(width=8,tags$h5(tags$strong(textOutput("MssgMEGP"))))),
 		               tags$br(),
-		               tags$br(),
+		             
+		               tags$head(
+		                 tags$style(HTML("
+                                      #messageMEGPRun{
+                                        
+                                                      /*max-height: 1200px; Set maximum height */
+                                                      overflow-y: scroll; /* Enable vertical scrolling */
+                                                      overflow-x: scroll;  /*Hide horizontal scrolling */
+                                                      overflow-wrap: anywhere; /* Ensure long words do not cause horizontal scrolling */
+                                                      width: 600px; 
+                                                      /*max-width: 100%; */
+                                                      padding: 6px 12px;
+                                                      height: 150px;
+                                                    }
+                                "))
+		               ),
 
-		               fluidRow(
-		                 box(width=12,title="",solidHeader = T, status="info",
+		                fluidRow(
+		                 box(width=12,title="",solidHeader = T, status="info",collapsible=TRUE,
 		                  verbatimTextOutput("messageMEGPRun")
 		                 )
-		               ),
+		                )
+		           ),
 		               tags$br(),
-		               tags$br(),
-		               
 		               tabBox(
 		                 title = "Multi-environmental GP Table ",
 		                 side = "left",
@@ -1206,23 +1261,18 @@ ui <- dashboardPage(skin="black",
 		                     style = "overflow-x: auto; width: 100%;"  # Prevents horizontal scrolling issues
 		                   )
 		                 )
-		               ),
+		               )
 		        )
 		     )
-		   #FR            
-		   )
-		)
-		  
+		  )
+	 		   #FR            
+    	)
 	 )
-		
-  )
- )
+		  
+)
 
 
-
-
-
-###
+#####
 
 server <- function(input,output,session){
  
@@ -1737,7 +1787,7 @@ output$messageGenoFilt1 <- renderText({
     
   })
   
-  
+###
   
   observeEvent(input$imputeMet,{
     if(impMethod()=="AlphaPlantImpute" && (!is.null(FiltGeno()))){
@@ -1927,7 +1977,46 @@ output$messageGenoFilt1 <- renderText({
     
   })
   
+###### STOutPlots 
+
+  output$STPlotsUI <- renderUI({
+    
+    
+      if(nSelTraits()==1){
+        div(
+          plotlyOutput("plots", height = "400px", width = "100%"),
+          style = "display: flex; flex-wrap: wrap; justify-content: center;" # Prevents horizontal scrolling issues
+        )
+          
+      }else if(nSelTraits()>1){
+       div(
+        fluidRow(
+          tagList(lapply(1:nSelTraits(), function(i) {
+            plotlyOutput(outputId = paste0("plot", i), height = "400px", width = "100%")
+          }))
+        ),
+        style = "display: flex; flex-wrap: wrap; justify-content: center;" # Prevents horizontal scrolling issues
+       )
+      }
+  })
   
+ 
+  output$MTPlotsUI <- renderUI({
+    
+    div(
+      fluidRow(
+        tagList(
+          lapply(1:nSelTraits(), function(i) {
+            plotlyOutput(outputId = paste0("plotMT", i), height = "400px", width = "100%")
+          })
+         )
+      ),
+      style = "display: flex; flex-wrap: wrap; justify-content: center;"  # Prevents horizontal scrolling issues
+    )
+    
+  })
+  
+   
   
 #####  
   GenoImp_DF2 <- reactiveVal(NULL)
@@ -3030,9 +3119,11 @@ output$messageMergedGenoME <- renderText({
   
   observe({ 
     
-    checkSEData(checkSTData() || checkMTData()) 
+    if(!is.null(checkSTData()) && !is.null(checkMTData())){
+      checkSEData(checkSTData() || checkMTData())
+     }
     
-   })
+  })
   
  
   temp_file4b <- reactiveVal(NULL)
@@ -3251,7 +3342,7 @@ output$messageMergedGenoME <- renderText({
   
   Mssg1MergeOK <- reactiveVal(NULL)
   
-  checkSTData <- reactiveVal(FALSE)
+  checkSTData <- reactiveVal(NULL)
   
   observeEvent(input$MergeGP,{
   
@@ -3338,7 +3429,7 @@ output$messageMergedGenoME <- renderText({
    Mssg2CVROK <- reactiveVal(NULL)
    Mssg2GPOK <- reactiveVal(NULL)
    
-   checkMTData <- reactiveVal(FALSE)
+   checkMTData <- reactiveVal(NULL)
    
   observeEvent(input$MergeGP,{
   
@@ -4509,7 +4600,7 @@ output$emCVRME <- renderTable({
   
   outputListST <- reactiveVal(NULL)
   
-  output$Ranked_Lines_for_SelectionST <- renderTable({ 
+  output$Ranked_Lines_for_SelectionST <- renderDataTable({ 
     if(STGPOut()=="Target"){
       if(class(gpOutputListST()[[2]])=="data.frame"){ 
         outputListST(gpOutputListST()[[2]])
@@ -4532,7 +4623,7 @@ output$emCVRME <- renderTable({
   MTGPOut <- reactive(input$MTGPOut)
   outputListMT <- reactiveVal(NULL)
   
-  output$Ranked_Lines_for_SelectionMT <- renderTable({ 
+  output$Ranked_Lines_for_SelectionMT <- renderDataTable({ 
     
   if(nSelTraits()>1){
     
