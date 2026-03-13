@@ -70,11 +70,14 @@ RUN apt-get install -y gcc-11 g++-11
 
 RUN R -e "renv::activate();renv::status()"
 
+RUN R -e "renv::install(c('ellmer', 'posit-dev/shinychat', 'plumber', 'callr', 'jsonlite'))"
 
 ####
 #COPY ./Data/* /srv/shiny-server/InData
 
+# Pass API key at runtime: docker run -e ANTHROPIC_API_KEY=sk-ant-... -p 8080:8080 -p 8081:8081 gs4pb-ai
 CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\", port = 8080)"]
 
 EXPOSE 8080
+EXPOSE 8081
 

@@ -22,6 +22,16 @@ library(fs)
 library(htmlwidgets)
 library(DT)
 
+# AI module and MCP
+library(jsonlite)
+source("ai_module/pipeline_state.R")
+source("ai_module/system_prompt.R")
+source("ai_module/context_builder.R")
+source("ai_module/chat_module.R")
+
+# Initialise pipeline state JSON path (used by MCP server + AI chat)
+ps_json_path <- tempfile(fileext = ".json")
+
 
 # Custom CSS to make primary box black
 
@@ -76,11 +86,12 @@ ui <- dashboardPage(skin="black",
         menuSubItem("Multi-environment CV",tabName="MECV",icon=icon("check-circle"))
       ),
       
-      menuItem("Genomic Prediction", tabName = "genomic_prediction", icon = icon("chart-line"), 
+      menuItem("Genomic Prediction", tabName = "genomic_prediction", icon = icon("chart-line"),
         menuSubItem("Single Trait GP",tabName="STGP",icon=icon("chart-line")),
-        menuSubItem("Multi-trait GP",tabName="MTGP",icon=icon("chart-line")), 
+        menuSubItem("Multi-trait GP",tabName="MTGP",icon=icon("chart-line")),
         menuSubItem("Multi-environment GP",tabName="MEGP",icon=icon("chart-line"))
-      )
+      ),
+      menuItem("AI Assistant", tabName = "ai_chat", icon = icon("robot"))
     )
   ),
   
@@ -1265,17 +1276,45 @@ ui <- dashboardPage(skin="black",
 		        )
 		     )
 		  )
-	 		   #FR            
+	 		   #FR
+      ,
+      tabItem("ai_chat",
+        chatModuleUI("ai_chat_mod")
+      )
     	)
 	 )
-		  
+
 )
 
 
 #####
 
 server <- function(input,output,session){
- 
+
+  # Pipeline state (shared between AI chat and MCP server)
+  ps <- makePipelineState()
+  observe({ ps$last_updated; writePipelineStateJSON(ps, ps_json_path) })
+  chatModuleServer("ai_chat_mod", ps)
+
+  # Launch MCP server as background process
+  mcp_proc <- tryCatch(
+    callr::r_bg(
+      function(script, json_path) {
+        Sys.setenv(GS4PB_STATE_JSON = json_path)
+        source(script)
+      },
+      args = list(
+        script    = file.path(getwd(), "mcp_server/start_mcp.R"),
+        json_path = ps_json_path
+      ),
+      supervise = TRUE
+    ),
+    error = function(e) {
+      message("MCP server could not be started: ", conditionMessage(e))
+      NULL
+    }
+  )
+
   # Allow the user to select directories from the home directory or root
   #
   
@@ -1359,15 +1398,18 @@ server <- function(input,output,session){
     if(file.exists(temp_file0a())){
       lines <- readLines(temp_file0a(), warn = FALSE)
       mssgGenoStatsOut(paste(lines, collapse = "\n"))
+      ps$vcf_stats <- mssgGenoStatsOut()
+      ps$current_stage <- "vcf_loaded"
+      ps$last_updated <- Sys.time()
       return(paste(lines, collapse = "\n"))
-    
+
     }else {
       return("Waiting for output...")
     }
   })
-  
-  
-  
+
+
+
 #### Target Table 
 
   TargetTab <- reactive({
@@ -1513,14 +1555,18 @@ output$messageGenoFilt1 <- renderText({
   if(file.exists(temp_file0b())){
     lines <- readLines(temp_file0b(), warn = FALSE)
     mssgGenoFilt1StatsOut(paste(lines, collapse = "\n"))
+    ps$filt1_stats <- mssgGenoFilt1StatsOut()
+    ps$current_stage <- "filtered"
+    ps$maf_threshold <- input$MAF
+    ps$last_updated <- Sys.time()
     return(paste(lines, collapse = "\n"))
   }else {
     return("Waiting for output...")
   }
 })
 
-  
-  
+
+
 ### Filter 2
   
   minNotMissing <- reactive(input$minNotMissing)
@@ -1565,15 +1611,19 @@ output$messageGenoFilt1 <- renderText({
     if(file.exists(temp_file0c())){
       lines <- readLines(temp_file0c(), warn = FALSE)
       mssgGenoFilt2StatsOut(paste(lines, collapse = "\n"))
+      ps$filt2_stats <- mssgGenoFilt2StatsOut()
+      ps$current_stage <- "filtered_2"
+      ps$min_not_missing <- input$minNotMissing
+      ps$last_updated <- Sys.time()
       return(paste(lines, collapse = "\n"))
     }else {
       return("Waiting for output...")
     }
   })
-  
-  
- 
-  
+
+
+
+
   GenoFilt1_DF <- reactive({
     #browser()
     if(!is.null(GenoFilt1())){ getGenoTas_to_DF(GenoFilt1())}
@@ -1667,14 +1717,18 @@ output$messageGenoFilt1 <- renderText({
     if(file.exists(temp_file0e())){
       lines <- readLines(temp_file0e(), warn = FALSE)
       mssgImpGeno1StatsOut(paste(lines, collapse = "\n"))
+      ps$impute_stats <- mssgImpGeno1StatsOut()
+      ps$current_stage <- "imputed"
+      ps$impute_method <- impMethod()
+      ps$last_updated <- Sys.time()
       return(paste(lines, collapse = "\n"))
     }else {
       return("Waiting for output...")
     }
   })
-  
-  
-  
+
+
+
   ### if you use only reactive, this will throw an error ncol(GenoImp_DF())-5
   
   #genoImpHead <- eventReactive(input$Impute,{paste("Genotype Table with ",ncol(GenoImp_DF())-5," lines and ",nrow((GenoImp_DF()))," markers",sep="")})
@@ -3602,7 +3656,12 @@ output$messageMergedGenoME <- renderText({
          
          processComplete5a(TRUE)
          cvrOutputListST(rProcess5a()$get_result()) /
-           STCVMssg(paste(txt, "\n Cross Validation Completed", collapse = "\n"))  
+           STCVMssg(paste(txt, "\n Cross Validation Completed", collapse = "\n"))
+         ps$cv_results <- tryCatch(cvrOutputListST()[[1]], error = function(e) NULL)
+         ps$current_stage <- "cv_done"
+         ps$cv_k <- tryCatch(k(), error = function(e) NULL)
+         ps$cv_niter <- tryCatch(nIter(), error = function(e) NULL)
+         ps$last_updated <- Sys.time()
            return(paste(txt, "\n Cross Validation Completed", collapse = "\n"))
          
        }else {
@@ -4305,7 +4364,12 @@ output$emCVRME <- renderTable({
         lines <- readLines(temp_file7a(), warn = FALSE)
         txt <- paste(lines, collapse = "\n")
         processComplete7a(TRUE)
-        gpOutputListST(rProcess7a()$get_result()) 
+        gpOutputListST(rProcess7a()$get_result())
+        ps$gebv_results <- tryCatch(gpOutputListST()[[2]], error = function(e) NULL)
+        ps$current_stage <- "gebv_done"
+        ps$gp_model <- tryCatch(GPModelST(), error = function(e) NULL)
+        ps$traits_selected <- tryCatch(Trait(), error = function(e) NULL)
+        ps$last_updated <- Sys.time()
         STGPMssg(paste(txt, "\n Computations Completed", collapse = "\n"))
           return(paste(txt, "\n Computations Completed", collapse = "\n"))
       } else {
