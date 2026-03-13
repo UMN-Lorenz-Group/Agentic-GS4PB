@@ -8,7 +8,7 @@ lapply(installed_packages, library, character.only = TRUE)
 
 ### Change source file path to working directory
 
-FN <- paste(getwd(),"/GS_Pipeline_Jan_2022_FnsApp.R",sep="")
+FN <- paste(getwd(),"/GS_Pipeline_Jan_2026_FnsApp.R",sep="")
 source(FN)
 
 reticulate::use_virtualenv("./renv/python/virtualenvs/renv-python-3.12", required = TRUE)
@@ -21,6 +21,11 @@ library(shinyFiles)
 library(fs)
 library(htmlwidgets)
 library(DT)
+
+### Async support
+library(future)
+library(promises)
+plan(multisession, workers = 4)
 
 # AI module and MCP
 library(jsonlite)
@@ -53,48 +58,73 @@ custom_css <- tags$style(HTML("
     color: white !important;
     border-bottom: 2px solid #4CAF50;
   }
-  
-")) 
+
+  /* Dark-green notification text on the blue shinydashboard background */
+  .shiny-notification {
+    color: darkgreen !important;
+    font-weight: bold;
+    font-size: 125%;
+  }
+  .shiny-notification-message {
+    color: darkgreen !important;
+    font-weight: bold;
+    font-size: 125%;
+  }
+
+"))
 
 ###
 
 ui <- dashboardPage(skin="black",
   dashboardHeader(title = "GS4PB App"),
+  
+   
   dashboardSidebar(
     sidebarMenu(
       menuItem("Home", tabName = "home", icon = icon("home")),
       menuItem("Start GS Pipeline", tabName = "gs_pipeline", icon = icon("play-circle")),
       
       menuItem("Genotypic Data Processing",tabName="genotypic_data",icon = icon("database"),
-        menuSubItem("Load Genotypic Data",tabName="loadGeno",icon =icon("database")),
-        menuSubItem("Filter Genotypic Data",tabName="filterGeno",icon=icon("filter")),
-        menuSubItem("Impute Genotypic Data",tabName="imputeGeno",icon=icon("pen"))
+               menuSubItem("Load Genotypic Data",tabName="loadGeno",icon =icon("database")),
+               menuSubItem("Filter Genotypic Data",tabName="filterGeno",icon=icon("filter")),
+               menuSubItem("Impute Genotypic Data",tabName="imputeGeno",icon=icon("pen")),
+               menuSubItem("PC Analysis",tabName="pcaGeno",icon=icon("chart-area"))
       ),
-      menuItem("Phenotypic Data Processing", tabName = "phenotypic_data", icon = icon("chart-bar")),
-      menuItem("Merge Geno-Pheno Data", tabName = "geno_pheno_merge", icon = icon("project-diagram")),
-     
-      menuItem("Enviromics Data Processing", tabName = "enviromics", icon = icon("cloud"),
-         menuSubItem("Get Enviromics Data",tabName="EnvrData",icon=icon("cloud")),
-         menuSubItem("Get Environmental Relationship",tabName="EnvK",icon=icon("cloud"))
-      ),
-      
-      menuItem("Optimize Training Population", tabName = "optimize_training", icon = icon("users")),
-      
-      menuItem("Cross Validations", tabName = "cross_validations", icon = icon("check-circle"),
-        menuSubItem("Single Trait CV",tabName="STCV",icon=icon("check-circle")),
-        menuSubItem("Multi-trait CV",tabName="MTCV",icon=icon("check-circle")), 
-        menuSubItem("Multi-environment CV",tabName="MECV",icon=icon("check-circle"))
-      ),
-      
-      menuItem("Genomic Prediction", tabName = "genomic_prediction", icon = icon("chart-line"),
-        menuSubItem("Single Trait GP",tabName="STGP",icon=icon("chart-line")),
-        menuSubItem("Multi-trait GP",tabName="MTGP",icon=icon("chart-line")),
-        menuSubItem("Multi-environment GP",tabName="MEGP",icon=icon("chart-line"))
+          
+      menuItem("Single Env GP Workflow",tabName = "SE Workflow", icon =icon("project-diagram"),
+	           menuItem("Phenotypic Data Processing", tabName = "phenotypic_data_se", icon = icon("chart-bar")),
+               menuItem("Merge Geno-Pheno Data", tabName = "geno_pheno_merge_se", icon = icon("code-branch")),
+	  
+               menuItem("Optimize Training Population", tabName = "optimize_training", icon = icon("users")),
+               menuItem("Cross Validations", tabName = "cross_validations", icon = icon("check-circle"),
+                        menuSubItem("Single Trait CV",tabName="STCV",icon=icon("check-circle")),
+                        menuSubItem("Multi-trait CV",tabName="MTCV",icon=icon("check-circle"))
+               ),
+               menuItem("Genomic Prediction", tabName = "genomic_prediction", icon = icon("chart-line"), 
+                        menuSubItem("Single Trait GP",tabName="STGP",icon=icon("chart-line")),
+                        menuSubItem("Multi-trait GP",tabName="MTGP",icon=icon("chart-line"))
+               )
+      ),          
+          
+      menuItem("Multi-env GP Workflow",tabName = "ME Workflow", icon =icon("project-diagram"),   
+        menuItem("Phenotypic Data Processing", tabName = "phenotypic_data_me", icon = icon("chart-bar")),
+        menuItem("Merge Geno-Pheno Data", tabName = "geno_pheno_merge_me", icon = icon("code-branch")),	  
+       
+        menuItem("Enviromics Data Processing", tabName = "enviromics", icon = icon("cloud"),
+                 menuSubItem("Get Enviromics Data",tabName="EnvrData",icon=icon("cloud")),
+                 menuSubItem("Get Environmental Kinship",tabName="EnvK",icon=icon("cloud"))
+        ),
+        menuItem("Cross Validations", tabName = "cross_validations", icon = icon("check-circle"),
+                 menuSubItem("Single Trait ME CV",tabName="MECV",icon=icon("check-circle"))
+        ),
+        menuItem("Genomic Prediction", tabName = "genomic_prediction", icon = icon("chart-line"), 
+                 menuSubItem("Single Trait ME GP",tabName="MEGP",icon=icon("chart-line"))
+        )
       ),
       menuItem("AI Assistant", tabName = "ai_chat", icon = icon("robot"))
-    )
-  ),
-  
+  )),
+
+
   dashboardBody(
     custom_css,  # Include custom CSS
     tabItems(
@@ -173,13 +203,13 @@ ui <- dashboardPage(skin="black",
               fileInput("infileVCF", "Upload Genotypic Data (VCF Format)", accept = ".vcf"),
               tags$br(),
               verbatimTextOutput("messageGenoStats"),
-              tags$br(),
+              tags$br()
           ),
           box(width = 6, title = "Load Target Info", solidHeader = TRUE, status = "primary",
               fileInput("infileTargetTable", "Upload Target Line IDs (CSV)", accept = ".csv"),
               selectInput(inputId="TargetIDCol","Select Target ID Col",choices=NULL,multiple=FALSE),
               verbatimTextOutput("messageTargetStats")
-          ),
+          )
         )    
       ),
     
@@ -187,7 +217,7 @@ ui <- dashboardPage(skin="black",
         tabName = "filterGeno",
         fluidRow(
           box(width=12,title="Filter Genotypic Data",solidHeader = TRUE,status="primary",
-               tags$h4("Filter sites (markers) and taxa (lines) in genotype table using rTASSEL (Monier et al. 2021), if you uploaded a raw genotype file or a QC genotype file that requires filtering. For example, it is common to 
+               tags$h4("Filter sites (markers) and taxa (lines) in genotype table using rTASSEL (Monier et al. 2022), if you uploaded a raw genotype file or a QC genotype file that requires filtering. For example, it is common to 
                     set minimum number of sites that are not missing to 80% of the lines in the input genotype data and set the MAF threshold to 0.02/0.05. 
                     If you uploaded a QC genotype file, you can choose to skip this step")
              )
@@ -221,7 +251,7 @@ ui <- dashboardPage(skin="black",
         ),
        
         tags$br(),
-        tags$br(),
+        tags$br()
         
       ),
       
@@ -239,19 +269,21 @@ ui <- dashboardPage(skin="black",
                      conditionalPanel(condition = "input.imputeMet == 'LDKNNI'",
                                       numericInput(inputId="l","Number of High LD Sites",value = 30,min =30,max=1000),
                                       numericInput(inputId="k","Neighboring Samples",value =10,min =10, max=100),
+									  numericInput(inputId="maxD","Masimum Distance",value =1e7,min =10, max=1e12)
                      ),
                      
                      
                      conditionalPanel(condition = "input.imputeMet == 'Numeric'",
                                       numericInput(inputId="nN","Number of Nearest Neighbors",value = 5,min =2,max=100),
                                       selectInput(inputId="Dist","Distance",choices=c("Euclidean", "Manhattan", "Cosine"),multiple=FALSE,selected="Euclidean"),
+									  selectInput(inputId="isMean","Impute by Mean",choices=c(TRUE,FALSE),multiple=FALSE,selected= TRUE)
                      ),
                      
                      conditionalPanel(condition = "input.imputeMet == 'Numeric' || input.imputeMet == 'LDKNNI'",
                                       actionButton(inputId="Impute","Impute Genotype Scores"),
                                       tags$br(),
                                       tags$br(),
-                                      tags$br(),
+                                      tags$br()
                      ),
                      tags$br(),
                      tags$br(),
@@ -259,7 +291,7 @@ ui <- dashboardPage(skin="black",
                                       fileInput("inHapLib", "Load Prebuilt Haplotype Library (.phase)", accept = ".phase"),
                                       tags$br(),
                                       tags$br(),
-                                      tags$br(),
+                                      tags$br()
                      ),
                      
                      checkboxInput("setGenoImpTas", "Use Imputed Genotypes For Next Steps", TRUE), 
@@ -275,56 +307,197 @@ ui <- dashboardPage(skin="black",
                                       
                                     box(width = 12,title = "Impute Genotype Table",solidHeader = TRUE,status="primary",      
                                      tags$h4(
-                                          "Impute missing genotype scores using rTASSEL (Monier et al. 2021), if you uploaded a raw genotype file or a QC genotype file with missing scores. 
+                                          "Impute missing genotype scores using rTASSEL (Monier et al. 2022), if you uploaded a raw genotype file or a QC genotype file with missing scores. 
                                            Available options include numeric imputation and imputation using LD-K-Nearest Neighbors method are availble. 
                                            For LD-KNN imputation set parameters l and K (Money et al. 2015). l corresponds to the number of high LD sites  
                                            and k corresponds to the number of neighboring samples that are used to impute scores.")
                                     ),
-                                      
-                                   
+                               
                                     tags$br(),
                                     box(width=12,title="",solidHeader=TRUE,status="info",
                                            tags$h6(verbatimTextOutput("messageImpGeno1"))
                                     ),
-                                    tags$br(),
+                                    tags$br()
                                     
                      ),
                      conditionalPanel(condition = "input.imputeMet == 'AlphaPlantImpute'",
-                                      uiOutput("APIUI"),
+                                      uiOutput("APIUI")
                      )
             )
-        ) 
+        )
      ),
+
+	 ### PC Analysis Tab ###
+	 tabItem(
+	   tabName = "pcaGeno",
+	   fluidRow(
+	     column(4,
+	       box(width=12, title="PC Analysis Settings", solidHeader=TRUE, status="primary",
+	         tags$br(),
+	         selectInput("pcGenoSel", "Select Genotype Table",
+	                     choices = c("Raw"="Raw","Filtered 1"="Filtered 1",
+	                                 "Filtered 2"="Filtered 2","Imputed"="Imputed"),
+	                     selected = "Imputed"),
+	         tags$br(),
+	         numericInput("nPCsComp", "Number of PCs to Compute", value=2, min=2, max=20),
+	         tags$br(),
+	         actionButton("RunPCA", "Run PC Analysis", icon=icon("play"), class="btn btn-primary"),
+	         tags$br(), tags$br(),
+	         tags$h5(tags$strong("Optional: Metadata File")),
+	         tags$h6("Tab-separated or CSV file with at least two columns: one for strain IDs and one for group labels."),
+	         fileInput("infilePCMeta", "Load Metadata File (.txt/.csv)", accept=c(".txt",".csv")),
+	         conditionalPanel(condition="output.pcMetaLoaded",
+	           selectInput("pcStrainCol", "Strain ID Column", choices=NULL),
+	           selectInput("pcGroupCol",  "Group Column",     choices=NULL)
+	         ),
+	         tags$br(),
+	         downloadButton("ExportPCScores", "Export PC Scores"),
+	         tags$br(), tags$br()
+	       )
+	     ),
+	     column(8,
+	       box(width=12, title="PC Plot", solidHeader=TRUE, status="primary",
+	         plotOutput("pcaPlot", height="520px")
+	       ),
+	       tags$br(),
+	       box(width=12, title="PC Scores Table", solidHeader=TRUE, status="info",
+	           collapsible=TRUE, collapsed=TRUE,
+	         DTOutput("pcaTable")
+	       )
+	     )
+	   )
+	 ),
+
+	# tabItem(
+		  # tabName = "phenotypic_data",
+		        # fluidRow(
+		          # column(4,
+		          # box(
+		            # title = "Data Input Options", width = 12, solidHeader = TRUE, status = "primary",
+		            # checkboxInput("chkPhenoME", "Load Pheno Data from Multi-Environs", FALSE),
+		            # tags$br(),
+		            # conditionalPanel(condition = "input.chkPhenoME == false",
+		                             # selectInput("IDColSE", "Choose Uniq ID Col", choices = NULL, multiple = FALSE),
+		                             # selectInput("strainSE", "Choose Strain Col", choices = NULL, multiple = FALSE),
+		                             # numericRangeInput("traitColsNum", "Choose all the trait Cols", value = NULL, min = 1, max = 1),
+		                             # br()
+		            # ),
+		            # conditionalPanel(condition = "input.chkPhenoME == true",
+		                             # selectInput("traitCols", "Choose all the trait Cols", choices = NULL, multiple = TRUE),
+		                             # selectInput("IDColME", "Choose Uniq ID Col", choices = NULL, multiple = FALSE),
+		                             # selectInput("strainME", "Choose Strain Col", choices = NULL, multiple = FALSE),
+		                             # br(),
+		                             # tags$br(),
+		                    # )
+							
+				    
+		           # )
+		          # ),
+				  
+				  
+				  
+              # column(8,
+		           # box(
+		            # title = "Phenotypic Data Processing", width = 12, solidHeader = TRUE, status = "primary",
+		            # tags$h4("Load phenotypic data and select traits for cross-validation and genomic prediction. Check the box to load data from multi-environmental trials."),
+		            # tags$br(),
+		            # conditionalPanel(condition = "input.chkPhenoME == false",
+		                # tags$head(
+		                  # tags$style(HTML("
+                             # .info-button {
+                             # font-size: 10px;         /* Smaller font size for superscript effect */
+                             # margin-left: 5px;        /* Space from the text */
+                             # padding: 2px 5px;        /* Adjust button size */
+                            # vertical-align: super;   /* Align as superscript */
+                            # }
+                    # "))),
+		                
+		                # fluidRow(
+		                    # box(
+		                      # fluidRow(
+		                        # tags$label("Choose Phenotype File (CSV)"),
+		                        # actionButton("iPh", "i", class = "info-button"),  # Small "i" as superscript
+		                        # fileInput("infileBLUEsSE", label = NULL, accept = ".csv")
+		                      # ),
+		                      # checkboxInput("header", "Header", TRUE),
+		                      # tags$br(),
+		                      # verbatimTextOutput("messagePhSE")
+		                    # ), 
+		                        # # fluidRow(fileInput("infileBLUEsSE", "Choose Phenotype File (CSV)", accept = ".csv"),
+		                        # #  actionButton("iPh", "i")),
+		                    # box(
+		                       # selectInput("trait", "Choose One or More Traits", choices = NULL, multiple = TRUE),
+		                       # tags$br(),
+		                       # tags$br(),
+		                       # verbatimTextOutput("messageTrtSE")
+		                    # )
+		                 # )
+		            # ),
+		            # conditionalPanel(condition="input.chkPhenoME == true",
+		                   # tags$br(),
+		                   
+		                   # tags$head(
+		                     # tags$style(HTML("
+                             # .info-button {
+                              # font-size: 10px;         /* Smaller font size for superscript effect */
+                              # margin-left: 5px;        /* Space from the text */
+                              # padding: 2px 5px;        /* Adjust button size */
+                              # vertical-align: super;   /* Align as superscript */
+                             # }
+                        # "))
+		                   # ),
+		                   # fluidRow(
+		                     # box(width = 6,title = "Phenotypic Data", 
+		                     # fluidRow(
+		                           # tags$label("Choose Phenotype File (CSV)"),
+		                           # actionButton("iPhME", "i", class = "info-button"),  # Small "i" as superscript
+		                           # fileInput("infileBLUEsME", label = NULL, accept = ".csv")
+		                      # ),
+		                      # checkboxInput("headerME", "Header", TRUE),
+		                      # tags$br(),
+		                      # verbatimTextOutput("messagePhME")
+		                     # ),
+		                      
+		                      # # fileInput("infileBLUEsME", "Choose Phenotype File (CSV)", accept = ".csv"),
+		                      # # actionButton("iPhME", "i"),
+		                     # box(width=6,title="Select trait(s)",
+		                      # selectInput(inputId="traitME","Choose One or More Traits",choices=NULL,multiple=TRUE),
+		                      # tags$br(),
+		                      # tags$br(),
+		                      # tags$br(),
+		                      # tags$br(),
+		                      # verbatimTextOutput("messageTrtME")
+		                     # )
+		                    # )
+		                # )
+		              # )        
+		            # )
+          # )
+     # ),
+	 
   
-		tabItem(
-		  tabName = "phenotypic_data",
+	tabItem(
+		  tabName = "phenotypic_data_se",
 		        fluidRow(
 		          column(4,
-		          box(
-		            title = "Data Input Options", width = 12, solidHeader = TRUE, status = "primary",
-		            checkboxInput("chkPhenoME", "Load Pheno Data from Multi-Environs", FALSE),
-		            br(),
-		            conditionalPanel(condition = "input.chkPhenoME == false",
-		                             selectInput("IDColSE", "Choose Uniq ID Col", choices = NULL, multiple = FALSE),
-		                             selectInput("strainSE", "Choose Strain Col", choices = NULL, multiple = FALSE),
-		                             numericRangeInput("traitColsNum", "Choose all the trait Cols", value = NULL, min = 1, max = 1),
-		                             br()
-		            ),
-		            conditionalPanel(condition = "input.chkPhenoME == true",
-		                             selectInput("traitCols", "Choose all the trait Cols", choices = NULL, multiple = TRUE),
-		                             selectInput("IDColME", "Choose Uniq ID Col", choices = NULL, multiple = FALSE),
-		                             selectInput("strainME", "Choose Strain Col", choices = NULL, multiple = FALSE),
-		                             br(),
-		                             tags$br(),
-		                    )
-		           )
-		          ),
-              column(8,
+					  box(
+						title = "Data Input Options", width = 12, solidHeader = TRUE, status = "primary",
+						#checkboxInput("chkPhenoME", "Load Pheno Data from Multi-Environs", FALSE),
+						
+						tags$br(),
+						selectInput("IDColSE", "Choose Uniq ID Col", choices = NULL, multiple = FALSE),
+						selectInput("strainSE", "Choose Strain Col", choices = NULL, multiple = FALSE),
+						numericRangeInput("traitColsNum", "Choose all the trait Cols", value = NULL, min = 1, max = 1),
+						br()
+					   )
+		           ),
+
+                  column(8,
 		           box(
 		            title = "Phenotypic Data Processing", width = 12, solidHeader = TRUE, status = "primary",
 		            tags$h4("Load phenotypic data and select traits for cross-validation and genomic prediction. Check the box to load data from multi-environmental trials."),
 		            tags$br(),
-		            conditionalPanel(condition = "input.chkPhenoME == false",
+		           
 		                tags$head(
 		                  tags$style(HTML("
                              .info-button {
@@ -335,7 +508,7 @@ ui <- dashboardPage(skin="black",
                             }
                     "))),
 		                
-		                fluidRow(
+		             fluidRow(
 		                    box(
 		                      fluidRow(
 		                        tags$label("Choose Phenotype File (CSV)"),
@@ -354,24 +527,53 @@ ui <- dashboardPage(skin="black",
 		                       tags$br(),
 		                       verbatimTextOutput("messageTrtSE")
 		                    )
-		                 )
-		            ),
-		            conditionalPanel(condition="input.chkPhenoME == true",
-		                   tags$br(),
-		                   
-		                   tags$head(
-		                     tags$style(HTML("
+		              )
+		          
+		            )        
+		          )
+                )
+     ),
+	 
+	tabItem( 
+	tabName = "phenotypic_data_me",
+		       fluidRow(
+		        column(4,
+		          box(
+		            title = "Data Input Options", width = 12, solidHeader = TRUE, status = "primary",
+		            
+					tags$br(),
+		                
+		            selectInput("IDColME", "Choose Uniq ID Col", choices = NULL, multiple = FALSE),
+		            selectInput("strainME", "Choose Strain Col", choices = NULL, multiple = FALSE),
+					selectInput("envME","Choose Environment Col",choices = NULL, multiple = FALSE),
+					selectInput("locMECol","Choose Location Col",choices = NULL, multiple = FALSE),
+					selectInput("yrMECol","Choose Year Col",choices = NULL, multiple = FALSE),
+					br(),
+		            tags$br()
+		           )
+		          ),
+		
+                column(8,
+		           box(
+		            title = "Phenotypic Data Processing", width = 12, solidHeader = TRUE, status = "primary",
+		            tags$h4("Load phenotypic data and select traits for cross-validation and genomic prediction. Check the box to load data from multi-environmental trials."),
+		            tags$br(),
+		           
+		           
+		            tags$head(
+		               tags$style(HTML("
                              .info-button {
                               font-size: 10px;         /* Smaller font size for superscript effect */
                               margin-left: 5px;        /* Space from the text */
                               padding: 2px 5px;        /* Adjust button size */
                               vertical-align: super;   /* Align as superscript */
                              }
-                        "))
-		                   ),
-		                   fluidRow(
-		                     box(width = 6,title = "Phenotypic Data", 
-		                     fluidRow(
+                      "))
+		             ),
+		            fluidRow(
+		                    
+					    box(width = 6,title = "Phenotypic Data", 
+		                  fluidRow(
 		                           tags$label("Choose Phenotype File (CSV)"),
 		                           actionButton("iPhME", "i", class = "info-button"),  # Small "i" as superscript
 		                           fileInput("infileBLUEsME", label = NULL, accept = ".csv")
@@ -381,9 +583,8 @@ ui <- dashboardPage(skin="black",
 		                      verbatimTextOutput("messagePhME")
 		                     ),
 		                      
-		                      # fileInput("infileBLUEsME", "Choose Phenotype File (CSV)", accept = ".csv"),
-		                      # actionButton("iPhME", "i"),
-		                     box(width=6,title="Select trait(s)",
+		                      box(width=6,title="Select trait(s)",
+							  selectInput("traitCols", "Choose all the trait Cols", choices = NULL, multiple = TRUE),
 		                      selectInput(inputId="traitME","Choose One or More Traits",choices=NULL,multiple=TRUE),
 		                      tags$br(),
 		                      tags$br(),
@@ -392,45 +593,42 @@ ui <- dashboardPage(skin="black",
 		                      verbatimTextOutput("messageTrtME")
 		                     )
 		                    )
-		                )
+		                
 		              )        
 		            )
-          )
-     ),
+                )
+    ), 
+	 
+	 
  
     tabItem(
-      tabName = "geno_pheno_merge",
+      tabName = "geno_pheno_merge_se",
         fluidRow(
           column(3, 
                  box(title = "Merge Genotypic and Phenotypic Data", width = 12,solidHeader = TRUE, status = "primary",
                      tags$br(),
-                     conditionalPanel(condition="input.chkPhenoME == false",
-                                      tags$br(),
-                                      tags$h5(tags$strong(" Merge Geno and Pheno Data")),
-                                      tags$br(),
+                     tags$br(),
+                     tags$h5(tags$strong(" Merge Geno and Pheno Data")),
+                     tags$br(),
                                       actionButton("MergeGP", "Merge"),
                                       tags$br(),
-                     ),
-                     conditionalPanel(condition="input.chkPhenoME == true",
-                                      tags$br(),
-                                      tags$h5(tags$strong(" Merge Geno and Pheno Data")),
-                                      tags$br(),
-                                      actionButton("MergeGPME", "Merge"),
-                                      tags$br(),
-                     )
-                 )     
-        
-           ),
+									  tags$br(),
+									  downloadButton("ExportMergedDFSETrn", "Export Merged Training Data"),
+									  tags$br(),
+									  tags$br(),
+									  downloadButton("ExportMergedDFSETgt", "Export Merged Target Data")
+					
+                )    
+            ),
           
            column(8, 
-                conditionalPanel(condition="input.chkPhenoME == false",
-                  box(title = "Merge Genotypic and Phenotypic Data", width = 12,solidHeader = TRUE, status = "primary",
+                box(title = "Merge Genotypic and Phenotypic Data", width = 12,solidHeader = TRUE, status = "primary",
                      
-                     tags$h4("Merge genotypic and phenotypic data tables and check if the merge is successful. A successful merge is contingent on proper match of Line IDs. 
+                tags$h4("Merge genotypic and phenotypic data tables and check if the merge is successful. A successful merge is contingent on proper match of Line IDs. 
                               LineIDs with no matching IDs in either of the tables are printed in the message box."),
                       
-                     tags$br(), 
-                     fluidRow(
+                tags$br(), 
+                fluidRow(
                       box(width=6,title=tags$h5(tags$strong("Geno Data in Merged Table")),solidHeader=T,status="primary",
                                 verbatimTextOutput("messageMergedGeno")
                           ),
@@ -438,11 +636,10 @@ ui <- dashboardPage(skin="black",
                       box(width=6,title=tags$h5(tags$strong("Pheno Data in Merged Table")),solidHeader=T,status="primary",
                                           verbatimTextOutput("messageMergeTrtSE")
                       )
-                     ),                   
-                  
-                  tags$br(),
-                              
-                  tags$head(
+                 ),                   
+                tags$br(),
+                        
+                tags$head(
                             tags$style(HTML("
                                 #MssgMergedData {
                                 color: red;
@@ -454,46 +651,179 @@ ui <- dashboardPage(skin="black",
                        tags$h5(tags$strong(textOutput("MssgMergedData")))
                       )
                   )
-                 ),
-                  
-                 conditionalPanel(condition="input.chkPhenoME == true",
-                                       
-                          box(width=12,title="Merge Geno and Multi-environmental Pheno Data",solidHeader = T,status="primary",
+            )
+       )
+      ),
+	  
+	  
+	  tabItem(
+      tabName = "geno_pheno_merge_me",
+        fluidRow(
+          column(3, 
+                 box(title = "Merge Genotypic and Phenotypic Data", width = 12,solidHeader = TRUE, status = "primary",
+                     tags$br(),
+                     
+                     tags$br(),
+                     tags$h5(tags$strong("Merge Geno and Pheno Data")),
+                     tags$br(),
+                     actionButton("MergeGPME", "Merge"),
+                     tags$br(),
+					 tags$br(),
+		             downloadButton("ExportMergedDFMEPh", "Export Merged Pheno Data"),
+									  tags$br(),
+									  tags$br(),
+					 downloadButton("ExportMergedDFMEGeno", "Export Merged Geno Data")
+									  
+                 )
+		    ),     
+                    
+           column(8, 
+                                  
+                box(width=12,title="Merge Geno and Multi-environmental Pheno Data",solidHeader = T,status="primary",
                                            tags$h4("Merge genotypic and phenotypic data tables and check if the merge is successful. A successful merge is contingent on proper match of Line IDs. 
                                             LineIDs with no matching IDs in either of the tables are printed in the message box."),
                                    
-                            fluidRow(
+                    fluidRow(
                                        box(width=6, title=tags$h5(tags$strong("Geno Data in Merged Table")),solidHeader=T,status="info",
                                             verbatimTextOutput("messageMergedGenoME") 
                                        ),
                                        box(width=6,title= tags$h5(tags$strong("Pheno Data in Merged Table")),solidHeader=T,status="info",
                                             verbatimTextOutput("messageMergeTrtME")
                                        )
-                            ),
+                    ),
                                        
-                            tags$br(),
-                                       
-                            tags$head(
-                                         tags$style(HTML("
+                    tags$br(),
+                    tags$head(
+                                tags$style(HTML("
                                               #MssgTrait {
                                                color: red;
                                               }")
                                          )
-                                      ), 
-                           ),
+                                )
+                    ),
                           
                           conditionalPanel(condition="input.traitME == 'NULL'",
                                                         fluidRow(
-                                                          column(1),column(width=6,tags$h5(tags$strong(textOutput("MssgTrait"))))),
+                                                          column(1),column(width=6,tags$h5(tags$strong(textOutput("MssgTrait")))))
                           ),
                                       
                           box(width=12,title="Distribution of Phenotypic Values",solidHeader=TRUE, status = "primary",
                                          uiOutput("LocDistributionME")
                           )
-                     )
+                  
               )
-       )
+         )
       ),
+	  
+	  
+	  # tabItem(
+      # tabName = "geno_pheno_merge",
+        # fluidRow(
+          # column(3, 
+                 # box(title = "Merge Genotypic and Phenotypic Data", width = 12,solidHeader = TRUE, status = "primary",
+                     # tags$br(),
+                     # conditionalPanel(condition="input.chkPhenoME == false",
+                                      # tags$br(),
+                                      # tags$h5(tags$strong(" Merge Geno and Pheno Data")),
+                                      # tags$br(),
+                                      # actionButton("MergeGP", "Merge"),
+                                      # tags$br(),
+									  # tags$br(),
+									  # downloadButton("ExportMergedDFSETrn", "Export Merged Training Data"),
+									  # tags$br(),
+									  # tags$br(),
+									  # downloadButton("ExportMergedDFSETgt", "Export Merged Target Data")
+					 # ),
+                     # conditionalPanel(condition="input.chkPhenoME == true",
+                                      # tags$br(),
+                                      # tags$h5(tags$strong("Merge Geno and Pheno Data")),
+                                      # tags$br(),
+                                      # actionButton("MergeGPME", "Merge"),
+                                      # tags$br(),
+									  # tags$br(),
+									  # downloadButton("ExportMergedDFMEPh", "Export Merged Pheno Data"),
+									  # tags$br(),
+									  # tags$br(),
+									  # downloadButton("ExportMergedDFMEGeno", "Export Merged Geno Data"),
+									  
+                     # )
+				# )     
+            # ),
+          
+           # column(8, 
+                # conditionalPanel(condition="input.chkPhenoME == false",
+                  # box(title = "Merge Genotypic and Phenotypic Data", width = 12,solidHeader = TRUE, status = "primary",
+                     
+                     # tags$h4("Merge genotypic and phenotypic data tables and check if the merge is successful. A successful merge is contingent on proper match of Line IDs. 
+                              # LineIDs with no matching IDs in either of the tables are printed in the message box."),
+                      
+                     # tags$br(), 
+                     # fluidRow(
+                      # box(width=6,title=tags$h5(tags$strong("Geno Data in Merged Table")),solidHeader=T,status="primary",
+                                # verbatimTextOutput("messageMergedGeno")
+                          # ),
+                                         
+                      # box(width=6,title=tags$h5(tags$strong("Pheno Data in Merged Table")),solidHeader=T,status="primary",
+                                          # verbatimTextOutput("messageMergeTrtSE")
+                      # )
+                     # ),                   
+                  
+                  # tags$br(),
+                              
+                  # tags$head(
+                            # tags$style(HTML("
+                                # #MssgMergedData {
+                                # color: red;
+                                # }")
+                             # )
+                  # ),
+                        
+                  # fluidRow(
+                       # tags$h5(tags$strong(textOutput("MssgMergedData")))
+                      # )
+                  # )
+                 # ),
+                  
+                 # conditionalPanel(condition="input.chkPhenoME == true",
+                                       
+                          # box(width=12,title="Merge Geno and Multi-environmental Pheno Data",solidHeader = T,status="primary",
+                                           # tags$h4("Merge genotypic and phenotypic data tables and check if the merge is successful. A successful merge is contingent on proper match of Line IDs. 
+                                            # LineIDs with no matching IDs in either of the tables are printed in the message box."),
+                                   
+                            # fluidRow(
+                                       # box(width=6, title=tags$h5(tags$strong("Geno Data in Merged Table")),solidHeader=T,status="info",
+                                            # verbatimTextOutput("messageMergedGenoME") 
+                                       # ),
+                                       # box(width=6,title= tags$h5(tags$strong("Pheno Data in Merged Table")),solidHeader=T,status="info",
+                                            # verbatimTextOutput("messageMergeTrtME")
+                                       # )
+                            # ),
+                                       
+                            # tags$br(),
+                                       
+                            # tags$head(
+                                         # tags$style(HTML("
+                                              # #MssgTrait {
+                                               # color: red;
+                                              # }")
+                                         # )
+                                      # ), 
+                           # ),
+                          
+                          # conditionalPanel(condition="input.traitME == 'NULL'",
+                                                        # fluidRow(
+                                                          # column(1),column(width=6,tags$h5(tags$strong(textOutput("MssgTrait"))))),
+                          # ),
+                                      
+                          # box(width=12,title="Distribution of Phenotypic Values",solidHeader=TRUE, status = "primary",
+                                         # uiOutput("LocDistributionME")
+                          # )
+                     # )
+              # )
+       # )
+      # ),
+	  
+	  
       
       tabItem(
         tabName = "EnvrData",
@@ -505,7 +835,13 @@ ui <- dashboardPage(skin="black",
               dateInput("startDate", "Start Date for Weather Data"),
               dateInput("endDate", "End Date for Weather Data"),
               actionButton("getEnvData", "Get Enviromics Data"),
-              verbatimTextOutput("messageEnvDat")
+              verbatimTextOutput("messageEnvDat"),
+			        tags$br(),
+			        tags$br(),
+			        tags$br(),
+              downloadButton("ExportEnvData", "Export Env Data"),
+              tags$br()
+                    
             )
           ),
       
@@ -552,7 +888,7 @@ ui <- dashboardPage(skin="black",
 		            tags$br(),
 		            tags$br(),
 		            tags$h5(tags$strong(" Match Env Relationship and Pheno Data")),
-		            checkboxInput("OtherLoc","Use Other Location Name",value=FALSE),
+		            checkboxInput("OtherLoc","Use Other Location Name",value=FALSE)
 		           )
 		      ),
 		      
@@ -593,8 +929,9 @@ ui <- dashboardPage(skin="black",
                   tags$br(),
                   actionButton(inputId="Optimize","Optimize Training Population"),
                   tags$br(),
-                 
-                  downloadButton("ExportOptTS", "Export Optimal Training Population"),
+                  tags$br(),
+                  tags$br(),
+                  downloadButton("ExportOptTSExportOptTS", "Export Optimal Training Population"),
                   tags$br(),
                   tags$br(),
                   checkboxInput("setGA", "Use Default Genetic Algorithm Parameters", TRUE),
@@ -652,15 +989,12 @@ ui <- dashboardPage(skin="black",
                         )
                       ), 
                       
-                      fluidRow(
-                      (tags$strong(textOutput("MssgOptTSOK")))), 
-                      
-                      fluidRow(
-                      tags$h5(tags$strong(textOutput("MssgOptTS")))), 
+                      tags$strong(textOutput("MssgOptTSOK")), 
+                      tags$h5(tags$strong(textOutput("MssgOptTS"))), 
                       
                       fluidRow(box(width=6,solidHeader = T,status="info",
                                    tags$h6(verbatimTextOutput("messageOptTS")))
-                      ),
+                      )
             ),
                       tags$br(),
                       tags$br(),
@@ -694,7 +1028,7 @@ ui <- dashboardPage(skin="black",
 		            tags$br(),
 		            tags$br(),
 		            actionButton("CrossValidationST", "Run Cross Validation for Single Trait Models"),
-		            tags$br(),
+		            tags$br()
 		        )  
 		     ),
 		     column(8,
@@ -747,7 +1081,7 @@ ui <- dashboardPage(skin="black",
 		              box(width=10,title="",solidHeader=T,status="info",
 		               verbatimTextOutput("messageST5")
 		              )
-		            ),
+		            )
 		        ),
 		            tags$br(),
 		            tabBox(
@@ -772,8 +1106,11 @@ ui <- dashboardPage(skin="black",
 		   fluidRow(
 		     column(4, 
 		            box(width=12,title="Multitrait CV Parameters",solidHeader=TRUE,status="primary",
-  		            numericInput(inputId="k",label = "Enter k for k-fold cross validation",value=2,min=2,max=10),
-  		            numericInput(inputId="nIter",label = "Enter n for n-iterations of each cycle of cross validation",value=2,min=2,max=10),
+		              
+		              selectInput(inputId = "mtCVMet","Select CV Method",choices=c("CV1","CV2"),selected="CV1",multiple=FALSE),
+		              tags$br(),
+		              numericInput(inputId="kMT",label = "Enter k for k-fold cross validation",value=2,min=2,max=10),
+  		            numericInput(inputId="nIterMT",label = "Enter n for n-iterations of each cycle of cross validation",value=2,min=2,max=10),
   		            tags$br(),
   		            tags$br(),
   		            actionButton("CrossValidationMT", "Run CV for MT Models"),
@@ -830,7 +1167,7 @@ ui <- dashboardPage(skin="black",
 		                  box(width=10,title="",solidHeader=T,status="info",collapsible=T,
 		                        verbatimTextOutput("messageMT5")
 		                  )
-		                ),
+		                )
 		            ),   
 		                tags$br(),
 		                
@@ -852,64 +1189,119 @@ ui <- dashboardPage(skin="black",
 		 ),
 		 
 ## ME-CV
-		 tabItem(
-		    tabName="MECV",
+	   
+		tabItem(
+		   tabName="MECV",
 		    fluidRow(
 		      column(4, 
-		             box(width=12,title="Multi-environment CV Parameters",solidHeader=TRUE,status="primary",
-		                 selectInput(inputId = "CVMet","Select CV Method",choices=c("CV1","CV2","CV0","CV00","CV_LOFO"),selected="CV1",multiple=FALSE),
+		            box(width=12,title="Multi-environment CV Parameters",solidHeader=TRUE,status="primary",
 		                 
-		                 conditionalPanel(condition = "input.CVMet=='CV1' || input.CVMet=='CV2' || input.CVMet== 'CV0' || input.CVMet=='CV00'", 
+						    selectInput(inputId="Package","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
+		               conditionalPanel(condition="input.Package == 'BGGE'",
+		                selectInput(inputId="GKernelMet_MECV","Choose Genotype Kernel Method",c("Linear","Gaussian"),selected="Linear",multiple=FALSE),
+		                tags$br()
+		                ),
+		                tags$br()
+				        ),
+										
+				        box(width=12,title="Select Environments",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
+		             selectInput(inputId="YearMECV","Select Year/Years",choices="All",selected="All",multiple=TRUE),
+		             selectInput(inputId="LocationMECV","Select Location/Locations",choices="All",selected="All",multiple=TRUE)
+		            ),
+		            tags$br(),
+		            
+				    	  box(width=12,title="Select Covariates",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
+		               selectInput(inputId = "EnvVarID_MECV", "Environmental Factor", choices = NULL, multiple = FALSE),
+		               selectInput(inputId = "fixed_MECV", "Fixed Effect", choices = NULL, multiple = FALSE)
+		            ),
+										
+         
+                    tags$br(),
+		            box(width=12,title="Cross Validation Scheme",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,		 
+						 
+					    selectInput(inputId = "CVMet","Select CV Method",choices=c("CV1","CV2","CV0","CV00","CV_LOFO"),selected="CV1",multiple=FALSE),
+		                 	 
+					    conditionalPanel(condition = "input.CVMet=='CV1' || input.CVMet=='CV2' || input.CVMet== 'CV0' || input.CVMet=='CV00'", 
 		                                  numericInput(inputId="kME",label = "Enter k for k-fold cross validation",value=2,min=2,max=10),
 		                                  numericInput(inputId="nIterME",label = "Enter n for n-iterations of each cycle of cross validation",value=2,min=2,max=10),
 		                                  tags$br(),
 		                                  tags$br(),
-		                                  checkboxInput("fitEnvCov", "Include Enviromics Kernel from Step 2", FALSE),
+		                                  checkboxInput("fitEnvCovs_MECV", "Include Enviromics Kernel from Step 3", FALSE),
+										  tags$br(),
+										  checkboxInput("reaction_MECV", "Include Reaction Norm and Enviromics Kernel ", FALSE),
+										  tags$br(),
+										  tags$br()
 		                                  
-		                 ),
-		                 conditionalPanel(condition = "input.CVMet=='CV_LOFO'",
-		                                  tags$h5(tags$strong("Subset Data")),
-		                                  selectInput(inputId="YearMECV","Select Year/Years",choices="All",selected="All",multiple=TRUE),
-		                                  tags$br(),
-		                                  selectInput(inputId="LocationMECV","Select Location/Locations",choices="All",selected="All",multiple=TRUE),
-		                                  tags$br(),
-		                                  tags$h5(tags$strong("Choose Covariates")),
-		                                  selectInput(inputId = "EnvVarIDCV", "Environmental Factor", choices = NULL, multiple = FALSE),
-		                                  tags$br(),
-		                                  selectInput(inputId = "fixedMECV", "Fixed Effect", choices = NULL, multiple = FALSE),
-		                                  tags$br(),
+		                ),
+		                conditionalPanel(condition = "input.CVMet=='CV_LOFO'",
+		                                  
 		                                  tags$h5(tags$strong("Leave One Factor Level Out")),
-		                                  selectInput(inputId = "CVFactor","Select Factor for LOFO CV",choices=NULL,selected=NULL,multiple=FALSE),
+		                                  selectInput(inputId = "MECVFactor","Select Factor for LOFO CV",choices=NULL,selected=NULL,multiple=FALSE),
 		                                  tags$br(),  
 		                                  tags$br(),
-		                                  checkboxInput("fitEnvCov", "Include Enviromics Kernel from Step 2", FALSE),
-		                 ),
-		                 tags$br(),
-		                 actionButton("CrossValidationME", "Run CV for ME GP Models"),
-		                 tags$br()
+		                                  checkboxInput("fitEnvCovs_MECV", "Include Enviromics Kernel from Step 3", FALSE),
+										  tags$br(),
+										  checkboxInput("reaction_MECV", "Include Reaction Norm and Enviromics Kernel ", FALSE),
+										  tags$br(),
+										  tags$br()
+		                ),
+		               
 		                 
-		             )     
-		    
+		            ), 
+					
+					tags$br(),
+		        box(width=12,title="Kernel Parameters",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
+		              selectInput(input="dimn_KE_MECV","KE_Dim",choices=c(NULL,"q","n"),selected=NULL,multiple=FALSE),
+					        numericInput(inputId = "bandWidth_MECV", "Bandwidth for Gaussian Kernel", value=1,min=0,max=1),
+		              numericInput(inputId = "quantile_MECV", "Quantile for Gaussian Kernel", value=0.5,min=0,max=1)
+				    ),
+					
+				   tags$br(),
+		       box(width=12,title="Bayesian MCMC Parameters",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,	
+                  numericInput(inputId="b_Iter_MECV",label = "Enter No. of iterations ",value=10000,min=1000,max=100000),
+		              numericInput(inputId="b_Burnin_MECV",label = "Enter No. of burnin iterations",value=2000,min=100,max=50000),
+		              numericInput(inputId="b_Thin_MECV",label = "Thinning length",value=10,min=1,max=100),  
+					        numericInput(inputId="b_Tol_MECV",label = "Tolerance level for eigen value filtering",value=1e-10,min=1e-20,max=1), 					   
+					        numericInput(inputId="b_R2_MECV",label = "R2 - Proportion of variance",value=0.5,min=0,max=1),
+					        numericInput(inputId="b_Digits_MECV",label = "No. of digits",value=4,min=0,max=10),
+					     tags$br()
+					),
+					box(width=12,title="Run CV",solidHeader=T,status="primary",collapsible = FALSE,collapsed = FALSE,
+					    tags$br(),
+		                actionButton("CrossValidationME", "Run CV for ME GP Models"),
+		                tags$br()
+					)
 		  ),
-      column(8, 
+          column(8, 
              box(width=12,title="Cross Validation of Multi-environment GP Models",solidHeader=TRUE,status="primary",
              
-               tags$h4("Perform crossvalidation for multi-environmental models to identify the model 
-                         with the best prediction accuracy. Crossvalidation for multi-environmental data is performed using the BGGE/EnvRtype packages."
-               ),
+               tags$h4("Perform crossvalidation for Multi-Environmental (ME) models to identify the model 
+                         with the best predictive ability. Crossvalidation for ME models is performed using the BGGE/BGLR packages 
+						 in the backend. Set all input parameters in the expandable boxes in the side panel. 
+						 The input parameters include:"),	 
+						 tags$ul(
+						  tags$li("Environmental parameters"), 
+						  tags$li("Covariates"),
+						  tags$li("Cross validation scheme"),
+						  tags$li("Bayesian MCMC parameters")
+						 ),
+              			   
+			   tags$br(),
+			   tags$br(),
                 
-               column(width=10,
-                          tags$ul(
+               #column(width=10,
+                tags$h4("Cross validation Schemes"),
+ 				    tags$ul(
                             tags$li("CV1, where novel genotypes in tested environments are predicted."),
                             tags$li("CV2, where tested genotypes in tested environments are predicted."),
                             tags$li("CV0, where tested genotypes in untested novel environments are predicted."),
                             tags$li("CV00, where novel genotypes in novel environments are predicted."),
-                            tags$li("CV LOFO (Leave One Factor Out), eg: Leave One Test Out/ Leave One Line Out cross validation."),
-                          )
-               ),
-               
-               tags$br(),
-                 tags$head(
+                            tags$li("CV LOFO (Leave One Factor Out), eg: Leave One Test Out/ Leave One Line Out cross validation.")
+                    ),
+			    
+                ### Style elements for data status message				
+                tags$br(),
+                tags$head(
                    tags$style(HTML("
                                               #MssgMEOK {
                                                color: green;
@@ -924,13 +1316,15 @@ ui <- dashboardPage(skin="black",
                                               }")
                    )
                  ),
+				 
+				 ### 
                  fluidRow(
                    column(1),column(width=8,tags$h5(tags$strong(textOutput("MssgMEOK"))))),
                  fluidRow(
                    column(1),column(width=8,tags$h5(tags$strong(textOutput("MssgME"))))),
-                 
-                 tags$br(),
-                 tags$head(
+                 ),
+                
+		        tags$head(
                    tags$style(HTML("
                                      #messageME6{
                                         
@@ -944,16 +1338,17 @@ ui <- dashboardPage(skin="black",
                                           height: 150px;
                                       }
                                    "))
-                  ),
-                 
-                 fluidRow(
-                   box(width=10,title="",solidHeader = T,status="info",collapsible=T,
-                       verbatimTextOutput("messageME6"))
                  ),
-              ),
-                 tags$br(),
-               
-               tabBox(
+                 
+                
+			# ),                
+			# fluidRow(
+				# column(4,width=4),column(8,
+		
+				box(width=12,title="",solidHeader = T,status="info",collapsible=T,
+                       verbatimTextOutput("messageME6")),
+           
+                tabBox(
                    title = "Multi-environmental CV ",
                    side = "left",
                    width = 12,  # Adjust as needed
@@ -965,10 +1360,11 @@ ui <- dashboardPage(skin="black",
                      )
                    )
                  )
-              )
-         )   
-    ),
-		  
+			 )  
+            ) #)
+			#)
+		  ),   
+	  
 #### ST GP
      
 		 tabItem(
@@ -1041,7 +1437,7 @@ ui <- dashboardPage(skin="black",
 		         
 		             box(width=12,title="",solidHeader = TRUE,status="info",collapsible=TRUE,
 		               verbatimTextOutput("messageSTGPRun")
-		           )),
+		           ))
 		           
 		        ),
 		           tags$br(),
@@ -1065,9 +1461,7 @@ ui <- dashboardPage(skin="black",
 		               
 		             )
 		           ),
-		           tags$br(),
-		           
-#### 
+		           tags$br()        
 		       )  
 		    )
 		),
@@ -1142,11 +1536,11 @@ ui <- dashboardPage(skin="black",
 		                tags$br(),
 		                verbatimTextOutput("messageMTGPRun")
 		              )
-		       ),
+		        )
 		      ), 
-		       tags$br(),
+		      tags$br(),
       	
-		       tabBox(
+		      tabBox(
       		         title = "Multitrait GP Table ",
       		         side = "left",
       		         width = 12,  # Adjust as needed
@@ -1172,49 +1566,80 @@ ui <- dashboardPage(skin="black",
 		  tabName="MEGP",
 		  fluidRow(
 		    column(4,
-		           box(width=12,title="Multi-environmental GP Parameters",solidHeader=T,status="primary",
+		         box(width=12,title="Multi-environmental GP Parameters",solidHeader=T,status="primary",
 		               
-		            selectInput(inputId="Package","Choose Package for MultiEnvironment GP Modeling ",c("BGGE-EnvRType")),
-		            conditionalPanel(condition="input.Package == 'BGGE-EnvRType'",
-		                  selectInput(inputId="GKernelMet","Choose Genotype Kernel Method",c("Linear","Gaussian"),selected="Linear",multiple=FALSE),
-		                  tags$br(),
-		                  checkboxInput("fitEnvCov", "Include Enviromics Kernel from Step 2", FALSE),
-		                  
+					selectInput(inputId="Package","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
+					conditionalPanel(condition="input.Package == 'BGGE'",
+						selectInput(inputId="GKernelMet_MEGP","Choose Genomic Kinship Kernel Method",c("Linear","Gaussian"),selected="Linear",multiple=FALSE),
+						tags$br(),
+						checkboxInput("fitEnvCov_MEGP", "Include Enviromics Kernel from Step 3", FALSE),
+						tags$br(),
+						checkboxInput("reaction_MEGP", "Include Reaction Norm and Enviromics Kernel ", FALSE),
+						tags$br(), 	                  
 		            ),
 		            tags$br(),
-		           ),
-		           box(width=12,title="Subset Data",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
-		             selectInput(inputId="YearME","Select Year/Years",choices="All",selected="All",multiple=TRUE),
-		             selectInput(inputId="LocationME","Select Location/Locations",choices="All",selected="All",multiple=TRUE),
-		           ),
-		           tags$br(),
-		           box(width=12,title="Choose Covariates",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
-		               selectInput(inputId = "EnvVarID", "Environmental Factor", choices = NULL, multiple = FALSE),
-		               selectInput(inputId = "fixedME", "Fixed Effect", choices = NULL, multiple = FALSE),
-		           ),
-		           tags$br(),
-		           box(width=12,title="Fit ME Model",solidHeader=T,status="primary",collapsible = FALSE,collapsed = FALSE,
+					#checkboxInput("exportMECVParams", "Export ME Cross validation parameters", FALSE)
+		          ),
+				  
+		          box(width=12,title="Subset Data",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
+		             selectInput(inputId="YearMEGP","Select Year/Years",choices="All",selected="All",multiple=TRUE),
+		             selectInput(inputId="LocationMEGP","Select Location/Locations",choices="All",selected="All",multiple=TRUE)
+		          ),
+		          tags$br(),
+		          box(width=12,title="Choose Covariates",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
+		              selectInput(inputId = "EnvVarID_MEGP", "Environmental Factor", choices = NULL, multiple = FALSE),
+		              selectInput(inputId = "fixed_MEGP", "Fixed Effect", choices = NULL, multiple = FALSE)
+		          ),
+				  				 
+				  tags$br(),
+		          box(width=12,title="Mask Target Set",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
+		              selectInput(inputId = "mskFactrVar", "Factor to Mask", choices = NULL, multiple = FALSE),
+		              selectInput(inputId = "mskFactrLev", "Masked Factor Level", choices = NULL, multiple = FALSE),
+					  numericInput(inputId = "mskProp", "Masking Proportion",value=1,min=0,max=1),
+					  numericInput(inputId = "nMskSampReps", "No.of.Sampling Replicates",value=1,min=1,max=100)
+				  ),
+				  
+				  tags$br(),
+		          box(width=12,title="Kernel Parameters",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
+		              selectInput(inputId="dimn_KE_MEGP","KE_Dim",choices=c(NULL,"q","n"),selected=NULL,multiple=FALSE),
+					  numericInput(inputId = "bandWidth_MEGP", "Bandwidth for Gaussian Kernel", value=1,min=0,max=1),
+		              numericInput(inputId = "quantile_MEGP", "Quantile for Gaussian Kernel", value=0.5,min=0,max=1)
+				  ),
+				  
+				  tags$br(),
+		          box(width=12,title="Bayesian MCMC Parameters",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,	
+                       numericInput(inputId="b_Iter_MEGP",label = "Enter No. of iterations ",value=10000,min=1000,max=100000),
+		               numericInput(inputId="b_Burnin_MEGP",label = "Enter No. of burnin iterations",value=2000,min=100,max=50000),
+		               numericInput(inputId="b_Thin_MEGP",label = "Thinning length",value=10,min=1,max=100),  
+					   numericInput(inputId="b_Tol_MEGP",label = "Tolerance level for eigen value filtering",value=1e-10,min=1e-20,max=1), 					   
+					   numericInput(inputId="b_R2_MEGP",label = "R2 - Proportion of variance",value=0.5,min=0,max=1),
+					   numericInput(inputId="b_Digits_MEGP",label = "No. of digits",value=4,min=0,max=10),
+					   tags$br()
+				  ),
+				 
+		          tags$br(),
+		          box(width=12,title="Fit ME Model",solidHeader=T,status="primary",collapsible = FALSE,collapsed = FALSE,
+				      
 		              actionButton("RunPredictionsME", "Fit Multi-environmental Model!"),
-		           tags$br(),
-		           ),
-		           box(width=12,title="View Output Table",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
-		               #tags$h5(tags$strong("View Output Table from Model")),
-		               conditionalPanel(condition="input.fitEnvCov == false",
+					  tags$br()
+		          ),
+		          box(width=12,title="View Output Table",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
+		               conditionalPanel(condition="input.fitEnvCov_MEGP == false",
 		                                selectInput(inputId="MEModelEnvR","Choose ME Model ",c("Main Effect (G+E)","Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)"),selected = "Main Effect (G+E)",multiple = FALSE)
 		               ),
-		               conditionalPanel(condition="input.fitEnvCov == true",
+		               conditionalPanel(condition="input.fitEnvCov_MEGP == true",
 		                                selectInput(inputId="MEModelEnvR","Choose ME Model ",c("Main Effect (G+E+W)","Homogeneous Variance (G+E+GxE+W)","Heterogeneous Variance (G+E+GxEi+W)"),selected = "Main Effect (G+E+W)",multiple = FALSE)
 		               ),
 		             tags$br(),
 		             downloadButton("ExportOutME", "Export Predictions Table")
-		           )
+		          )
 		    ),
 		    column(8,
 		           box(width=12,title="Multi-environment Genomic Prediction",solidHeader=T,status="primary",
 		               tags$h4("Environments are defined as combinations of year and locations in which phenotypic data are collected.
-                              Multi-environmental models are implemented using the EnvRType/BGGE pipeline as well as 'mmer' function in 'sommer' package.
+                              Multi-environmental models are implemented using the BGGE/BGLR methods in the backend.
                               Fit genomic prediction models taking into account only the main effects or the main effects + GxE effects.
-                              The user needs to select one or many years and locations and the type of variance-covariance structure for fitting the model"
+                              The user needs to select one or many years and locations"
 		               ),
 		               tags$br(),
 		               tags$br(),
@@ -1261,30 +1686,34 @@ ui <- dashboardPage(skin="black",
 		                )
 		           ),
 		               tags$br(),
-		               tabBox(
-		                 title = "Multi-environmental GP Table ",
+		            tabBox(
+		                 title = "ME GP Output ",
 		                 side = "left",
-		                 width = 12,  # Adjust as needed
+		                 width = 12,  
 		                 tabPanel(
 		                   "Table View",
 		                   div(
 		                     tableOutput("Ranked_Lines_for_SelectionSTME"),
-		                     style = "overflow-x: auto; width: 100%;"  # Prevents horizontal scrolling issues
+		                     style = "overflow-x: auto; width: 100%;"
 		                   )
-		                 )
-		               )
+		                 ),
+						 tabPanel(
+      		                "ME GP Output Plots",
+      		                uiOutput("MEPlotsUI")
+      		             )					 
+		            )
 		        )
 		     )
-		  )
-	 		   #FR
-      ,
+		  ),
       tabItem("ai_chat",
         chatModuleUI("ai_chat_mod")
       )
+	 		   #FR
     	)
-	 )
+	  )
+		  
+ )
 
-)
 
 
 #####
@@ -1316,16 +1745,13 @@ server <- function(input,output,session){
   )
 
   # Allow the user to select directories from the home directory or root
-  #
-  
+    
   volumes <- c(
-	  Home = if (dir_exists(fs::path_home())) fs::path_home() else "/home",
+	  Home = if (dir_exists(fs::path_home())){ fs::path_home()} else {"/home"},
 	  Root = "/",
-	  Cyverse_Data_Store = if (dir_exists("/data-store")) "/data-store" else NULL
+	  Cyverse_Data_Store = if (dir_exists("/data-store")){"/data-store"}else {NULL}
   )
   
-  
-  # volumes <- c(Home = fs::path_home(), "Root" = "/","Cyverse_Data_Store"="/data-store/")
   
   # Set up shinyFiles to allow directory selection
   shinyDirChoose(input, "directory", roots = volumes, session = session)
@@ -1341,75 +1767,74 @@ server <- function(input,output,session){
   output$dir_path <- renderText({
     selected_dir()
   })
+   
   
- 
- 
-  
-### GenoData  
-  
-  GenoTas <- reactive({
+### GenoData — async VCF loading via future_promise
+  # NOTE: TASSEL objects (rJava references) cannot cross R process boundaries.
+  # Only the serialisable data-frame and QC string are returned from the worker.
+  # GenoTas() creates the TASSEL object in the main-process JVM on demand.
+
+  genoFilePath <- reactiveVal(NULL)   # VCF path; set after async load completes
+  genoDF_Data  <- reactiveVal(NULL)   # data-frame form of the genotype table
+  genoLoadMsg  <- reactiveVal("Waiting for VCF upload...")
+
+  observeEvent(input$infileVCF, {
     genoFile <- input$infileVCF
-    ext <- tools::file_ext(genoFile$datapath)
     req(genoFile)
+    ext <- tools::file_ext(genoFile$datapath)
     validate(need(ext == "vcf", "Please upload a vcf file"))
-    withProgress(message = 'Reading Data', value = 0, {
-      getTasObj(genoFile$datapath)})
-  })
-  
-  Geno <- eventReactive(input$infileVCF,{
-    withProgress(message = 'Converting VCF to Dataframe', value = 0, {
-      gt2d <- getGenoTas_to_DF(GenoTas())})
-    
-    gt2d
 
-  })
-  
-  
-  ## Tas to DF
-  #Geno_DF <- reavtiveVal(NULL)
-  Geno_DF <- reactive({
-    # browser()
-    if(!is.null(GenoTas())){getGenoTas_to_DF(GenoTas())}
-  })
- 
-  
-  temp_file0a <- reactiveVal('none')
-  
- # Start the process in a separate R process
-  
-  observe({
-    
-    temp_file0a(tempfile())
-    if(!is.null(Geno_DF())){
-      sink(temp_file0a())
-      cat(getGenoQCStats(Geno_DF()))
-      sink()
-    }
-    
-  })
-  
-  ### Test output 
-  # Periodically read the file and update the UI
-  mssgGenoStatsOut <- reactiveVal(NULL)
-  
-  output$messageGenoStats <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file0a())){
-      lines <- readLines(temp_file0a(), warn = FALSE)
-      mssgGenoStatsOut(paste(lines, collapse = "\n"))
-      ps$vcf_stats <- mssgGenoStatsOut()
-      ps$current_stage <- "vcf_loaded"
-      ps$last_updated <- Sys.time()
-      return(paste(lines, collapse = "\n"))
+    # Reset downstream data so stale results are not carried forward
+    genoFilePath(NULL)
+    genoDF_Data(NULL)
+    genoLoadMsg("Loading VCF file …")
+    showNotification("Loading VCF file in background …",
+                     id = "vcf_loading", duration = NULL,
+                     type = "message", session = session)
 
-    }else {
-      return("Waiting for output...")
-    }
+    fp <- genoFile$datapath
+    future_promise({
+      tas  <- getTasObj(fp)
+      dfmt <- getGenoTas_to_DF(tas)
+      qc   <- getGenoQCStats(dfmt)
+      list(df = dfmt, qc = qc)   # do NOT return tas — Java refs are not portable across processes
+    }) %...>% (function(result) {
+      genoDF_Data(result$df)
+      genoFilePath(fp)   # signal ready; GenoTas() will read VCF in the main process
+      removeNotification("vcf_loading")
+      showNotification("VCF file loaded!", type = "message",
+                       duration = 3, session = session)
+      showNotification("Computing genotype QC stats …",
+                       id = "vcf_stats", duration = NULL,
+                       type = "message", session = session)
+      genoLoadMsg(result$qc)
+      removeNotification("vcf_stats")
+      showNotification("Genotype stats ready.", type = "message",
+                       duration = 3, session = session)
+    }) %...!% (function(e) {
+      genoLoadMsg(paste("Error loading VCF:", e$message))
+      removeNotification("vcf_loading")
+      showNotification(e$message, type = "error",
+                       duration = NULL, session = session)
+    })
+    NULL  # return immediately; result arrives via promise callback
   })
 
+  # GenoTas creates the TASSEL object in the main-process JVM.
+  # reactive() caches the result until genoFilePath() changes.
+  GenoTas <- reactive({
+    req(genoFilePath())
+    getTasObj(genoFilePath())
+  })
 
+  Geno_DF <- reactive({ genoDF_Data() })
+  Geno    <- reactive({ genoDF_Data() })   # backward-compat alias
 
+  mssgGenoStatsOut <- reactive({ genoLoadMsg() })
+  output$messageGenoStats <- renderText({ genoLoadMsg() })
+  
+  
+  
 #### Target Table 
 
   TargetTab <- reactive({
@@ -1427,6 +1852,62 @@ server <- function(input,output,session){
   
   observeEvent(input$infileTargetTable,{updateSelectInput(inputId="TargetIDCol",choices=colnames(TargetTab()))})
   
+  
+  # checkboxInput("exportMECVParams", "Export ME Cross validation parameters", FALSE)
+  # observeEvent(input$exportMECVParams,{
+    
+	# YearMEGP <- reactive(YearMECV())
+	# LocationMEGP <- reactive(LocationMECV())
+	# EnvVarID_MEGP <- reactive(EnvVarID_MECV())
+	# fixed_MEGP <- reactive(fixedMECV())
+	
+	# dimn_KE_MEGP <- reactive(dimn_KE_MECV())
+	# bandWidth_MEGP <- reactive(bandWidth_MECV())
+	# quantile_MEGP <- reactive(quantile_MECV())
+	
+	# b_Iter_MEGP <- reactive(b_Iter_MECV()) 
+	# b_Burnin_MEGP <- reactive(b_Burnin_MECV())
+	# b_Thin_MEGP <- reactive(b_Thin_MECV())
+	# b_Tol_MEGP <- reactive(b_Tol_MECV())
+	# b_R2_MEGP <- reactive(b_R2_MECV())
+	# b_Digits_MEGP <- reactive(b_Digits_MECV())
+	# })
+   
+   
+# observeEvent(input$exportMECVParams, ignoreInit = TRUE, {
+  # if (isTRUE(input$exportMECVParams)) {
+    # # snapshot from MECV page (your existing reactives)
+    # updateSelectInput(session, "YearMEGP",     selected = isolate(YearMECV()))
+    # updateSelectInput(session, "LocationMEGP", selected = isolate(LocationMECV()))
+    # updateSelectInput(session, "EnvVarID_MEGP", selected = isolate(EnvVarID_MECV()))
+    # updateSelectInput(session, "fixed_MEGP",     selected = isolate(fixed_MECV()))
+    # updateSelectInput(session, "dimn_KE_MEGP",  selected = isolate(dimn_KE_MECV()))
+    # updateNumericInput(session, "bandWidth_MEGP", value = isolate(bandWidth_MECV()))
+    # updateNumericInput(session, "quantile_MEGP",  value = isolate(quantile_MECV()))
+    # updateNumericInput(session, "b_Iter_MEGP",    value = isolate(b_Iter_MECV()))
+    # updateNumericInput(session, "b_Burnin_MEGP",  value = isolate(b_Burnin_MECV()))
+    # updateNumericInput(session, "b_Thin_MEGP",    value = isolate(b_Thin_MECV()))
+    # updateNumericInput(session, "b_Tol_MEGP",     value = isolate(b_Tol_MECV()))
+    # updateNumericInput(session, "b_R2_MEGP",      value = isolate(b_R2_MECV()))
+    # updateNumericInput(session, "b_Digits_MEGP",  value = isolate(b_Digits_MECV()))
+
+    # # freeze
+    # shinyjs::disable(c(
+      # "YearMEGP","LocationMEGP","EnvVarID_MEGP","fixed_MEGP",
+      # "dimn_KE_MEGP","bandWidth_MEGP","quantile_MEGP",
+      # "b_Iter_MEGP","b_Burnin_MEGP","b_Thin_MEGP","b_Tol_MEGP","b_R2_MEGP","b_Digits_MEGP"
+    # ))
+  # } else {
+    # shinyjs::enable(c(
+      # "YearMEGP","LocationMEGP","EnvVarID_MEGP","fixed_MEGP",
+      # "dimn_KE_MEGP","bandWidth_MEGP","quantile_MEGP",
+      # "b_Iter_MEGP","b_Burnin_MEGP","b_Thin_MEGP","b_Tol_MEGP","b_R2_MEGP","b_Digits_MEGP"
+    # ))
+  # }
+# })
+
+   
+   
   
 ### TargetID Col 
   
@@ -1534,13 +2015,19 @@ server <- function(input,output,session){
 # Start the process in a separate R process
   
   observeEvent(input$FilterSites, {
-    
+
+    showNotification("Computing filter 1 stats …",
+                     id = "filt1_stats", duration = NULL,
+                     type = "message", session = session)
     temp_file0b(tempfile())
     if(!is.null(GenoFilt1_DF())){
       sink(temp_file0b())
       cat(getGenoQCStatsFilt1(Geno_DF(),GenoFilt1_DF(),siteMinCnt(),MAF()))
       sink()
     }
+    removeNotification("filt1_stats")
+    showNotification("Filter 1 stats ready.", type = "message",
+                     duration = 3, session = session)
 
   })
   
@@ -1555,18 +2042,14 @@ output$messageGenoFilt1 <- renderText({
   if(file.exists(temp_file0b())){
     lines <- readLines(temp_file0b(), warn = FALSE)
     mssgGenoFilt1StatsOut(paste(lines, collapse = "\n"))
-    ps$filt1_stats <- mssgGenoFilt1StatsOut()
-    ps$current_stage <- "filtered"
-    ps$maf_threshold <- input$MAF
-    ps$last_updated <- Sys.time()
     return(paste(lines, collapse = "\n"))
   }else {
     return("Waiting for output...")
   }
 })
 
-
-
+  
+  
 ### Filter 2
   
   minNotMissing <- reactive(input$minNotMissing)
@@ -1592,12 +2075,20 @@ output$messageGenoFilt1 <- renderText({
 # Start the process in a separate R process
   
   observeEvent(input$FilterTaxa,{
+
+    showNotification("Computing filter 2 stats …",
+                     id = "filt2_stats", duration = NULL,
+                     type = "message", session = session)
     temp_file0c(tempfile())
     if(!is.null(GenoFilt2_DF())){
       sink(temp_file0c())
       cat(getGenoQCStatsFilt2(GenoFilt1_DF(),GenoFilt2_DF(),minNotMissing()))
       sink()
     }
+    removeNotification("filt2_stats")
+    showNotification("Filter 2 stats ready.", type = "message",
+                     duration = 3, session = session)
+
   })
   
 ### Test output 
@@ -1611,19 +2102,15 @@ output$messageGenoFilt1 <- renderText({
     if(file.exists(temp_file0c())){
       lines <- readLines(temp_file0c(), warn = FALSE)
       mssgGenoFilt2StatsOut(paste(lines, collapse = "\n"))
-      ps$filt2_stats <- mssgGenoFilt2StatsOut()
-      ps$current_stage <- "filtered_2"
-      ps$min_not_missing <- input$minNotMissing
-      ps$last_updated <- Sys.time()
       return(paste(lines, collapse = "\n"))
     }else {
       return("Waiting for output...")
     }
   })
-
-
-
-
+  
+  
+ 
+  
   GenoFilt1_DF <- reactive({
     #browser()
     if(!is.null(GenoFilt1())){ getGenoTas_to_DF(GenoFilt1())}
@@ -1696,14 +2183,20 @@ output$messageGenoFilt1 <- renderText({
   # Start the process in a separate R process
   
   observeEvent(input$Impute, {
-    
+
+    showNotification("Computing imputation stats …",
+                     id = "imp_stats", duration = NULL,
+                     type = "message", session = session)
     temp_file0e(tempfile())
     if(!is.null(GenoImp_DF1())){
       sink(temp_file0e())
       cat(getGenoImp1Stats(Geno_DF(),GenoImp_DF1()))
       sink()
     }
-    
+    removeNotification("imp_stats")
+    showNotification("Imputation stats ready.", type = "message",
+                     duration = 3, session = session)
+
   })
   
   ### Test output 
@@ -1717,18 +2210,14 @@ output$messageGenoFilt1 <- renderText({
     if(file.exists(temp_file0e())){
       lines <- readLines(temp_file0e(), warn = FALSE)
       mssgImpGeno1StatsOut(paste(lines, collapse = "\n"))
-      ps$impute_stats <- mssgImpGeno1StatsOut()
-      ps$current_stage <- "imputed"
-      ps$impute_method <- impMethod()
-      ps$last_updated <- Sys.time()
       return(paste(lines, collapse = "\n"))
     }else {
       return("Waiting for output...")
     }
   })
-
-
-
+  
+  
+  
   ### if you use only reactive, this will throw an error ncol(GenoImp_DF())-5
   
   #genoImpHead <- eventReactive(input$Impute,{paste("Genotype Table with ",ncol(GenoImp_DF())-5," lines and ",nrow((GenoImp_DF()))," markers",sep="")})
@@ -1803,7 +2292,7 @@ output$messageGenoFilt1 <- renderText({
                 numericInput(inputId="nHap",label = "Enter number of haplotypes",value=20,min=2,max=100),
                 numericInput(inputId="nSampRnds",label = "Enter number of sample rounds",value=5,min=2,max=100),
                 tags$br(),
-                actionButton("build_library", "Build Library"),
+                actionButton("build_library", "Build Library")
               
             ),
             box(width=6,title=tags$strong(tags$h3("Impute Genotype Table ")),solidHeader = TRUE,status="primary",
@@ -1811,8 +2300,8 @@ output$messageGenoFilt1 <- renderText({
                 fileInput("founder_file", "Select Founder Files", multiple = FALSE,accept = ".txt"),
                 tags$br(),
                 tags$br(),
-                shinyBS::bsButton("impute_APIdata",label="Impute Data",style="primary",disabled=TRUE),
-            ),
+                shinyBS::bsButton("impute_APIdata",label="Impute Data",style="primary",disabled=TRUE)
+            )
         ),
         tags$br(),
         
@@ -1833,7 +2322,7 @@ output$messageGenoFilt1 <- renderText({
         box(width=12,title="APImputed Geno Stats",solidHeader=TRUE,status="info",
              verbatimTextOutput("messageAPIImpStats")
         )
-      ), 
+      )
      )
      })
       
@@ -2071,6 +2560,38 @@ output$messageGenoFilt1 <- renderText({
   })
   
    
+  # nModels <- reactiveVal(3) 
+   
+  # output$MEPlotsUI <- renderUI({
+    
+    # div(
+      # fluidRow(
+        # tagList(
+          # lapply(1:nModels(), function(i) {
+            # plotOutput(outputId = paste0("plotME", i), height = "500px", width = "100%")
+          # })
+         # )
+      # ),
+      # style = "display: flex; justify-content: center;"  # Prevents horizontal scrolling issues
+    # )
+    
+  # })
+  
+  
+   nModels <- reactiveVal(3)
+  
+  output$MEPlotsUI <- renderUI({
+    req(gpOutputListSTME())
+    div(
+      fluidRow(
+        plotOutput(outputId = "plotMESelected", height = "400px", width = "100%")
+      )
+    )
+  })
+   
+   
+  
+  
   
 #####  
   GenoImp_DF2 <- reactiveVal(NULL)
@@ -2141,9 +2662,100 @@ output$messageGenoFilt1 <- renderText({
   # GenoImp_DF <- reactive(getGenoTas_to_DF(GenoImp(),Geno()))
   # GenoImp_DF <- reactive(getGenoTas_to_DF(GenoImp()))
   # GenoImp_DF <- reactive(as.data.frame(as.matrix(GenoImp())))
-  
-  
-  
+
+
+
+### PC Analysis
+
+  pcGenoTable <- reactive({
+    switch(input$pcGenoSel,
+      "Raw"        = Geno_DF(),
+      "Filtered 1" = GenoFilt1_DF(),
+      "Filtered 2" = GenoFilt2_DF(),
+      "Imputed"    = GenoImp_DF()
+    )
+  })
+
+  pcaMeta <- reactive({
+    req(input$infilePCMeta)
+    fp  <- input$infilePCMeta$datapath
+    ext <- tolower(tools::file_ext(input$infilePCMeta$name))
+    if(ext == "csv"){
+      read.csv(fp, header=TRUE, stringsAsFactors=FALSE, check.names=FALSE)
+    } else {
+      read.table(fp, header=TRUE, sep="\t", stringsAsFactors=FALSE, check.names=FALSE)
+    }
+  })
+
+  output$pcMetaLoaded <- reactive({ !is.null(input$infilePCMeta) })
+  outputOptions(output, "pcMetaLoaded", suspendWhenHidden=FALSE)
+
+  observeEvent(input$infilePCMeta, {
+    cols <- colnames(pcaMeta())
+    updateSelectInput(session, "pcStrainCol", choices=cols, selected=cols[1])
+    updateSelectInput(session, "pcGroupCol",  choices=cols,
+                      selected=if(length(cols) >= 2) cols[2] else cols[1])
+  })
+
+  pcaResult <- reactiveVal(NULL)
+
+  observeEvent(input$RunPCA, {
+    req(pcGenoTable())
+    withProgress(message="Running PC Analysis...", value=0, {
+      pcaResult(getGenoPC(pcGenoTable(), input$nPCsComp))
+    })
+  })
+
+  pcaDF <- reactive({
+    req(pcaResult())
+    df <- pcaResult()$pcDF
+    if(!is.null(input$infilePCMeta) && !is.null(pcaMeta())){
+      meta      <- pcaMeta()
+      strainCol <- input$pcStrainCol
+      groupCol  <- input$pcGroupCol
+      meta[[strainCol]] <- gsub("\\.", "-", meta[[strainCol]])
+      merged <- merge(df, meta[, c(strainCol, groupCol), drop=FALSE],
+                      by.x="Strain", by.y=strainCol, all.x=FALSE)
+      merged <- merged[!duplicated(merged$Strain), ]
+      colnames(merged)[colnames(merged) == groupCol] <- "Group"
+      merged
+    } else {
+      df
+    }
+  })
+
+  output$pcaPlot <- renderPlot({
+    req(pcaDF())
+    df     <- pcaDF()
+    hasGrp <- "Group" %in% colnames(df)
+    p <- ggplot(df, aes(x=PC1, y=PC2))
+    if(hasGrp){
+      p <- p +
+        geom_point(aes(fill=Group), alpha=0.6, size=9, shape=21) +
+        scale_fill_viridis_d(option="D") +
+        guides(fill=guide_legend(override.aes=list(size=8)))
+    } else {
+      p <- p + geom_point(alpha=0.6, size=9, shape=21, fill="steelblue")
+    }
+    p +
+      labs(x="PC 1", y="PC 2") +
+      theme_bw() +
+      theme(
+        legend.position = "bottom",
+        axis.title      = element_text(size=18, face="bold"),
+        legend.title    = element_text(size=18, face="bold"),
+        plot.background = element_rect(fill="white")
+      )
+  }, bg="white")
+
+  output$pcaTable <- renderDT({
+    req(pcaDF())
+    datatable(pcaDF(), options=list(scrollX=TRUE, pageLength=15), rownames=FALSE)
+  })
+
+###
+
+
 ### Merge and Process Data
   
   setTasImpGeno <- reactive(input$setGenoImpTas) 
@@ -2170,7 +2782,6 @@ output$messageGenoFilt1 <- renderText({
 ###### 
   
   #Pheno 
-  
   ## PhenoSE
   
   Pheno <- reactive({
@@ -2211,7 +2822,7 @@ output$messageGenoFilt1 <- renderText({
       title = "Information",
       "Format:",
       tags$ul(
-        tags$li("The pheno file should have the following format: 'GermplasmId','Trait 1',Trait 2',..."),
+        tags$li("The pheno file should have the following format: 'GermplasmId','Trait 1',Trait 2',...")
       ),
       easyClose = TRUE,
       footer = NULL
@@ -2224,7 +2835,7 @@ output$messageGenoFilt1 <- renderText({
       title = "Information",
       "Format:",
       tags$ul(
-        tags$li("The pheno file from METs should have the following format: 'uniqID','Strain','Loc','Year','Test/Other factors','Trait 1','Trait 2',..."),
+        tags$li("The pheno file from METs should have the following format: 'uniqID','Strain','Loc','Year','Test/Other factors','Trait 1','Trait 2',...")
       ),
       easyClose = TRUE,
       footer = NULL
@@ -2305,7 +2916,7 @@ output$messageGenoFilt1 <- renderText({
 ### PhenoME  
   
   PhenoME <- reactive({
-    
+   # browser()
     phenoFileME <- input$infileBLUEsME
     
     ext <- tools::file_ext(phenoFileME$datapath)
@@ -2329,14 +2940,61 @@ output$messageGenoFilt1 <- renderText({
     updateSelectInput(inputId="strainME",choices = colnames(PhenoME()))
   })
   
-  StrainME <- reactive(input$strainME)
+  observeEvent(input$infileBLUEsME, {
+    updateSelectInput(inputId="envME",choices = colnames(PhenoME()))
+  })
   
+  observeEvent(input$infileBLUEsME, {
+    updateSelectInput(inputId="maskVarID",choices = colnames(PhenoME()))
+  })
+  
+   observeEvent(input$infileBLUEsME, {
+    updateSelectInput(inputId="locMECol",choices = colnames(PhenoME()))
+  })
+  
+  observeEvent(input$infileBLUEsME, {
+    updateSelectInput(inputId="yrMECol",choices = colnames(PhenoME()))
+  })
+  
+  
+  maskVar <- reactive(input$maskVarID)
+  observe({ 
+    req(PhenoME())
+	req(maskVar())
+    if(!is.null(maskVar())){
+	
+    updateSelectInput(inputId="maskVarLevID",choices = levels(factor(PhenoME()[,maskVar()]))) 
+   }
+  })
+  
+  
+ ### 
+  
+  isPhenoME <- reactiveVal(FALSE)
+  
+  observeEvent(input$infileBLUEs, {
+     isPhenoME(FALSE)
+  })
+  
+  
+  observeEvent(input$infileBLUEsME,{
+     isPhenoME(TRUE)
+  })
+  
+###  
+  
+  StrainME <- reactive(input$strainME)
   TraitCols <- reactive(input$traitCols)
+  
+  EnvVarME <- reactive(input$envME)
+  LocMEColVar <- reactive(input$locMECol)
+  YrMEColVar <- reactive(input$yrMECol)
+
+
 
   observeEvent(input$traitCols, {
      updateSelectInput(inputId ="traitME",choices = colnames(PhenoME())[which(colnames(PhenoME()) %in% TraitCols())])
   })
-  
   
   
   
@@ -2401,7 +3059,7 @@ output$messageGenoFilt1 <- renderText({
       cat("Summary of selected trait values : \n")
       cat(paste("Trait",names(round(summary(Pheno()[,Trait()[1]]),digits=2)),collapse="\t"))
       cat("\n")
-      for(nT in 1:length(Trait())){
+      for(nT in seq_len(length(Trait()))){
         cat(paste(Trait()[nT],paste(round(summary(Pheno()[,Trait()[nT]]),digits=2),collapse="\t"),sep="\t"))
         cat("\n")
       }
@@ -2461,16 +3119,50 @@ output$messageGenoFilt1 <- renderText({
   IDColsME <- reactive({
      colnames(PhenoME())[which(!as.character(colnames(PhenoME())) %in% as.character(TraitCols()))]
   })
+  
+
+####  
+   
+  stdVarPhData <- reactive({ 
+  
+       if(!is.null(PhenoME()) & !is.null(IDColsME()) & !is.null(EnvVarME()) & !is.null(StrainME())){
+	         
+		  stdizePhVarNames(PhenoME(),IDColsME(),StrainME(),EnvVarME(),LocMEColVar(),YrMEColVar())
+			 
+	   }else{NULL} 
+		
+	})
+
+###  
+  IDColsModME <- reactive({ 
+    if(!is.null(stdVarPhData())){
+	  
+       stdVarPhData()[[2]]
+	}
+  })
+
+  
+  PhenoMEMod <- reactive({ 
+    if(!is.null(stdVarPhData())){
+         stdVarPhData()[[1]]
+	}
+  })
+
+  EnvVarMEMod <- reactive({ 
+    if(!is.null(stdVarPhData())){
+         stdVarPhData()[[3]]
+	}
+  })
+
 
 ##### 
 #####  
- 
   
   phenoMEData <- reactive({
     print("phME In")
     #browser()
     if(!is.null(TraitME())){
-      getPhenoMEData(PhenoME(),TraitME(),nSelTraitsME(),IDColsME(),StrainME())
+      getPhenoMEData(PhenoMEMod(),TraitME(),nSelTraitsME(),IDColsModME(),StrainME())
     }else if(is.null(TraitME())){ 
       checkPhDataME("Select trait and merge data")
     }
@@ -2500,10 +3192,8 @@ output$messageGenoFilt1 <- renderText({
          cat(paste(round(summary(as.numeric(PhenoME()[,TraitME()])),digits = 3),"\t",sep=""))
         }else if(nSelTraitsME()>1){ 
           cat(paste(names(summary((PhenoME()[,TraitME()[1]]))),"\t",sep=""))
-          cat("\n")
-          
-          for(nSel in 1:nSelTraitsME()){
-            
+          cat("\n")          
+          for(nSel in seq_len(nSelTraitsME())){
             cat(paste(round(summary(as.numeric(PhenoME()[,TraitME()[nSel]])),digits = 3),"\t",sep=""))
             cat("\n")
           }
@@ -2526,14 +3216,15 @@ output$messageGenoFilt1 <- renderText({
     }else {
       return("Waiting for output...")
     }
-  })
-#   
+   })
+
+   
 #   
 # ### Merge geno and pheno data    
 
  # MergeOR <- reactive({input$MergeGP | input$MergeGPME})
   
-  isPhenoME <- reactive(input$chkPhenoME)
+ 
 
   mergedData <-  reactiveVal(NULL)
   
@@ -2574,21 +3265,25 @@ output$messageGenoFilt1 <- renderText({
       
 #####   
   checkPhDataME <- reactiveVal(NULL)
+
+  temp_file003a <- reactiveVal('none')
   
   observeEvent(input$MergeGPME,{
         
        # browser()
         print("mergeIn")
+		print(paste("MEData",isPhenoME(),sep="-"))
         if(!is.null(dim(GenoPre()))){
           t_Geno <- reactive(GenoPre())
         }else{t_Geno <-reactive(NULL)}
-        if(!is.null(TraitME())){
+        
+		if(!is.null(TraitME())){
          withProgress(message = 'Merging Pheno and Geno Data', value = 0,{
-    
-          
+             
+          errorMessages3 <- NULL 
+			 
           if(isPhenoME()){
-            
-            mergeOutME <- tryCatch({
+             mergeOutME <- tryCatch({
               withCallingHandlers({
                 getMergedDataME(phenoMEData(),t_Geno(),TargetIDs())
               }, warning = function(w){
@@ -2596,19 +3291,27 @@ output$messageGenoFilt1 <- renderText({
                 # Capture the warning message
                 warningMessage <- conditionMessage(w)
                 print(paste("Warning captured:", warningMessage))
-                
-                # Invoke the default warning handler (optional)
                 invokeRestart("muffleWarning")
-              }, error=function(e) {
-                print(paste("Error encountered:", e$message))
               })
-            })
+			  }, error=function(e) {
+			    errorMessage <- conditionMessage(e)
+                print(paste("Error encountered:", e$message))
+				if(errorMessage!=" "){
+					 errorMessages3 <<- errorMessage
+				}
+				
+              })
+            }
+		  })
             
-            mergedData(mergeOutME)
-            
-          }      
-        })
-        }else if(is.null(TraitME())){ 
+          mergedData(mergeOutME)
+		  sink(temp_file003a())
+	      cat(dim(mergeOutME))
+		  if(length(mergeOutME)==1){
+			cat(mergeOutME)
+		  }
+		  sink()
+		}else if(is.null(TraitME())){ 
           checkPhDataME("Select trait and merge data")
         }
   })
@@ -2616,9 +3319,9 @@ output$messageGenoFilt1 <- renderText({
   output$MssgTrait <- renderText({
     checkPhDataME()
   })
+
 ###
-# 
-# 
+
 
 ####
 
@@ -2648,9 +3351,8 @@ output$messageGenoFilt1 <- renderText({
       mergedData()
     }
   })
-  
-### Plot distribution of trait values across Env  
-  
+
+
   DT_Filt_List <- reactive({
     print("prIn2")
     if(isPhenoME() && class(processedData())=="list"){
@@ -2666,38 +3368,39 @@ output$messageGenoFilt1 <- renderText({
 
   
   
-###  
+###  ME Plot Distribution of Pheno val ax Env 
   
   plotData <- reactiveVal(NULL)
-  
- # observeEvent(input$traitME,{
-  
+    
   observe({ 
      
     req(nSelTraitsME())
     req(DT_Filt_List())
     req(TraitME())
     
-     
-    
-    print("in")
+	print("in")
     if(nSelTraitsME()==1 && !is.null(TraitME())){
       print("in1")
-      tryCatch({
+      plt <- tryCatch({
         withCallingHandlers({
-          plotData(getPhenoDistbnPlots(DT_Filt_List(),TraitME(),1,outResults_Dir()))
+          getPhenoDistbnPlots(DT_Filt_List(),TraitME(),1,EnvVarME(),outResults_Dir())
          }, warning = function(w){
-          # This function will execute if a warning is issued
+          
+		  # This function will execute if a warning is issued
           # Capture the warning message
           warningMessage <- conditionMessage(w)
           print(paste("Warning captured:", warningMessage))
           
           # Invoke the default warning handler (optional)
           invokeRestart("muffleWarning")
-         }, error=function(e) {
+         })
+		}, error=function(e) {
           print(paste("Error encountered:", e$message))
-        })
       })
+        
+	  if(is_ggplot(plt)){	  
+	    plotData(plt)
+	  }else{plotData(NULL)}
       
     }else if(nSelTraitsME()>1 & !is.null(DT_Filt_List()) & !is.null(TraitME())){
        
@@ -2705,7 +3408,7 @@ output$messageGenoFilt1 <- renderText({
            
          tryCatch({
              withCallingHandlers({
-               getPhenoDistbnPlots(DT_Filt_List(),TraitME()[loc_i],loc_i,outResults_Dir())
+               getPhenoDistbnPlots(DT_Filt_List(),TraitME()[loc_i],loc_i,EnvVarME(),outResults_Dir())
              }, warning = function(w){
                # This function will execute if a warning is issued
                # Capture the warning message
@@ -2714,11 +3417,12 @@ output$messageGenoFilt1 <- renderText({
                
                # Invoke the default warning handler (optional)
                invokeRestart("muffleWarning")
-             }, error=function(e) {
+             })
+			 }, error=function(e) {
                print(paste("Error encountered:", e$message))
              })
           })
-        })
+        				
         plotData(plotList)
     }else if(is.null(TraitME())){ 
         plotData(NULL)
@@ -2726,18 +3430,18 @@ output$messageGenoFilt1 <- renderText({
   })
     
    
-# Render the main plot
+#Render the main plot
 
  output$distPlots <- renderPlot({ 
-    if(nSelTraitsME()==1){
+    if(nSelTraitsME()==1 & !is.null(plotData())){
      print("plLD")
-    return(plotData())
-   }
+     return(plotData())
+    }
  })
  
  # Define a reactive expression to generate renderPlot functions for each trait
  plotRenderList <- reactive({
-   if (nSelTraitsME() > 1){
+   if(nSelTraitsME() > 1){
      print("plLD_Mult")
      lapply(1:nSelTraitsME(), function(i) {
        renderPlot({
@@ -2747,7 +3451,8 @@ output$messageGenoFilt1 <- renderText({
    }
   })
  
- # Render individual plots for each trait using renderPlot functions generated in plotRenderList
+ 
+# Render individual plots for each trait using renderPlot functions generated in plotRenderList
  
  outputListPhME <- reactiveVal(list())
  
@@ -2760,9 +3465,7 @@ output$messageGenoFilt1 <- renderText({
  })
  
 
-# Link plotRenderList and outputList
- 
- #observeEvent(input$traitME,{
+#### Link plotRenderList and outputList
    
  observe({
    req(nSelTraitsME())
@@ -2779,8 +3482,6 @@ output$messageGenoFilt1 <- renderText({
    }
  })
      
- 
-
 #### 
 
 output$LocDistributionME <- renderUI({
@@ -2809,7 +3510,7 @@ observeEvent(input$trait,{
     cat("Summary of selected trait values : \n")
     cat(paste("Trait",paste(names(summary(Pheno()[,Trait()[1]])),collapse="\t"),sep="\t"))
     cat("\n")
-    for(nT in 1:length(Trait())){
+    for(nT in c(1:length(Trait()))){
       cat(paste(Trait()[nT],paste(round(summary(Pheno()[,Trait()[nT]]),digits=2),collapse="\t"),sep="\t"))
       cat("\n")
     }
@@ -2855,7 +3556,7 @@ observeEvent(input$traitME,{
       cat(paste("Trait",paste(names(summary((PhenoME()[,TraitME()[1]]))),"\t",sep=""),sep="\t"))
       cat("\n")
       
-      for(nSel in 1:nSelTraitsME()){
+      for(nSel in c(1:nSelTraitsME())){
         
         cat(paste(TraitME()[nSel],paste(round(summary(as.numeric(PhenoME()[,TraitME()[nSel]])),digits = 3),"\t",sep=""),sep="\t"))
         cat("\n")
@@ -2881,7 +3582,7 @@ output$messageMergeTrtME <- renderText({
 })
 
 
-
+#################################################################
 #### Enviromics 
  
 LocCoords <- reactive({
@@ -3075,6 +3776,8 @@ observe({
   }
 
 })
+
+
   
   
 ### Test output 
@@ -3094,19 +3797,18 @@ output$messageMergedGeno <- renderText({
   }
 })
 
-#####
 
+
+#### Merge Geno Pheno Data for ME 
 
 temp_file3h <- reactiveVal('none')
 
-
 # Start the process in a separate R process
-# 
 observe({
   if(isPhenoME()){
    req(mergedData())
-   mergeStatus <- reactive(mergedData()[[4]])
-   missingStatus <- reactive(mergedData()[[3]])
+   mergeStatus <- reactive(mergedData()$`mergeSuccess`)
+   missingStatus <- reactive(mergedData()$`mergeStatus`)
   
    temp_file3h(tempfile())
    sink(temp_file3h())
@@ -3118,10 +3820,10 @@ observe({
       #cat(paste("The merged data table has training data for ",nrow(mergedData()[[1]])," genotypes and ",ncol(mergedData()[[1]])," markers \n",sep=""))
       #cat("\n")
       if(!is.null(mergedData()[[2]])){
-        cat(paste("The merged data table has target data for ",nrow(mergedData()[[2]][[1]])," genotypes and ",ncol(mergedData()[[2]][[1]])," markers \n",sep=""))
+        cat(paste("The merged data table contains data for ",nrow(mergedData()[[2]][[1]])," genotypes and ",ncol(mergedData()[[2]][[1]])," markers \n",sep=""))
         cat("\n")
         
-      }else{cat(paste("Target data is not defined. Please upload target data or target line IDs.\n"))}
+      }else{cat(paste("The merged data table does not contain genotypic data. Please check your input data and try again.\n"))}
       
       cat(paste("The following IDs were missing in geno table, but were present in pheno table: ",paste(unlist(missingStatus()[[1]]),collapse=", "),"\n",sep=""))
       cat(paste("The following IDs were missing in pheno table, but were present in geno table: ",paste(unlist(missingStatus()[[2]]),collapse=", "),"\n"),sep="")
@@ -3147,8 +3849,6 @@ output$messageMergedGenoME <- renderText({
 
 
 #########
-
-
   
  observeEvent(input$MergeGP, {
     updateNumericInput(inputId ="noCandidates",value= nrow(processedData()[[1]]),min =2, max=nrow(processedData()[[1]]))}) 
@@ -3179,6 +3879,7 @@ output$messageMergedGenoME <- renderText({
     
   })
   
+###
  
   temp_file4b <- reactiveVal(NULL)
   
@@ -3262,7 +3963,7 @@ output$messageMergedGenoME <- renderText({
           cat("TSOptOutputList updated successfully.\n")
          
          # Return the final TSOptOutputList
-          return(TSOptOutputList)
+          return(list(TSOptOutputList,Train_STPGA,Train_Random))
           cat("\n")
         }else{return(NULL)}
         
@@ -3297,6 +3998,8 @@ output$messageMergedGenoME <- renderText({
   
   SEOptTSMssg <- reactiveVal(NULL)
   TSOptOutputTab <- reactiveVal(NULL)
+  Train_STPGA <- reactiveVal(NULL)
+  Train_Random <- reactiveVal(NULL)
   processComplete4b <- reactiveVal(FALSE)
   
   # Reactive expression to check process status and read temp file
@@ -3315,8 +4018,12 @@ output$messageMergedGenoME <- renderText({
         lines <- readLines(temp_file4b(), warn = FALSE)
         txt <- paste(lines, collapse = "\n")
         processComplete4b(TRUE)
-        TSOptOutputTab(rProcess4b()$get_result()) 
-        SEOptTSMssg(paste(txt, "\n Computations completed", collapse = "\n"))
+		TSOptOutput <- rProcess4b()$get_result()
+        #TSOptOutputTab(rProcess4b()$get_result()) 
+		TSOptOutputTab(TSOptOutput[[1]]) 
+        Train_STPGA(TSOptOutput[[2]])
+		Train_Random(TSOptOutput[[3]])
+		SEOptTSMssg(paste(txt, "\n Computations completed", collapse = "\n"))
         return(paste(txt, "\n Computations completed", collapse = "\n"))
       } else {
         return("Waiting for output...")
@@ -3330,6 +4037,14 @@ output$messageMergedGenoME <- renderText({
   output$messageOptTS <- renderText({ 
     processStatus4b()
   })
+  
+  outputTS_CV_Tab <- reactive({
+    if(!is.null(TSOptOutputTab())){
+	
+	 TSOptOutputTab()
+    }
+  })
+
   
   
   tsOptHead <- eventReactive(input$Optimize,{paste("Cross Validation Accuracies")})
@@ -3352,8 +4067,8 @@ output$messageMergedGenoME <- renderText({
     
     observe({ 
     
-    okMssgTS <- "Data OK for optimization of training set.\n"
-    MssgTS <- "Data not suitable for optimizaiton of training set using the current method"
+    okMssgTS <- "	Data OK for optimization of training set.\n"
+    MssgTS <- "	 Data not suitable for optimizaiton of training set using the current method"
     
     if(!is.null(checkSEData())){
       if(checkSEData()){ 
@@ -3601,7 +4316,7 @@ output$messageMergedGenoME <- renderText({
          
          if(nSelTraits >1){
            PATableComb <- c()
-           for(nSelT in 1:nSelTraits){
+           for(nSelT in c(1:nSelTraits)){
              cat(paste("Running Cross Validation for ",unlist(Trait)[nSelT],"\n",sep=""))    
              PATab <- getemCVR(predictionData,unlist(Trait)[nSelT],nTraits,k,nIter)
              PATable <- round(PATab[c("emRR","emBB","emBL")],digits=2)
@@ -3656,12 +4371,7 @@ output$messageMergedGenoME <- renderText({
          
          processComplete5a(TRUE)
          cvrOutputListST(rProcess5a()$get_result()) /
-           STCVMssg(paste(txt, "\n Cross Validation Completed", collapse = "\n"))
-         ps$cv_results <- tryCatch(cvrOutputListST()[[1]], error = function(e) NULL)
-         ps$current_stage <- "cv_done"
-         ps$cv_k <- tryCatch(k(), error = function(e) NULL)
-         ps$cv_niter <- tryCatch(nIter(), error = function(e) NULL)
-         ps$last_updated <- Sys.time()
+           STCVMssg(paste(txt, "\n Cross Validation Completed", collapse = "\n"))  
            return(paste(txt, "\n Cross Validation Completed", collapse = "\n"))
          
        }else {
@@ -3680,37 +4390,43 @@ output$messageMergedGenoME <- renderText({
    
 ######
   
+  kMT <- reactive(input$kMT)
+  nIterMT <- reactive(input$nIterMT)
+  mtCVMet <- reactive(input$mtCVMet) 
+  
   temp_file5b <- reactiveVal('none')
   processComplete5b <- reactiveVal(FALSE)
   cvrOutputListMT <- reactiveVal(NULL)
   
   # Start the background process and return rProcess
   rProcess5b <- eventReactive(input$CrossValidationMT, {
-    
+    #browser()
     # Path for the temporary file
     temp_file5b(tempfile())
   
     if(checkMTData()==TRUE){
     # Start the process in a separate R process
-    callr::r_bg(function(getMTCVR, predictionData, Trait, nTraits, k, nIter, temp_file5b_path){
+    callr::r_bg(function(getMTCVR, predictionData, Trait, nTraits, k, nIter, mtCVMet, temp_file5b_path){
       library(BGLR)
       library(rrBLUP)
       library(NAM)
      
       sink(temp_file5b_path)
-      result <- getMTCVR(predictionData, Trait, nTraits, k, nIter)
+      result <- getMTCVR(predictionData, Trait, nTraits, k, nIter,mtCVMet)
       sink()
       result
     }, args = list(
       getMTCVR = getMTCVR,
       predictionData = predictionData(),
       Trait = unlist(Trait()),
-      nTraits = nTraits(),
-      k = k(),
-      nIter = nIter(),
+      nTraits = nSelTraits(),
+      k = kMT(),
+      nIter = nIterMT(),
+	    mtCVMet= mtCVMet(),
       temp_file5b_path = temp_file5b()
     ), stdout = temp_file5b(), stderr = temp_file5b())
     
+      #result <- getMTCVR(predictionData(),Trait(), nSelTraits(), kMT(), nIterMT(),mtCVMet())
     }else if(checkMTData()==FALSE){
       
       sink(temp_file5b())
@@ -3771,12 +4487,26 @@ output$messageMergedGenoME <- renderText({
   })
   
   
-  observeEvent(input$infileBLUEsME, {
-    updateSelectInput(inputId ="fixedMECV",choices = IDColsME())
+##
+  # observeEvent(input$infileBLUEsME, {
+    # updateSelectInput(inputId ="fixed_MECV",choices = IDColsME())
+  # })
+##
+  # observeEvent(input$infileBLUEsME, {
+    # updateSelectInput(inputId ="EnvVarID_MECV",choices = IDColsME(),selected=(EnvVarME()))
+  # })
+
+  observe({
+    req(EnvVarME())
+	req(IDColsME())
+	updateSelectInput(inputId ="fixed_MECV",choices = IDColsME(),selected=EnvVarME())
   })
-  
-  observeEvent(input$infileBLUEsME, {
-    updateSelectInput(inputId ="EnvVarIDCV",choices = IDColsME())
+
+
+  observe({
+    req(EnvVarME())
+	req(IDColsME())
+    updateSelectInput(inputId ="EnvVarID_MECV",choices = IDColsME(),selected=(EnvVarME()))
   })
   
   kCV <- reactive(input$kME)
@@ -3784,8 +4514,8 @@ output$messageMergedGenoME <- renderText({
 
   LocationMECV <- reactiveVal(NULL)
   YearMECV <- reactiveVal(NULL)
-  fixMECV <- reactiveVal(NULL)
-  varEnvCV <- reactiveVal(NULL)
+  fix_MECV <- reactiveVal(NULL)
+  varEnv_MECV <- reactiveVal(NULL)
   
 ###  
   processComplete6 <- reactiveVal(FALSE)
@@ -3801,7 +4531,7 @@ output$messageMergedGenoME <- renderText({
    
   temp_file6 <- reactiveVal('none')
   CVMet <- reactive(input$CVMet)
-  factVar <- reactive(input$CVFactor)
+  factVar_MECV <- reactive(input$MECVFactor)
  
 ### 
    
@@ -3814,13 +4544,13 @@ output$messageMergedGenoME <- renderText({
     if(CVMet()!= "CV_LOFO"){
       LocationMECV("All")
       YearMECV("All")
-      fixMECV("Loc")
-      varEnvCV("Loc")
+      fix_MECV(input$fixed_MECV)
+      varEnv_MECV(input$EnvVarID_MECV)
     }else if(CVMet() == "CV_LOFO"){
       YearMECV(input$YearMECV)
       LocationMECV(input$LocationMECV)
-      fixMECV(input$fixedMECV)
-      varEnvCV(input$EnvVarIDCV)
+      fix_MECV(input$fixed_MECV)
+      varEnv_MECV(input$EnvVarID_MECV)
     }
     
      CV_run_Tab(CV_run_Tab()+1)
@@ -3842,10 +4572,19 @@ output$messageMergedGenoME <- renderText({
   
 #### 
  
-  observeEvent(input$infileBLUEsME, {
-    updateSelectInput(inputId ="CVFactor",choices = IDColsME())
+  # observeEvent(input$infileBLUEsME, {
+   # updateSelectInput(inputId ="MECVFactor",choices = IDColsME(),selected= EnvVarME())
+  # })
+
+  observe({
+   req(EnvVarME())
+   req(IDColsME())
+
+   updateSelectInput(session,inputId ="MECVFactor",choices = IDColsME(),selected= EnvVarME())
+
   })
-  
+
+
 ### 
   
   
@@ -3896,6 +4635,8 @@ output$messageMergedGenoME <- renderText({
   })
   
   
+ 
+  
   
   output$MssgMEOK <- renderText({
     Mssg3CVROK()
@@ -3914,30 +4655,76 @@ output$messageMergedGenoME <- renderText({
   })
   
  
+ ### Model params  
+  
+ reaction_MECV <- reactive(input$reaction_MECV)
+ fitEnvCovs_MECV <- reactive(input$fitEnvCovs_MECV)
+ 
+ GenK_CV <- reactiveVal(NULL) 
+  
+ KGMethod_MECV <- reactive({
+    if(input$GKernelMet_MECV =="Linear"){"GB"}else if(input$GKernelMet_MECV =="Gaussian"){"GK"}
+ })
+ 
+ ### Kernel params MECV 
+ dim_KE_MECV <- reactive(input$dimn_KE_MECV)
+ bandWdth_MECV <- reactive(input$bandWidth_MECV)
+ prQntile_MECV <- reactive(input$quantile_MECV)
+  
+ ### MCMC params MECV
+ b_Iter_MECV <- reactive(input$b_Iter_MECV) 
+ b_Burnin_MECV <- reactive(input$b_Burnin_MECV)  
+ b_Thin_MECV <- reactive(input$b_Thin_MECV) 
+ b_Tol_MECV <- reactive(input$b_Tol_MECV) 
+ b_R2_MECV <- reactive(input$b_R2_MECV) 
+ b_Digits_MECV <- reactive(input$b_Digits_MECV) 
+ 
+ stdCVNames <- reactive({ 
+  	  if(!is.null(IDColsME()) & !is.null(StrainME()) & !is.null(EnvVarME()) & !is.null(varEnv_MECV()) & !is.null(fix_MECV())){ 
+	  	stdizeCVCovarNames(IDColsME(),StrainME(),EnvVarME(),varEnv_MECV(),fix_MECV(),factVar_MECV())
+	  }
+ })
+      
+   
+ varEnv_MECV_Mod <- reactive({ 
+    if(!is.null(stdCVNames())){ 
+      stdCVNames()[[1]]
+	}
+ })	
+	
+ fix_MECV_Mod <- reactive({
+     if(!is.null(stdCVNames())){
+         stdCVNames()[[2]]
+	  }
+ })
+
+ factVar_MECV_Mod <- reactive({
+     if(!is.null(stdCVNames())){
+         stdCVNames()[[3]]
+	  }
+ })
+
+
+
 # Start the background process and return rProcess
  
  rProcess6 <- eventReactive(input$CrossValidationME,{
-   
-   
-   #browser()
-   
+ 
+    #browser()
     # Path for the temporary file
     temp_file6(tempfile())
-    
-    #ME_argList <- list(DT_1_Filt_List,genoDat_List,traits,KG,KE,CVMet,factVar,KMethod,FitEnvModels,fixedME,envVar,IDColsME,LocME,YrME)
-    
+          
     if(checkMEData()==TRUE){
-    # Start the process in a separate R process ## fitMEModels_LOF_CV,fitMEModels_CV
-    callr::r_bg(function(getME_CV,DT_1_Filt_List,genoDat_List,traits,KG,KE,CVMet,factVar,k,niter,KMethod,FitEnvModels,fixedME,envVar,IDColsME,IDColME,LocME,YrME,temp_file6_path,FN) {
+     # Start the process in a separate R process ## fitMEModels_LOF_CV,fitMEModels_CV
+     callr::r_bg(function(getME_CV,DT_1_Filt_List,genoDat_List,traits,KG,KE,CVMet,factVar,k,niter,KMethod,FitEnvModels,Reaction,dimension_KE,bandwidth,quantil,fixedME,envVar,IDColsME,IDColME,LocME,YrME,b_Iter,b_Burnin,b_Thin,b_Tol,b_r2,b_digits,temp_file6_path,FN) {
       library(BGLR)
       library(BGGE)
       library(EnvRtype)
       library(foreach)
-      library(doParallel)
-      registerDoParallel(5)
+     
       source(FN)
       sink(temp_file6_path)
-      result <- getME_CV(DT_1_Filt_List,genoDat_List,traits,KG,KE,CVMet,factVar,k,niter,KMethod,FitEnvModels,fixedME,envVar,IDColsME,IDColME,LocME,YrME)
+      result <- getME_CV(DT_1_Filt_List,genoDat_List,traits,KG,KE,CVMet,factVar,k,niter,KMethod,FitEnvModels,Reaction,dimension_KE,bandwidth,quantil,fixedME,envVar,IDColsME,IDColME,LocME,YrME,b_Iter,b_Burnin,b_Thin,b_Tol,b_r2,b_digits)
       sink()
       result
     }, args = list(
@@ -3945,29 +4732,37 @@ output$messageMergedGenoME <- renderText({
       DT_1_Filt_List = DT_Filt_List(),
       genoDat_List = genoDat_List(),
       traits = TraitME(),
-      KG = NULL,
-      KE= NULL, 
+      KG = GenK_CV(),
+      KE= EnvK(), 
       CVMet= CVMet(),
-      factVar= factVar(),  
+      factVar= factVar_MECV_Mod(),
       k= kCV(),
       niter=nIterCV(),
-      KMethod= "GK",
-      FitEnvModels= fitEnvCovs(),
-      fixedME= fixMECV(),
-      envVar= varEnvCV(),
-      IDColsME= IDColsME(),
+      KMethod= KGMethod_MECV(),
+      FitEnvModels= fitEnvCovs_MECV(),
+	  Reaction = reaction_MECV(),
+	  dimension_KE = dim_KE_MECV(),
+	  bandwidth = bandWdth_MECV(),
+	  quantil = prQntile_MECV(),
+      fixedME= fix_MECV_Mod(),
+      envVar= varEnv_MECV_Mod(),
+      IDColsME= IDColsModME(),
       IDColME= IDColME(),
       LocME= LocationMECV(),
-      YrME=YearMECV(),
+      YrME= YearMECV(), 
+	  b_Iter= b_Iter_MECV(), 
+      b_Burnin=b_Burnin_MECV(),
+      b_Thin = b_Thin_MECV(),
+      b_Tol= b_Tol_MECV(),
+      b_r2= b_R2_MECV(),
+      b_digits= b_Digits_MECV(), 
       temp_file6_path = temp_file6(),
       FN=FN
     ), stdout = temp_file6(), stderr = temp_file6())
       
-      
-      # result <- getME_CV(DT_Filt_List(),genoDat_List(),TraitME(),NULL,NULL,CVMet(),factVar(),kCV(),nIterCV(),"GK",fitEnvCovs(),fixMECV(),varEnvCV(),IDColsME(),IDColME(),LocationMECV(),YearMECV())
-      
-      
-    } else if(checkMEData()==FALSE){ 
+       #result <- getME_CV(DT_Filt_List(),genoDat_List(),TraitME(),NULL,NULL,CVMet(),factVar_MECV(),kCV(),nIterCV(),"GK",fitEnvCovs_MECV(),reaction_MECV(),dim_KE_MECV(),bandWdth_MECV(),prQntile_MECV(),fix_MECV_Mod(),varEnv_MECV_Mod(),IDColsME(),IDColME(),LocationMECV(),YearMECV(),b_Iter_MECV(),b_Burnin_MECV(),b_Thin_MECV(),b_Tol_MECV(),b_R2_MECV(),b_Digits_MECV())
+       
+    }else if(checkMEData()==FALSE){ 
       
        sink(temp_file6())
        cat("Current data is not suitable for multi-environmental CV")
@@ -3976,7 +4771,6 @@ output$messageMergedGenoME <- renderText({
     }
   })
 
-#### 
  
  
  
@@ -3987,7 +4781,7 @@ output$messageMergedGenoME <- renderText({
   processStatus6 <- reactive({
     invalidateLater(1000, session) # Update every second
     
-    if (!is.null(rProcess6()) && rProcess6()$is_alive()) {
+    if (!is.null(rProcess6()) && rProcess6()$is_alive()){
       if (file.exists(temp_file6())) {
         lines <- readLines(temp_file6(), warn = FALSE)
         return(paste(lines, collapse = "\n"))
@@ -4021,12 +4815,12 @@ output$messageMergedGenoME <- renderText({
   MECV_Out_List_Init <- reactive({ 
     a <- list() 
     nCVMet <- length(c("CV1","CV2","CV0","CV00","CV_LOFO"))
-    for(i in 1:nCVMet){a[[i]] <- 0}
+    for(i in seq_len(nCVMet)){a[[i]] <- 0}
     names(a) <- c("CV1","CV2","CV0","CV00","CV_LOFO")
     a
   })
   
-  MECV_Out_List <- reactiveVal()
+  MECV_Out_List <- reactiveVal(NULL)
   
   # Initialize the reactive value within an observe or observeEvent
   observeEvent(input$infileBLUEsME,{
@@ -4104,29 +4898,63 @@ output$messageMergedGenoME <- renderText({
 ## & CV_run_Tab()==CV_out_Tab() & CV_run_Tab()==CV_out_Tab()
   
   
-  cvrOutputListME <- reactive({
-    if(!is.null(MECV_Out())){
-      getOutTab_ME_CV(MECV_Out(),CVMet(),TraitME())
-    }else{NULL}
-  })
+  # cvrOutputListME <- reactive({
+    # if(!is.null(MECV_Out())){
+      # getOutTab_ME_CV(MECV_Out(),CVMet(),TraitME())
+    # }else{NULL}
+  # })
   
   
  
-dummyOut <- reactive({ 
+# dummyOut <- reactive({ 
+   # if(!is.null(cvrOutputListME())){
+      # b <- MECV_Out_List()
+      # cvmetVar <- CVMet()
+      # cvmetVarInd <- which(names(b) %in% cvmetVar)
+      # b[[cvmetVarInd]] <-  cvrOutputListME()
+      # MECV_Out_List(b) 
+      # write.csv(as.data.frame(cvrOutputListME()),paste(outResults_Dir(),"/","ME_",cvmetVar,"_OutTable.csv",sep=""))
+   # }
+# })
+ 
+# observe({
+  # MECV_Out_List()
+  # dummyOut()
+# })
+
+
+cvrOutputListME <- reactive({
+
+    if(!is.null(MECV_Out())){
+	   fit <- MECV_Out()$results[[1]]
+	   CVMET <- CVMet()
+	   summarize_ME_CV_fits(fit,cvMet=CVMET)
+    }else{NULL}
+})
+  
+ 
+ dummyOut <- reactive({ 
    if(!is.null(cvrOutputListME())){
       b <- MECV_Out_List()
+	    d <- MECV_Out_List()
       cvmetVar <- CVMet()
       cvmetVarInd <- which(names(b) %in% cvmetVar)
-      b[[cvmetVarInd]] <-  cvrOutputListME()
+      b[[cvmetVarInd]] <-  cvrOutputListME()$metrics_summary
+	    d[[cvmetVarInd]] <- cvrOutputListME()$metrics_long
       MECV_Out_List(b) 
-      write.csv(as.data.frame(cvrOutputListME()),paste(outResults_Dir(),"/","ME_",cvmetVar,"_OutTable.csv",sep=""))
+	  
+	  if(!is.null(outResults_Dir()) & outResults_Dir()!=" " & outResults_Dir()!=""){
+        write.csv(as.data.frame(b[[cvmetVarInd]]),paste(outResults_Dir(),"/","ME_",cvmetVar,"_OutTable.csv",sep=""))
+	    write.csv(as.data.frame(d[[cvmetVarInd]]),paste(outResults_Dir(),"/","ME_",cvmetVar,"_OutTable_LongFmt.csv",sep=""))
+	  }else{print("Set output dir in app home page")}
    }
-})
+ })
  
 observe({
   MECV_Out_List()
   dummyOut()
 })
+
 
 ####
 
@@ -4170,6 +4998,7 @@ output$emCVRME <- renderTable({
   optTS <-  reactive({ 
     if(TS() == "Complete Input Genotype Set"){
       optimTS <- NULL
+      	  
     }else if(TS() == "Optimal Train Set from Step 3"){
       
       optimTS <- Train_STPGA()[[2]]
@@ -4180,9 +5009,39 @@ output$emCVRME <- renderTable({
     (optimTS)
   })
   
+   
   ## GP  Models   
   
+  completeTSSize <- reactive({ 
+        if(is.null(optTS())){ 
+		    nrow(processedData()[[1]])
+		}
+  })
+  
+  predictionData <- reactive({  
+        if(is.null(optTS())){ 
+		   getPredictionData(processedData(),completeTSSize())
+	    }else if(!is.null(optTS())){ 
+		    getPredictionData(processedData(),noCandidates())
+		}
+  })  
+  
   ### /// & Fixed()!= "NULL" ///| Fixed()== "NULL"
+  
+  TSName <-  reactive({ 
+    if(TS() == "Complete Input Genotype Set"){
+      tsName <- "CompleteTS"
+      	  
+    }else if(TS() == "Optimal Train Set from Step 3"){
+      
+      tsName <- "STPGA_TS"
+    }else if(TS() == "Random Train Set from Step 3"){
+      tsName <- "Random_TS"
+    }
+    tsName
+  })
+  
+  
   
   GPModelST <- reactive(input$GPModelST)
   Fixed <- reactive(input$fixed)
@@ -4197,67 +5056,7 @@ output$emCVRME <- renderTable({
   })
   
   
-  # 
-  # outputList <- eventReactive(input$RunPredictionsST,{
-  #   if(nSelTraits()==1){
-  #     #browser()
-  #     outputDF <-  withProgress(message = 'Running Computations', value = 0, {
-  #       getRankedPredictedValues(predictionData(),nTraits(),unlist(Trait()),GPModelST(),fixedX=Fixed(),fixedData=fixedData_List(),optTS())})
-  #     return(outputDF)
-  #   }else if(nSelTraits()>1){
-  #     outputDFComb <- c()
-  #     for(nSelT in 1:nSelTraits()){
-  #       i <- reactive(nSelT)
-  #       outputDF <-  withProgress(message = 'Running Computations', value = 0, {
-  #       getRankedPredictedValues(predictionData(),nTraits(),unlist(Trait())[i()],GPModelST(),fixedX=Fixed(),fixedData=fixedData_List(),optTS())})
-  #       outputDFComb <- cbind(outputDFComb,outputDF[,2])
-  #     } 
-  #     outputDFComb <- cbind(outputDF[,1],outputDFComb,outputDF[,3])
-  #     colnames(outputDFComb) <- c("GermplasmID",unlist(Trait()),"UpperBound of Reliability")
-  #     return(outputDFComb)
-  #   }
-  #   
-  # })
-  
-  # 
-  # 
-  # 
-  # outputList <- eventReactive(input$RunPredictionsST, {
-  #   # Case for single selected trait
-  #   if (nSelTraits() == 1) {
-  #     
-  #     outputDF <- withProgress(message = 'Running Computations', value = 0, {
-  #       getRankedPredictedValues(predictionData(), nTraits(), unlist(Trait()), GPModelST(), fixedX = Fixed(), fixedData = fixedData_List(), optTS())
-  #     
-  #     })
-  #     return(outputDF)
-  #     
-  #     # Case for multiple selected traits
-  #   } else if (nSelTraits() > 1) {
-  #     outputDFComb <- NULL
-  #     
-  #     for (nSelT in 1:nSelTraits()) {
-  #       # Use the index directly in the loop
-  #       outputDF <- withProgress(message = paste('Running Computations for trait', nSelT), value = 0, {
-  #         getRankedPredictedValues(predictionData(), nTraits(), unlist(Trait())[nSelT], GPModelST(), fixedX = Fixed(), fixedData = fixedData_List(), optTS())
-  #       })
-  #       
-  #       # Combine columns - the second column is trait-specific values
-  #       if (is.null(outputDFComb)) {
-  #         outputDFComb <- outputDF  # Initialize with the first set (including UB of reliability)
-  #       }else {
-  #         outputDFComb <- merge(outputDFComb, outputDF,by="LineID")  # Append the trait-specific predicted values and UB reliability
-  #       }
-  #       
-  #     }
-  #     
-  #     # Add proper column names for the combined data frame
-  #     colnames(outputDFComb) <- c("GermplasmID", unlist(Trait()), "UpperBound of Reliability")
-  #     
-  #     return(outputDFComb)
-  #   }
-  # })
-  # 
+ ###############
   
   
   temp_file7a <- reactiveVal('none')
@@ -4290,7 +5089,7 @@ output$emCVRME <- renderTable({
           trOutputDFComb <- NULL
           tstOutputDFComb <- NULL
           
-          for(nSelT in 1:nSelTraits){
+          for(nSelT in seq_len(nSelTraits)){
             cat(paste("Running Computations for ",unlist(Trait)[nSelT],"\n",sep=""))    
             outDF_List <- getRankedPredictedValues(predictionData, nTraits, unlist(Trait)[nSelT], GPModelST, fixedX = Fixed, fixedData = fixedData_List, optTS)
            
@@ -4364,12 +5163,7 @@ output$emCVRME <- renderTable({
         lines <- readLines(temp_file7a(), warn = FALSE)
         txt <- paste(lines, collapse = "\n")
         processComplete7a(TRUE)
-        gpOutputListST(rProcess7a()$get_result())
-        ps$gebv_results <- tryCatch(gpOutputListST()[[2]], error = function(e) NULL)
-        ps$current_stage <- "gebv_done"
-        ps$gp_model <- tryCatch(GPModelST(), error = function(e) NULL)
-        ps$traits_selected <- tryCatch(Trait(), error = function(e) NULL)
-        ps$last_updated <- Sys.time()
+        gpOutputListST(rProcess7a()$get_result()) 
         STGPMssg(paste(txt, "\n Computations Completed", collapse = "\n"))
           return(paste(txt, "\n Computations Completed", collapse = "\n"))
       } else {
@@ -4386,23 +5180,20 @@ output$emCVRME <- renderTable({
   })
   
   
-  
+ #########################################################################
 
   ### GPModel MT
   
   GPModelMT <- reactive(input$GPModelMT)
   
   ## 
-  
-  
   # outputListMT <- eventReactive(input$RunPredictionsMT,{ 
   #   
   #   withProgress(message = 'Running Computations', value = 0, {
   #     getRankedPredictedValuesMT(predictionData(),nTraits(),unlist(Trait()),GPModelMT(),optTS())
   #   })
   # })
-  
-  
+    
   temp_file7b <- reactiveVal('none')
   processComplete7b <- reactiveVal(FALSE)
   gpOutputListMT <- reactiveVal(NULL)
@@ -4499,53 +5290,156 @@ output$emCVRME <- renderTable({
   yrCol <- reactive(which(colnames(PhenoME()) %in% "Year"))
   locCol <- reactive(which(colnames(PhenoME()) %in% "Loc"))
  
+ 
   YearsME <- reactive({
     if(length(yrCol()) >0){
       levels(factor(PhenoME()[,yrCol()]))
     }
   })
+  
   LocationsME <- reactive({
     if(length(locCol()) >0){
      levels(factor(PhenoME()[,locCol()]))
     }
   })
  
-  
+##  
   observeEvent(input$infileBLUEsME, {
-    updateSelectInput(inputId ="YearME",choices = c("All",YearsME()) )
+    updateSelectInput(inputId ="YearMEGP",choices = c("All",YearsME()) )
   })
   
   observeEvent(input$infileBLUEsME, {
-    updateSelectInput(inputId ="LocationME",choices = c("All",LocationsME()))
+    updateSelectInput(inputId ="LocationMEGP",choices = c("All",LocationsME()))
     
   })
   
-  YearME <- reactive(input$YearME)
-  LocationME <- reactive(input$LocationME)
+  
+  YearMEGP <- reactive(input$YearMEGP)
+  LocationMEGP <- reactive(input$LocationMEGP)
+  
+ ## Covar update 
   
   observeEvent(input$infileBLUEsME, {
-    updateSelectInput(inputId ="fixedME",choices = IDColsME())
+    updateSelectInput(inputId ="fixed_MEGP",choices = IDColsME())
+  })
+
+
+  observe({
+    req(EnvVarME())
+	req(IDColsME())
+	updateSelectInput(inputId ="fixed_MEGP",choices = IDColsME(),selected=EnvVarME())
+  })
+
+  # observeEvent(input$infileBLUEsME, {
+     # updateSelectInput(inputId ="EnvVarID_MEGP",choices = IDColsME(),selected=EnvVarME())
+  # })
+
+ observe({
+    req(EnvVarME())
+	req(IDColsME())
+    updateSelectInput(inputId ="EnvVarID_MEGP",choices = IDColsME(),selected=EnvVarME())
+ })
+
+
+ ## Mask Factors update
+
+  #observeEvent(input$infileBLUEsME, {
+
+  observe({
+    req(EnvVarME())
+	req(IDColsME())
+    updateSelectInput(inputId ="mskFactrVar",choices = IDColsME(),selected=EnvVarME())
+  })
+
+  mskFactorVar <- reactive(input$mskFactrVar)
+ 
+  mskFctrCol <- reactive({ 
+	  if(!is.null(PhenoME())){
+	   which(colnames(PhenoME()) %in% mskFactorVar())
+	  }
   })
   
-  observeEvent(input$infileBLUEsME, {
-    updateSelectInput(inputId ="EnvVarID",choices = IDColsME())
+  mskFactorLevsME <- reactive({
+    if(length(mskFctrCol()) > 0){
+     levels(factor(PhenoME()[,mskFctrCol()]))
+    }
   })
   
   
-  fixME <- reactive(input$fixedME)
-  varEnv <- reactive(input$EnvVarID)
-  GPModelME <- reactive(input$MEModelEnvR)
+  observeEvent(input$mskFactrVar,{
+   updateSelectInput(inputId ="mskFactrLev",choices = mskFactorLevsME())
+  }) 
   
-  GenK <- reactiveVal(NULL) 
+  mskFactorLevelME <- reactive(input$mskFactrLev)
+  mskFactorProp <- reactive(input$mskProp)
+  mskNsampleReps <- reactive(input$nMskSampReps)
   
-  KGMethod <- reactive({
-    if(input$GKernelMet =="Linear"){"GB"}else if(input$GKernelMet =="Gaussian"){"GK"}
-  })
   
-  fitEnvCovs <- reactive(input$fitEnvCov)
-  
+### ME GP Params 
+ 
+ ## Model params for MEGP
+ fitEnvCovs_MEGP <- reactive(input$fitEnvCov_MEGP)
+ reaction_MEGP <- reactive(input$reaction_MEGP)
    
-####   
+ ## Kernel params for MEGP 
+  
+ dim_KE_MEGP <- reactive(input$dimn_KE_MEGP)
+ bandWdth_MEGP <- reactive(input$bandWidth_MEGP)
+ prQntile_MEGP <- reactive(input$quantile_MEGP)
+  
+ ## MCMC params for MEGP 
+ 
+ b_Iter_MEGP <- reactive(input$b_Iter_MEGP) 
+ b_Burnin_MEGP <- reactive(input$b_Burnin_MEGP)  
+ b_Thin_MEGP <- reactive(input$b_Thin_MEGP) 
+ b_Tol_MEGP <- reactive(input$b_Tol_MEGP) 
+ b_R2_MEGP <- reactive(input$b_R2_MEGP) 
+ b_Digits_MEGP <- reactive(input$b_Digits_MEGP) 
+  
+ ## Covariates for MEGP 
+ fix_MEGP <- reactive(input$fixed_MEGP)
+ varEnv_MEGP <- reactive(input$EnvVarID_MEGP)
+
+ ## 
+ 
+ GPModel_MEGP <- reactive(input$MEModelEnvR)
+ GenK_GP <- reactiveVal(NULL) 
+  
+ KGMethod_MEGP <- reactive({
+    if(input$GKernelMet_MEGP =="Linear"){"GB"}else if(input$GKernelMet_MEGP =="Gaussian"){"GK"}
+ })
+  
+ 
+ ### 
+  
+  stdGPNames <- reactive({ 
+  	  if(!is.null(IDColsME()) & !is.null(StrainME()) & !is.null(EnvVarME()) & !is.null(varEnv_MEGP()) & !is.null(fix_MEGP())){ 
+	  
+		   stdizeGPCovarNames(IDColsME(),StrainME(),EnvVarME(),varEnv_MEGP(),fix_MEGP(),mskFactorVar())
+	  }
+  })
+      
+   
+   varEnv_MEGP_Mod <- reactive({ 
+    if(!is.null(stdGPNames())){ 
+      stdGPNames()[[1]]
+	}
+   })	
+	
+   fixMEGP_Mod <- reactive({
+     if(!is.null(stdGPNames())){
+         stdGPNames()[[2]]
+	  }
+	})
+
+   mskFactorVar_Mod <- reactive({
+     if(!is.null(stdGPNames())){
+         stdGPNames()[[3]]
+	  }
+	})
+
+
+####
   
   temp_file7c <- reactiveVal('none')
   processComplete7c <- reactiveVal(FALSE)
@@ -4557,51 +5451,75 @@ output$emCVRME <- renderTable({
   rProcess7c <- eventReactive(input$RunPredictionsME,{
     
     #browser()
+    
+  
+ 
     # Path for the temporary file
     temp_file7c(tempfile())
     
     if(checkMEData()==TRUE){
       
       # Start the process in a separate R process
-      callr::r_bg(function(getMEPred,DT_Filt_List,genoDat_List,TraitME,KG,EnvK,KGMethod,fitEnvCovs,fixME,varEnv,IDColsME,LocationME,YearME,temp_file7c_path,fitMEModels_Predictions){
+      callr::r_bg(function(fitMEModels_LOFO_Pred,get_kinship_kernels,fit_kernel_models,DT_Filt_List,genoDat_List,TraitME,KG,EnvK,factrVar, maskFactrLev,maskProp,nSampleReps,fixME,KGMethod,fitEnvCovs,reaction,varEnv,IDColsME,IDColME,LocationME,YearME,dimension_KE,bandwidth,quantil,b_Iter,b_Burnin,b_Thin,b_Tol,b_r2,b_Digits,FN,temp_file7c_path){
         
         library(BGGE)
         library(EnvRtype)
-        #library(bWGR)
         library(NAM)
         library(sommer)
-        #source("GS_Pipeline_Jan_2022_FnsApp.R")
+        source(FN)
         sink(temp_file7c_path)
         
-         cat(paste("Running computations for multi-environment genomic prediction of ",paste(unlist(TraitME),collapse=", "),"\n",sep=""))    
-        
-          if(fitEnvCovs == FALSE){
-            outputDFList <- getMEPred(DT_Filt_List,genoDat_List,TraitME,KG=NULL,KE=NULL,KMethod= KGMethod,FitEnvModels = fitEnvCovs,fixedME=fixME,envVar=varEnv,IDColsME =IDColsME,LocME=LocationME,YrME=YearME)
-          }else{ 
-            outputDFList <- getMEPred(DT_Filt_List,genoDat_List,TraitME,KG=NULL,KE=EnvK,KMethod= KGMethod,FitEnvModels = fitEnvCovs,fixedME=fixME,envVar=varEnv,IDColsME =IDColsME,LocME=LocationME,YrME=YearME)
-          }
-         cat("\n")
-         return(outputDFList)
+        cat(paste("Running computations for multi-environment genomic prediction of ",paste(unlist(TraitME),collapse=", "),"\n",sep=""))    
+  
+        outputDFList <- fitMEModels_LOFO_Pred(DT_Filt_List,genoDat_List,TraitME,KG=KG,KE=EnvK,factrVar, maskFactrLev,maskProp,nSampleReps,fixedME=fixME,envVar=varEnv,IDColsME,IDColME,LocME=LocationME,YrME=YearME,KMethod= KGMethod,FitEnvModels = fitEnvCovs,Reaction= reaction,dimension_KE,bandwidth,quantil,b_iter=b_Iter,b_burnin=b_Burnin,b_thin=b_Thin,b_tol=b_Tol,b_R2=b_r2,b_digits=b_Digits)
+         
+        cat("\n")
+        return(outputDFList)
         sink()
+	 
         
       }, args = list(
-        getMEPred = getMEPred,
+        fitMEModels_LOFO_Pred = fitMEModels_LOFO_Pred,
+        get_kinship_kernels=get_kinship_kernels,
+        fit_kernel_models=fit_kernel_models,
         DT_Filt_List = DT_Filt_List(),
         genoDat_List = genoDat_List(),
         TraitME = unlist(TraitME()),
-        KG=GenK(),
+        KG=GenK_GP(),
         EnvK=EnvK(),
-        KGMethod=KGMethod(),
-        fitEnvCovs= fitEnvCovs(),
-        fixME =fixME(),
-        varEnv=varEnv(),
-        IDColsME=IDColsME(),
-        LocationME=LocationME(),
-        YearME= YearME(),
-        temp_file7c_path = temp_file7c(),
-        fitMEModels_Predictions=fitMEModels_Predictions
-      ), stdout = temp_file7c(), stderr = temp_file7c())
+		factrVar = mskFactorVar_Mod(),
+		maskFactrLev = mskFactorLevelME(),
+		maskProp= mskFactorProp(),
+		nSampleReps= mskNsampleReps(),
+        KGMethod=KGMethod_MEGP(),
+	    fitEnvCovs= fitEnvCovs_MEGP(),
+		reaction= reaction_MEGP(),
+        fixME = fixMEGP_Mod(), 
+        varEnv= varEnv_MEGP_Mod(),
+        IDColsME= IDColsModME(),
+		IDColME = IDColME(),
+        LocationME= LocationMEGP(),
+        YearME= YearMEGP(),
+		dimension_KE = dim_KE_MEGP(),
+	    bandwidth = bandWdth_MEGP(),
+	    quantil = prQntile_MEGP(),
+		b_Iter= b_Iter_MEGP(), 
+        b_Burnin= b_Burnin_MEGP(),
+        b_Thin = b_Thin_MEGP(),
+        b_Tol= b_Tol_MEGP(),
+        b_r2 = b_R2_MEGP(),
+        b_Digits=b_Digits_MEGP(),
+		FN=FN,
+        temp_file7c_path = temp_file7c()
+        ), stdout = temp_file7c(), stderr = temp_file7c())
       
+      # mskFactorLevelME(),
+      # maskProp= mskFactorProp(),
+      # nSampleReps= mskNsampleReps(),
+      
+     # outputDFList <- fitMEModels_LOFO_Pred(DT_Filt_List(),genoDat_List(),TraitME(),KG=GenK(),KE=EnvK(),factVar(), mskFactorLevelME(), mskFactorProp(),mskNsampleReps(),fixedME=fixME(),envVar=varEnv(),IDColsME(),IDColME(),LocME=LocationME(),YrME=YearME(),KMethod= KGMethod(),FitEnvModels = fitEnvCovs(),Reaction= reaction(),dim_KE(),bandWdth(),prQntile(),b_iter=b_IterME(),b_burnin=b_BurninME(),b_thin=b_ThinME(),b_tol=b_Tol(),b_R2=b_R2(),b_digits=b_Digits())
+      
+	  
    }else if(checkMEData()==FALSE){
       
       sink(temp_file7c())      
@@ -4647,14 +5565,12 @@ output$emCVRME <- renderTable({
   })
   
   outputListMETab <- reactive({
-    #browser()
     if(!is.null(gpOutputListSTME())){
-     getCombinedTab(gpOutputListSTME(),TraitME(),IDColsME(),IDColME(),fitEnvCovs())
+	 #browser()
+     getCombinedTab(gpOutputListSTME(),TraitME(),IDColsME(),IDColME(),varEnv_MEGP(),fitEnvCovs_MEGP(),reaction_MEGP())
     }
   })
 
-  
-  
   
 
 ## Render Table for ST  
@@ -4712,26 +5628,25 @@ output$emCVRME <- renderTable({
  ## Render Table for ME
  # "Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)")
   
-  output$Ranked_Lines_for_SelectionSTME <- renderTable({ 
-    if(GPModelME()=="Main Effect (G+E)" || GPModelME()=="Main Effect (G+E+W)" ){
-        (gpOutputListSTME()[[1]][[3]][[1]][1:15,])
-    }else if(GPModelME()=="Homogeneous Variance (G+E+GxE)" || GPModelME()=="Homogeneous Variance (G+E+GxE+W)"){
-        (gpOutputListSTME()[[1]][[3]][[2]][1:15,])
+ output$Ranked_Lines_for_SelectionSTME <- renderTable({ 
+    if(GPModel_MEGP()=="Main Effect (G+E)" || GPModel_MEGP()=="Main Effect (G+E+W)" ){
+        (gpOutputListSTME()$preds[[1]][[1]][1:15,])
+    }else if(GPModel_MEGP()=="Homogeneous Variance (G+E+GxE)" || GPModel_MEGP()=="Homogeneous Variance (G+E+GxE+W)"){
+        (gpOutputListSTME()$preds[[1]][[2]][1:15,])
       
-    }else if(GPModelME()=="Heterogeneous Variance (G+E+GxEi)" || GPModelME()== "Heterogeneous Variance (G+E+GxEi+W)"){
-        (gpOutputListSTME()[[1]][[3]][[3]][1:15,])
+    }else if(GPModel_MEGP()=="Heterogeneous Variance (G+E+GxEi)" || GPModel_MEGP()== "Heterogeneous Variance (G+E+GxEi+W)"){
+        (gpOutputListSTME()$preds[[1]][[3]][1:15,])
     }
   })
 
-  
-  
+#######
   
   library(plotly)
   library(shiny)
   
-  # Inside the server function of your Shiny app
-  observe({
-    
+# Inside the server function of your Shiny app
+
+ observe({
     req(gpOutputListST())  # Ensure gpOutputListST() exists before proceeding
    
     # browser()
@@ -4778,7 +5693,7 @@ output$emCVRME <- renderTable({
 
        # Return the plotly object
         
-        outFile_path <- paste(outResults_Dir(),"/","SingleTrait_GP_Plot_for_",Trait(),".html",sep="")
+        outFile_path <- paste(outResults_Dir(),"/","SingleTrait_GP_Plot_for_",Trait(),"_",TSName(),".html",sep="")
         
         # Save the plot as an HTML file
         saveWidget(p, file = outFile_path)
@@ -4803,7 +5718,8 @@ output$emCVRME <- renderTable({
     req(nPlots)  # Ensure nPlots is available
     
     # Hide all plotly outputs initially
-    lapply(1:10, function(i) {
+    
+	lapply(1:10, function(i) {
       shinyjs::hide(paste0("plot", i))  # Hides plots that are not needed
     })
     
@@ -4851,7 +5767,7 @@ output$emCVRME <- renderTable({
                yaxis = list(title = "Upper Bound of Reliability"),
                font = list(size = 14))
     
-      outFile_path <- paste(outResults_Dir(),"/","SingleTrait_GP_Plot_for_",unlist(Trait())[loc_i],".html",sep="")
+      outFile_path <- paste(outResults_Dir(),"/","SingleTrait_GP_Plot_for_",unlist(Trait())[loc_i],"_",TSName(),".html",sep="")
       
       # Save the plot as an HTML file
       saveWidget(p, file = outFile_path)
@@ -4950,9 +5866,60 @@ output$emCVRME <- renderTable({
   })
   
 ### 
+
+  observe({
+    req(gpOutputListSTME())
+
+    print("PlotCall_In")
+
+    output$plotMESelected <- renderPlot({
+      ii <- if(GPModel_MEGP() == "Main Effect (G+E)" || GPModel_MEGP() == "Main Effect (G+E+W)"){
+        1
+      } else if(GPModel_MEGP() == "Homogeneous Variance (G+E+GxE)" || GPModel_MEGP() == "Homogeneous Variance (G+E+GxE+W)"){
+        2
+      } else {
+        3
+      }
+      getModelPredictiveAbilityPlots(gpOutputListSTME(), TraitME(), IDColsME(), IDColME(),
+                                     fitEnvCovs_MEGP(), ii, outResults_Dir())
+    })
+  })
+  
+   # observe({
+    # req(nModels())
+    
+    # lapply(seq_len(nModels()), function(i) {
+      # local({
+        # ii <- i   # capture loop variable
+        # output[[paste0("plotME", ii)]] <- renderPlot({
+          # getModelPredictiveAbilityPlots(outputListME,TraitME,IDColsME,IDColME,fitEnvCov,ii,outResults_Dir)
+        # })
+      # })
+    # })
+  # })
+  
+  
+  # outputListME <- gpOutputListSTME()
+  # TraitME <- TraitME()
+  # IDColsME <- IDColsME()
+  # IDColME <- IDColME()
+  # fitEnvCov <- fitEnvCovs()
+  # nModel <- 3
+  # outDirPath <- outResults_Dir()
+  
+  # save(outputListME,TraitME,IDColsME,IDColME,fitEnvCov,nModel,outDirPath,file="ModPlot_Test.RData")
+
+  
+  
+### 
   
 ######## Table Export Handlers
-  
+
+  output$ExportPCScores <- downloadHandler(
+    filename = function() paste0("PC_Scores_", Sys.Date(), ".csv"),
+    content  = function(file) write.csv(pcaDF(), file, row.names=FALSE)
+  )
+
   output$ExportImpGenoDF <- downloadHandler(
     filename = function() {
       "ImputedGenotypesDF.txt"
@@ -4960,6 +5927,62 @@ output$emCVRME <- renderTable({
     content = function(file) {
       
       write.table(as.data.frame(GenoImp_DF()), file, row.names = FALSE)
+    }
+  )
+  
+  output$ExportMergedDFSETrn <- downloadHandler(
+    filename = function() {
+      "Merged_Training_Data.txt"
+    },
+    content = function(file) {
+      
+     write.table(as.data.frame(processedData()[[1]]), file, row.names = FALSE)
+	}
+  ) 
+  
+  output$ExportMergedDFSETgt <- downloadHandler(
+    filename = function() {
+      "Merged_Target_Data.txt"
+    },
+    content = function(file) {
+      
+     write.table(as.data.frame(processedData()[[2]]), file, row.names = FALSE)
+	}
+  ) 
+  
+  output$ExportMergedDFMEPh <- downloadHandler(
+    filename = function() {
+      "Merged_ME_Pheno_Data.txt"
+    },
+    content = function(file){
+      
+      write.table(as.data.frame(processedData()[[1]]), file, row.names = FALSE)
+	  
+    }
+  ) 
+  
+  output$ExportMergedDFMEGeno <- downloadHandler(
+    filename = function() {
+      "Merged_ME_Geno_Data.txt"
+    },
+    content = function(file){
+      
+      write.table(as.data.frame(processedData()[[2]]), file, row.names = TRUE)
+	  
+    }
+  )
+  
+  
+  
+  
+  
+  output$ExportEnvData <- downloadHandler(
+    filename = function() {
+      "EnviromicsData.csv"
+    },
+    content = function(file) {
+      
+      write.csv(as.data.frame((envData())), file, row.names = FALSE)
     }
   )
   
@@ -4973,6 +5996,20 @@ output$emCVRME <- renderTable({
       write.csv(as.data.frame((Train_STPGA()[[2]])), file, row.names = FALSE)
     }
   )
+  
+  
+  output$ExportOptTSCV <- downloadHandler(
+    filename = function() {
+      "OptimalTS_CV_Output.csv"
+    },
+    content = function(file) {
+      
+      write.csv(as.data.frame(outputTS_CV_Tab()), file, row.names = FALSE)
+    }
+  )
+  
+  
+  
   
   
   output$ExportOut <- downloadHandler(
@@ -5170,13 +6207,123 @@ output$emCVRME <- renderTable({
      
       
       writeLines(paste(documentation,collapse="\n"),output_path)
-      
+
       # Copy the processed file to the "Results" directory
       # file.copy(log_file, output_path, overwrite = TRUE)
-      
-      
-  }) 
-    
+
+
+  })
+
+
+  # ── AI Pipeline State Observers ─────────────────────────────────────────────
+
+  # VCF loaded
+  observe({
+    msg <- genoLoadMsg()
+    if (!is.null(msg) && !grepl("Waiting|Loading", msg, ignore.case = TRUE)) {
+      ps$vcf_stats    <- msg
+      ps$current_stage <- "vcf_loaded"
+      ps$last_updated  <- Sys.time()
+    }
+  })
+
+  # Filter 1 (marker-level)
+  observe({
+    req(mssgGenoFilt1StatsOut())
+    ps$filt1_stats   <- mssgGenoFilt1StatsOut()
+    ps$maf_threshold <- tryCatch(input$MAFThresh, error = function(e) NULL)
+    ps$current_stage <- "filtered"
+    ps$last_updated  <- Sys.time()
+  })
+
+  # Filter 2 (individual-level)
+  observe({
+    req(mssgGenoFilt2StatsOut())
+    ps$filt2_stats     <- mssgGenoFilt2StatsOut()
+    ps$min_not_missing <- tryCatch(input$MinNotMissing, error = function(e) NULL)
+    ps$current_stage   <- "filtered_2"
+    ps$last_updated    <- Sys.time()
+  })
+
+  # Imputation
+  observe({
+    req(mssgImpGeno1StatsOut())
+    ps$impute_stats  <- mssgImpGeno1StatsOut()
+    ps$impute_method <- tryCatch(input$imputeMet, error = function(e) NULL)
+    ps$current_stage <- "imputed"
+    ps$last_updated  <- Sys.time()
+  })
+
+  # SE Merge (geno + pheno)
+  observe({
+    req(mssgMergedGenoStatsOut())
+    req(mssgMergedPhenoStatsOut())
+    if (!isPhenoME()) {
+      ps$se_merge_stats <- paste0(
+        mssgMergedGenoStatsOut(), "\n", mssgMergedPhenoStatsOut()
+      )
+      ps$current_stage <- "se_merged"
+      ps$last_updated  <- Sys.time()
+    }
+  })
+
+  # ME Merge (geno + pheno)
+  observe({
+    req(mssgMergedGenoStatsOut())
+    if (isPhenoME()) {
+      ps$me_merge_stats <- mssgMergedGenoStatsOut()
+      ps$current_stage  <- "me_merged"
+      ps$last_updated   <- Sys.time()
+    }
+  })
+
+  # Single Trait CV done
+  observe({
+    req(cvrOutputListST())
+    ps$se_cv_results  <- tryCatch(
+      capture.output(print(as.data.frame(cvrOutputListST()))),
+      error = function(e) "(ST CV results could not be formatted)"
+    )
+    ps$traits_selected <- tryCatch(unlist(Trait()), error = function(e) NULL)
+    ps$cv_k            <- tryCatch(input$kFold, error = function(e) NULL)
+    ps$cv_niter        <- tryCatch(input$nIter, error = function(e) NULL)
+    ps$gp_model        <- tryCatch(input$GPModel, error = function(e) NULL)
+    ps$current_stage   <- "cv_done"
+    ps$last_updated    <- Sys.time()
+  })
+
+  # ME CV done
+  observe({
+    req(cvrOutputListME())
+    ps$me_cv_results <- tryCatch(
+      capture.output(print(as.data.frame(cvrOutputListME()$metrics_summary))),
+      error = function(e) "(ME CV results could not be formatted)"
+    )
+    ps$current_stage <- "me_cv_done"
+    ps$last_updated  <- Sys.time()
+  })
+
+  # Single Trait GP done
+  observe({
+    req(gpOutputListST())
+    ps$se_gebv_results <- tryCatch(
+      capture.output(print(head(as.data.frame(gpOutputListST()), 20))),
+      error = function(e) "(ST GEBV results could not be formatted)"
+    )
+    ps$current_stage <- "gebv_done"
+    ps$last_updated  <- Sys.time()
+  })
+
+  # ME GP done
+  observe({
+    req(gpOutputListSTME())
+    ps$me_gebv_results <- tryCatch(
+      capture.output(print(head(as.data.frame(gpOutputListSTME()), 20))),
+      error = function(e) "(ME GEBV results could not be formatted)"
+    )
+    ps$current_stage <- "me_gebv_done"
+    ps$last_updated  <- Sys.time()
+  })
 
 }
 # 

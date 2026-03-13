@@ -8,6 +8,7 @@ buildPipelineContext <- function(ps) {
     ""
   )
 
+  # Genotype processing (shared by both workflows)
   if (!is.null(ps$vcf_stats) && nchar(ps$vcf_stats) > 0) {
     lines <- c(lines, "--- VCF / Genotype Stats ---", ps$vcf_stats, "")
   }
@@ -20,11 +21,43 @@ buildPipelineContext <- function(ps) {
   if (!is.null(ps$impute_stats) && nchar(ps$impute_stats) > 0) {
     lines <- c(lines, "--- Imputation Stats ---", ps$impute_stats, "")
   }
-  if (!is.null(ps$pheno_stats) && nchar(ps$pheno_stats) > 0) {
-    lines <- c(lines, "--- Phenotype Stats ---", ps$pheno_stats, "")
+
+  # Single-environment workflow
+  if (!is.null(ps$se_merge_stats) && nchar(ps$se_merge_stats) > 0) {
+    lines <- c(lines, "--- [Single-Env] Merge Stats (Geno+Pheno) ---", ps$se_merge_stats, "")
   }
-  if (!is.null(ps$merge_stats) && nchar(ps$merge_stats) > 0) {
-    lines <- c(lines, "--- Merge Stats (Geno+Pheno) ---", ps$merge_stats, "")
+  if (!is.null(ps$se_cv_results)) {
+    lines <- c(lines, "--- [Single-Env] Cross-Validation Results (Predictive Ability) ---")
+    cv_txt <- if (is.character(ps$se_cv_results)) ps$se_cv_results else
+      tryCatch(capture.output(print(as.data.frame(ps$se_cv_results))),
+               error = function(e) "(could not format SE CV results)")
+    lines <- c(lines, cv_txt, "")
+  }
+  if (!is.null(ps$se_gebv_results)) {
+    lines <- c(lines, "--- [Single-Env] Top GEBV Predictions ---")
+    gv_txt <- if (is.character(ps$se_gebv_results)) ps$se_gebv_results else
+      tryCatch(capture.output(print(head(as.data.frame(ps$se_gebv_results), 20))),
+               error = function(e) "(could not format SE GEBV results)")
+    lines <- c(lines, gv_txt, "")
+  }
+
+  # Multi-environment workflow
+  if (!is.null(ps$me_merge_stats) && nchar(ps$me_merge_stats) > 0) {
+    lines <- c(lines, "--- [Multi-Env] Merge Stats (Geno+Pheno) ---", ps$me_merge_stats, "")
+  }
+  if (!is.null(ps$me_cv_results)) {
+    lines <- c(lines, "--- [Multi-Env] Cross-Validation Results ---")
+    cv_txt <- if (is.character(ps$me_cv_results)) ps$me_cv_results else
+      tryCatch(capture.output(print(as.data.frame(ps$me_cv_results))),
+               error = function(e) "(could not format ME CV results)")
+    lines <- c(lines, cv_txt, "")
+  }
+  if (!is.null(ps$me_gebv_results)) {
+    lines <- c(lines, "--- [Multi-Env] Top GEBV Predictions ---")
+    gv_txt <- if (is.character(ps$me_gebv_results)) ps$me_gebv_results else
+      tryCatch(capture.output(print(head(as.data.frame(ps$me_gebv_results), 20))),
+               error = function(e) "(could not format ME GEBV results)")
+    lines <- c(lines, gv_txt, "")
   }
 
   # Parameters
@@ -38,26 +71,6 @@ buildPipelineContext <- function(ps) {
   if (!is.null(ps$traits_selected))  params <- c(params, paste0("Traits: ", paste(ps$traits_selected, collapse=", ")))
   if (length(params) > 0) {
     lines <- c(lines, "--- Parameters ---", params, "")
-  }
-
-  if (!is.null(ps$cv_results)) {
-    lines <- c(lines, "--- Cross-Validation Results (Predictive Ability) ---")
-    tryCatch({
-      cv_df <- as.data.frame(ps$cv_results)
-      lines <- c(lines, capture.output(print(cv_df)), "")
-    }, error = function(e) {
-      lines <<- c(lines, "(CV results present but could not be formatted)", "")
-    })
-  }
-
-  if (!is.null(ps$gebv_results)) {
-    lines <- c(lines, "--- Top GEBV Predictions ---")
-    tryCatch({
-      gebv_df <- as.data.frame(ps$gebv_results)
-      lines <- c(lines, capture.output(print(head(gebv_df, 20))), "")
-    }, error = function(e) {
-      lines <<- c(lines, "(GEBV results present but could not be formatted)", "")
-    })
   }
 
   lines <- c(lines, "=== END PIPELINE STATE ===")

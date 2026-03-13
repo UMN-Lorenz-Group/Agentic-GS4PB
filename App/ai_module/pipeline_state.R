@@ -7,10 +7,15 @@ makePipelineState <- function() {
     filt1_stats      = NULL,
     filt2_stats      = NULL,
     impute_stats     = NULL,
-    pheno_stats      = NULL,
-    merge_stats      = NULL,
-    cv_results       = NULL,
-    gebv_results     = NULL,
+    # Single-environment workflow
+    se_merge_stats   = NULL,
+    se_cv_results    = NULL,
+    se_gebv_results  = NULL,
+    # Multi-environment workflow
+    me_merge_stats   = NULL,
+    me_cv_results    = NULL,
+    me_gebv_results  = NULL,
+    # Parameters
     maf_threshold    = NULL,
     min_not_missing  = NULL,
     impute_method    = NULL,
@@ -23,28 +28,30 @@ makePipelineState <- function() {
 }
 
 writePipelineStateJSON <- function(ps, path) {
+  fmt_vec <- function(x) {
+    if (is.null(x)) return(NULL)
+    if (is.character(x) && length(x) > 1) paste(x, collapse = "\n") else x
+  }
   state <- list(
-    current_stage   = ps$current_stage,
-    last_updated    = format(ps$last_updated, "%Y-%m-%d %H:%M:%S"),
-    vcf_stats       = ps$vcf_stats,
-    filt1_stats     = ps$filt1_stats,
-    filt2_stats     = ps$filt2_stats,
-    impute_stats    = ps$impute_stats,
-    pheno_stats     = ps$pheno_stats,
-    merge_stats     = ps$merge_stats,
-    maf_threshold   = ps$maf_threshold,
-    min_not_missing = ps$min_not_missing,
-    impute_method   = ps$impute_method,
-    cv_k            = ps$cv_k,
-    cv_niter        = ps$cv_niter,
-    gp_model        = ps$gp_model,
-    traits_selected = ps$traits_selected,
-    cv_results      = if (!is.null(ps$cv_results))
-                        tryCatch(as.list(ps$cv_results), error = function(e) NULL)
-                      else NULL,
-    gebv_results    = if (!is.null(ps$gebv_results))
-                        tryCatch(as.list(ps$gebv_results), error = function(e) NULL)
-                      else NULL
+    current_stage    = ps$current_stage,
+    last_updated     = format(ps$last_updated, "%Y-%m-%d %H:%M:%S"),
+    vcf_stats        = ps$vcf_stats,
+    filt1_stats      = ps$filt1_stats,
+    filt2_stats      = ps$filt2_stats,
+    impute_stats     = ps$impute_stats,
+    se_merge_stats   = ps$se_merge_stats,
+    me_merge_stats   = ps$me_merge_stats,
+    maf_threshold    = ps$maf_threshold,
+    min_not_missing  = ps$min_not_missing,
+    impute_method    = ps$impute_method,
+    cv_k             = ps$cv_k,
+    cv_niter         = ps$cv_niter,
+    gp_model         = ps$gp_model,
+    traits_selected  = ps$traits_selected,
+    se_cv_results    = fmt_vec(ps$se_cv_results),
+    me_cv_results    = fmt_vec(ps$me_cv_results),
+    se_gebv_results  = fmt_vec(ps$se_gebv_results),
+    me_gebv_results  = fmt_vec(ps$me_gebv_results)
   )
   jsonlite::write_json(state, path, auto_unbox = TRUE, null = "null")
 }
