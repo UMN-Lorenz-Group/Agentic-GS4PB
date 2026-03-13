@@ -1782,7 +1782,10 @@ server <- function(input,output,session){
     genoFile <- input$infileVCF
     req(genoFile)
     ext <- tools::file_ext(genoFile$datapath)
-    validate(need(ext == "vcf", "Please upload a vcf file"))
+    if (ext != "vcf") {
+      showNotification("Please upload a .vcf file", type = "error", duration = 5)
+      return()
+    }
 
     # Reset downstream data so stale results are not carried forward
     genoFilePath(NULL)
