@@ -1521,7 +1521,8 @@ getRankedPredictedValues_V2 <- function(Data_Table_Num_Filt_List,nTraits,trait,G
  # GPModelMT <- GPModelMT()
 
 
-getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GPModelMT,optTS=NULL){ 
+getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GPModelMT,optTS=NULL,
+                                       b_iter=5000, b_burnin=1000, b_thin=10, b_R2=0.5, b_digits=4){
    
 	 TrainData_Table_Num_Filt <- Data_Table_Num_Filt_List[[1]]
 	 TestData_Table_Num_Filt <- Data_Table_Num_Filt_List[[2]]
@@ -1665,15 +1666,15 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
 	if(GPModelMT == "BRR (BGLR)"){ 
 				  
 			ETA <- list(list(X=X,model="BRR"))
-			fm3 <- Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500)
+			fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=b_iter,burnIn=b_burnin,thin=b_thin,R2=b_R2,verbose=TRUE)
 	}else if(GPModelMT == "RKHS (BGLR)"){ 
 	        A.Tot <- A.mat(X)
 			ETA <- list(list(K=A.Tot,model="RKHS"))
-			fm3 <- Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500)
+			fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=b_iter,burnIn=b_burnin,thin=b_thin,R2=b_R2,verbose=TRUE)
 	}else if(GPModelMT == "Spike-Slab (BGLR)"){ 
 				  
 			ETA <- list(list(X=X,model="SpikeSlab"))
-			fm3 <- Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500)
+			fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=b_iter,burnIn=b_burnin,thin=b_thin,R2=b_R2,verbose=TRUE)
 	 }else if(GPModelMT == "GBLUP (SOMMER)"){ 
 	         
 			A.Tot <- A.mat(X)
@@ -1883,7 +1884,8 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
 # CVMet <- mtCVMet() 
 
 
-getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet) {
+getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet,
+                     b_iter=5000, b_burnin=1000, b_thin=10, b_R2=0.5, b_digits=4) {
 
   Train <- Data_Table_Num_Filt_List[[1]]
 
@@ -1973,7 +1975,7 @@ getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet) 
             if (model_name == "RKHS (BGLR)")     list(list(K = A_tot, model = "RKHS")) else
             if (model_name == "Spike-Slab (BGLR)") list(list(X = Ximp, model = "SpikeSlab")) else NULL
 
-          fm <- BGLR::Multitrait(y = yNA, ETA = ETA, nIter = 1000, burnIn = 500, verbose = FALSE)
+          fm <- BGLR::Multitrait(y = yNA, ETA = ETA, nIter = b_iter, burnIn = b_burnin, thin = b_thin, R2 = b_R2, verbose = TRUE)
           yhat <- get_yhat(fm)
 
           pred_all[[i]] <- yhat[tst, , drop = FALSE]
@@ -1999,9 +2001,8 @@ getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet) 
               if (model_name == "BRR (BGLR)")      list(list(X = Ximp, model = "BRR")) else
               if (model_name == "RKHS (BGLR)")     list(list(K = A_tot, model = "RKHS")) else
               if (model_name == "Spike-Slab (BGLR)") list(list(X = Ximp, model = "SpikeSlab")) else NULL
-ls()
 
-            fm <- BGLR::Multitrait(y = yNA, ETA = ETA, nIter = 1000, burnIn = 500, verbose = FALSE)
+            fm <- BGLR::Multitrait(y = yNA, ETA = ETA, nIter = b_iter, burnIn = b_burnin, thin = b_thin, R2 = b_R2, verbose = TRUE)
             yhat <- get_yhat(fm)
             pred_t[[i]] <- yhat[tst, t]
             obs_t[[i]]  <- PH[tst, t]
@@ -2617,18 +2618,18 @@ metrics_summary <- if (nrow(metrics_long)) {
 		 if(GPModelMT == "BRR (BGLR)"){
 					  
 				ETA <- list(list(X=X,model="BRR"))
-				fm3 <- Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500)
+				fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500,verbose=TRUE)
 		 }
 		
 		 if(GPModelMT == "RKHS (BGLR)"){ 
 				A.Tot <- A.mat(X)
 				ETA <- list(list(K=A.Tot,model="RKHS"))
-				fm3 <- Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500)
+				fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500,verbose=TRUE)
 		 }
 		 if(GPModelMT == "Spike-Slab (BGLR)"){ 
 					  
 				ETA <- list(list(X=X,model="SpikeSlab"))
-				fm3 <- Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500)
+				fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500,verbose=TRUE)
 		 }	
 		 if(GPModelMT == "GBLUP (SOMMER)"){ 
 				 
@@ -6611,7 +6612,8 @@ summarize_ME_CV_fits <- function(
   safe_metrics <- function(pred, obs) {
     ok <- is.finite(pred) & is.finite(obs); n <- sum(ok)
     if (!n) return(list(cor = NA_real_, rmse = NA_real_, n_test = 0L))
-    list(cor = if (n > 1) stats::cor(pred[ok], obs[ok]) else NA_real_,
+	
+    list(cor = if (n > 1) stats::cor(pred[ok], obs[ok],use="pairwise.complete.obs") else NA_real_,
          rmse = sqrt(mean((pred[ok] - obs[ok])^2)),
          n_test = n)
   }
@@ -6636,11 +6638,11 @@ summarize_ME_CV_fits <- function(
   }
  
   # --- accumulators ---
-  metrics_all <- list(); var_all <- list(); fits_all <- list()
+  metrics_all <- list(); var_all <- list(); fits_all <- list(); env_metrics_all <- list()
 
   nReps <- length(fit_obj$results)
   N     <- fit_obj$nrow
-  IDCols <- c("gid","env")		
+  IDCols <- c("gid","env")
 
   for (irep in seq_len(nReps)){
     folds <- fit_obj$results[[irep]]$folds
@@ -6690,30 +6692,49 @@ summarize_ME_CV_fits <- function(
 		  
 		  if (!length(pred) || !length(obs)) next
 	
-          met_dat <- cbind.data.frame(pred,obs)
-		  met_dat_list[[m]] <- met_dat  
+          met_dat <- cbind.data.frame(pred, obs, env = as.character(DT$env[ok_idx]))
+		  met_dat_list[[m]] <- met_dat
 		}
 		met_dat_list_nF[[fold]] <- met_dat_list
-		  
+
 	}
 
 
   if(cvMet != "CV_LOFO"){
     met_data_list <- list()
-    for(m in names(item$models)){ 
-		 
+    for(m in names(item$models)){
+
 		   met_data <- do.call(rbind.data.frame,lapply(met_dat_list_nF, function(x) x[[m]]))
 		   met_data_list[[m]] <- met_data
-		 		   
-           pred_dat <- met_data$pred
-		   obs_dat <- met_data$obs
-		   met  <- safe_metrics(pred_dat, obs_dat)
+
+		   # Per-env PA across all folds combined
+		   envs <- unique(met_data$env)
+		   env_met_list <- lapply(envs, function(e) {
+		     idx <- met_data$env == e
+		     safe_metrics(met_data$pred[idx], met_data$obs[idx])
+		   })
+		   names(env_met_list) <- envs
+
+		   mean_cor  <- mean(vapply(env_met_list, function(x) x$cor,    numeric(1)), na.rm = TRUE)
+		   mean_rmse <- mean(vapply(env_met_list, function(x) x$rmse,   numeric(1)), na.rm = TRUE)
+		   n_total   <- sum(vapply(env_met_list,  function(x) x$n_test, integer(1)))
 
 		   metrics_all[[length(metrics_all)+1L]] <-
 			data.frame(replicate = irep, model = m,
-					   cor = met$cor, rmse = met$rmse, n_test = met$n_test,
+					   cor = mean_cor, rmse = mean_rmse,
+					   n_test = n_total, n_envs = length(envs),
 					   stringsAsFactors = FALSE)
- 
+
+		   # Per-env breakdown rows
+		   for (e in envs) {
+		     em <- env_met_list[[e]]
+		     env_metrics_all[[length(env_metrics_all)+1L]] <- data.frame(
+		       replicate = irep, model = m, env = e,
+		       cor = em$cor, rmse = em$rmse, n_test = em$n_test,
+		       stringsAsFactors = FALSE
+		     )
+		   }
+
 		   # Obs/Pred table — all columns must have the same #rows
 		   tab_core <- DT[ok_idx, IDCols, drop = FALSE]
 		   if (nrow(tab_core)) {
@@ -6728,9 +6749,6 @@ summarize_ME_CV_fits <- function(
 			 #if (length(IDCols)) names(tab)[seq_along(IDCols)] <- IDColsMod
 			 fits_all[[length(fits_all)+1L]] <- tab
 		   }
-		   
-		   
-		   
 	}
 	
    }else if(cvMet == "CV_LOFO"){ 
@@ -6785,22 +6803,26 @@ summarize_ME_CV_fits <- function(
     }
 
 }	
-	metrics_long <- if (length(metrics_all)) do.call(rbind, metrics_all) else data.frame()
-	var_long     <- if (length(var_all))     do.call(rbind, var_all)     else data.frame()
-	fits_long    <- if (length(fits_all))    do.call(rbind, fits_all)    else data.frame()
+	metrics_long     <- if (length(metrics_all))     do.call(rbind, metrics_all)     else data.frame()
+	var_long         <- if (length(var_all))         do.call(rbind, var_all)         else data.frame()
+	fits_long        <- if (length(fits_all))        do.call(rbind, fits_all)        else data.frame()
+	env_metrics_long <- if (length(env_metrics_all)) do.call(rbind, env_metrics_all) else data.frame()
 
     metrics_summary <- if (nrow(metrics_long)) {
      aggregate(cbind(cor, rmse) ~ model, data = metrics_long, function(x)
       c(mean = mean(x, na.rm = TRUE), sd = stats::sd(x, na.rm = TRUE), n = sum(is.finite(x))))
     }else data.frame()
 
- 
+
  level_mapping_mod <- setNames(c("G+E", "G+E+GxE", "G+E+GxEi", "G+E+W", "G+E+GxE+W", "G+E+GxEi+W","G+E+W+GxW","G+E+GxE+W+GxW","G+E+GxEi+W+GxW"),
                               c("MM", "MDs", "MDe", "E-MM", "E-MDs", "E-MDe","RN-MM","RN-MDs","RN-MDe"))
-   
- metrics_long$model <- factor(level_mapping_mod[metrics_long$model]) 
- var_long$model <- factor(level_mapping_mod[var_long$model]) 
+
+ metrics_long$model <- factor(level_mapping_mod[metrics_long$model])
+ var_long$model <- factor(level_mapping_mod[var_long$model])
  fits_long$model <- factor(level_mapping_mod[fits_long$model])
+ if (nrow(env_metrics_long)) {
+   env_metrics_long$model <- factor(level_mapping_mod[env_metrics_long$model])
+ }
  
  
 # safe builder for metrics_summary from aggregate(cbind(cor, rmse) ~ model, ...)
@@ -6848,13 +6870,14 @@ metrics_summary$model <- factor(level_mapping_mod[metrics_summary$model])
  print(metrics_summary)
 
   list(
-    metrics_long    = metrics_long,
-    var_long        = var_long,
-    fits_long       = fits_long,
-    metrics_summary = metrics_summary,
-    cv              = fit_obj$cv
+    metrics_long     = metrics_long,
+    env_metrics_long = env_metrics_long,
+    var_long         = var_long,
+    fits_long        = fits_long,
+    metrics_summary  = metrics_summary,
+    cv               = fit_obj$cv
   )
- 
+
 }
 
 
@@ -7755,10 +7778,11 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
   
  ####  foreach version
 library(doParallel)
-library(foreach)
+ library(foreach)
 
 # backend — explicit cluster avoids the doSNOW/.doSnowGlobals code path
 cl_par <- makeCluster(min(max(detectCores() - 1, 1), 10))
+#cl_par <- 10
 registerDoParallel(cl_par)
 on.exit(stopCluster(cl_par), add = TRUE)
 
