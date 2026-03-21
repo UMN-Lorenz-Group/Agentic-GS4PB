@@ -8571,4 +8571,86 @@ fit_DTfold_V0 <- function(DT_fold, KG, KE, method, fitEnvModels, genoDat, trait)
  }
 
 
+###############################################################################
+## Genomic Kinship Functions (ASRgenomics)
+###############################################################################
+
+# Convert genoDF (rows=markers, cols=5meta+inds) to ind×marker numeric matrix
+.genoDF_to_M <- function(genoDF) {
+  M <- t(apply(genoDF[, -c(1:5)], 2, as.numeric))
+  rownames(M) <- colnames(genoDF)[-c(1:5)]
+  colnames(M) <- genoDF[, 1]
+  M
+}
+
+# Step 1: Marker QC filtering via ASRgenomics::qc.filtering
+getQCFilteredM <- function(genoDF, maf=0.02, marker.callrate=0.2,
+                            ind.callrate=0.20, heterozygosity=0.7,
+                            Fis=1, impute=TRUE) {
+  M_raw <- .genoDF_to_M(genoDF)
+  msg <- capture.output({
+    result <- ASRgenomics::qc.filtering(
+      M = M_raw, base = FALSE, ref = NULL,
+      maf = maf, marker.callrate = marker.callrate,
+      ind.callrate = ind.callrate, heterozygosity = heterozygosity,
+      Fis = Fis, impute = impute, na.string = "-9", plots = TRUE
+    )
+  })
+  list(
+    M.clean        = result$M.clean,
+    msg            = paste(msg, collapse = "\n"),
+    plot.heteroz   = result$plot.heteroz,
+    plot.maf       = result$plot.maf,
+    plot.missing.ind = result$plot.missing.ind,
+    plot.missing.SNP = result$plot.missing.SNP,
+    plot.Fis       = result$plot.Fis
+  )
+}
+
+# Step 2: G matrix estimation via ASRgenomics::G.matrix
+getGmat <- function(M_clean, method = "VanRaden") {
+  G <- NULL
+  msg <- capture.output({
+    G <- ASRgenomics::G.matrix(M = M_clean, method = method, na.string = NA)$G
+  })
+  list(G = G, msg = paste(msg, collapse = "\n"))
+}
+
+# Step 3a: Kinship diagnostics via ASRgenomics::kinship.diagnostics
+getKinshipDiag <- function(G, duplicate.thr = 0.98) {
+  check <- NULL
+  msg <- capture.output({
+    check <- ASRgenomics::kinship.diagnostics(K = G, duplicate.thr = duplicate.thr)
+  })
+  check$msg <- paste(msg, collapse = "\n")
+  check
+}
+
+# Step 3b: Fine-tune G via ASRgenomics::G.tuneup (blend or bend)
+getTunedG <- function(G, method = "blend", pblend = 0.05) {
+  Gb <- NULL
+  msg <- capture.output({
+    if (method == "blend") {
+      Gb <- ASRgenomics::G.tuneup(G = G, blend = TRUE, pblend = pblend)$Gb
+    } else {
+      Gb <- ASRgenomics::G.tuneup(G = G, bend = TRUE)$Gb
+    }
+  })
+  check <- NULL
+  check_msg <- capture.output({
+    check <- ASRgenomics::kinship.diagnostics(K = Gb)
+  })
+  list(
+    Gb        = Gb,
+    msg       = paste(msg, collapse = "\n"),
+    check     = check,
+    check_msg = paste(check_msg, collapse = "\n")
+  )
+}
+
+# Step 3c: Kinship PCA via ASRgenomics::kinship.pca
+getKinshipPCA <- function(G, ncp = 20) {
+  ASRgenomics::kinship.pca(K = G, ncp = ncp)
+}
+
 

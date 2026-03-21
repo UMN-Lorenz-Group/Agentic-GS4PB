@@ -153,7 +153,8 @@ ui <- dashboardPage(skin="black",
                menuSubItem("Load Genotypic Data",tabName="loadGeno",icon =icon("database")),
                menuSubItem("Filter Genotypic Data",tabName="filterGeno",icon=icon("filter")),
                menuSubItem("Impute Genotypic Data",tabName="imputeGeno",icon=icon("pen")),
-               menuSubItem("PC Analysis",tabName="pcaGeno",icon=icon("chart-area"))
+               menuSubItem("PC Analysis",tabName="pcaGeno",icon=icon("chart-area")),
+               menuSubItem("Genomic Kinship",tabName="genoKinship",icon=icon("th"))
       ),
           
       menuItem("Single Env GP Workflow",tabName = "SE Workflow", icon =icon("project-diagram"),
@@ -462,6 +463,125 @@ ui <- dashboardPage(skin="black",
 	     )
 	   )
 	 ),
+
+  ### Genomic Kinship Tab ###
+  tabItem(
+    tabName = "genoKinship",
+
+    ## Row 1: QC Filtering
+    fluidRow(
+      column(4,
+        box(width=12, title="Step 1: Marker QC Filtering", solidHeader=TRUE, status="primary",
+          selectInput("kinGenoSel", "Select Genotype Table",
+                      choices = c("Raw"="Raw","Filtered 1"="Filtered 1",
+                                  "Filtered 2"="Filtered 2","Imputed"="Imputed"),
+                      selected = "Imputed"),
+          tags$br(),
+          numericInput("kinMAF",      "MAF Threshold",                  value=0.02, min=0, max=0.5, step=0.01),
+          numericInput("kinMarkerCR", "Marker Call Rate Threshold",     value=0.2,  min=0, max=1,   step=0.05),
+          numericInput("kinIndCR",    "Individual Call Rate Threshold", value=0.20, min=0, max=1,   step=0.05),
+          numericInput("kinHetero",   "Heterozygosity Threshold",       value=0.7,  min=0, max=1,   step=0.05),
+          numericInput("kinFis",      "|Fis| Threshold",                value=1,    min=0, max=1,   step=0.05),
+          checkboxInput("kinImpute",  "Impute Missing Genotypes",       value=TRUE),
+          tags$br(),
+          actionButton("RunKinQC", "Run QC Filtering", icon=icon("play"), class="btn btn-primary"),
+          tags$hr(),
+          downloadButton("DownloadMclean", "Download M.clean")
+        )
+      ),
+      column(8,
+        box(width=12, title="QC Filtering Output", solidHeader=TRUE, status="primary",
+          verbatimTextOutput("kinQCMsg")
+        ),
+        box(width=12, title="QC Plots", solidHeader=TRUE, status="info",
+            collapsible=TRUE, collapsed=TRUE,
+          tabsetPanel(
+            tabPanel("Heterozygosity", plotOutput("kinQCHeteroz",  height="350px")),
+            tabPanel("MAF",            plotOutput("kinQCMaf",      height="350px")),
+            tabPanel("Missing (Ind)",  plotOutput("kinQCMissInd",  height="350px")),
+            tabPanel("Missing (SNP)",  plotOutput("kinQCMissSNP",  height="350px")),
+            tabPanel("Fis",            plotOutput("kinQCFis",      height="350px"))
+          )
+        )
+      )
+    ),
+
+    ## Row 2: G Matrix Estimation
+    fluidRow(
+      column(4,
+        box(width=12, title="Step 2: Estimate G Matrix", solidHeader=TRUE, status="primary",
+          selectInput("kinGmethod", "G Matrix Method",
+                      choices = c("VanRaden"="VanRaden","Yang"="Yang",
+                                  "Legarra"="Legarra","Price"="Price"),
+                      selected = "VanRaden"),
+          tags$br(),
+          actionButton("RunGmat", "Estimate G Matrix", icon=icon("play"), class="btn btn-primary"),
+          tags$br(), tags$br(),
+          downloadButton("DownloadGmat", "Download G Matrix")
+        )
+      ),
+      column(8,
+        box(width=12, title="G Matrix Estimation Output", solidHeader=TRUE, status="primary",
+          verbatimTextOutput("kinGmatMsg")
+        )
+      )
+    ),
+
+    ## Row 3: Diagnostics, Fine-tuning & Visualization
+    fluidRow(
+      column(4,
+        box(width=12, title="Step 3: Diagnostics & Visualization", solidHeader=TRUE, status="primary",
+          tags$h5(tags$strong("Kinship Diagnostics")),
+          actionButton("RunKinDiag", "Run Diagnostics", icon=icon("search"), class="btn btn-info"),
+          tags$hr(),
+          tags$h5(tags$strong("Fine-tune G Matrix")),
+          selectInput("kinTuneMethod", "Tuning Method",
+                      choices = c("None"="none","Blend"="blend","Bend"="bend"),
+                      selected = "none"),
+          conditionalPanel(
+            condition = "input.kinTuneMethod == 'blend'",
+            numericInput("kinPblend", "Blend Proportion (pblend)", value=0.05, min=0.001, max=0.5, step=0.005)
+          ),
+          actionButton("RunKinTune", "Fine-tune G", icon=icon("sliders-h"), class="btn btn-warning"),
+          tags$br(), tags$br(),
+          downloadButton("DownloadGtuned", "Download Tuned G"),
+          tags$hr(),
+          tags$h5(tags$strong("Kinship PCA")),
+          numericInput("kinNcp", "Number of PCs", value=20, min=2, max=50),
+          actionButton("RunKinPCA", "Run Kinship PCA", icon=icon("chart-area"), class="btn btn-success")
+        )
+      ),
+      column(8,
+        box(width=12, title="Kinship Diagnostics (Original G)", solidHeader=TRUE, status="info",
+            collapsible=TRUE, collapsed=FALSE,
+          verbatimTextOutput("kinDiagMsg"),
+          fluidRow(
+            column(6, plotOutput("kinDiagPlot",    height="300px")),
+            column(6, plotOutput("kinOffdiagPlot", height="300px"))
+          )
+        ),
+        box(width=12, title="Fine-tuned G Diagnostics", solidHeader=TRUE, status="warning",
+            collapsible=TRUE, collapsed=TRUE,
+          verbatimTextOutput("kinTuneMsg"),
+          fluidRow(
+            column(6, plotOutput("kinTuneDiagPlot",    height="300px")),
+            column(6, plotOutput("kinTuneOffdiagPlot", height="300px"))
+          )
+        ),
+        box(width=12, title="Kinship Heatmap", solidHeader=TRUE, status="info",
+            collapsible=TRUE, collapsed=TRUE,
+          plotOutput("kinHeatmap", height="500px")
+        ),
+        box(width=12, title="Kinship PCA", solidHeader=TRUE, status="success",
+            collapsible=TRUE, collapsed=TRUE,
+          tabsetPanel(
+            tabPanel("Scree Plot", plotOutput("kinPCAScree", height="350px")),
+            tabPanel("PC Plot",    plotOutput("kinPCAPlot",  height="350px"))
+          )
+        )
+      )
+    )
+  ),
 
 	# tabItem(
 		  # tabName = "phenotypic_data",
@@ -6069,6 +6189,128 @@ output$emCVRME <- renderTable({
     filename = function() paste0("PC_Scores_", Sys.Date(), ".csv"),
     content  = function(file) write.csv(pcaDF(), file, row.names=FALSE)
   )
+
+  ### ── Genomic Kinship Server ────────────────────────────────────────────────
+
+  # ReactiveVals
+  kinQCResult   <- reactiveVal(NULL)
+  kinGmatResult <- reactiveVal(NULL)
+  kinDiagResult <- reactiveVal(NULL)
+  kinTuneResult <- reactiveVal(NULL)
+  kinPCAResult  <- reactiveVal(NULL)
+
+  # Source reactive — same genotype tables as PC Analysis
+  kinGenoTable <- reactive({
+    switch(input$kinGenoSel,
+      "Raw"        = Geno_DF(),
+      "Filtered 1" = GenoFilt1_DF(),
+      "Filtered 2" = GenoFilt2_DF(),
+      "Imputed"    = GenoImp_DF()
+    )
+  })
+
+  # Step 1: QC Filtering
+  observeEvent(input$RunKinQC, {
+    req(kinGenoTable())
+    withProgress(message = "Running QC Filtering...", value = 0, {
+      kinQCResult(getQCFilteredM(
+        kinGenoTable(),
+        maf              = input$kinMAF,
+        marker.callrate  = input$kinMarkerCR,
+        ind.callrate     = input$kinIndCR,
+        heterozygosity   = input$kinHetero,
+        Fis              = input$kinFis,
+        impute           = input$kinImpute
+      ))
+    })
+  })
+
+  output$kinQCMsg    <- renderText({ req(kinQCResult()); kinQCResult()$msg })
+  output$kinQCHeteroz <- renderPlot({ req(kinQCResult()); print(kinQCResult()$plot.heteroz) },   bg="white")
+  output$kinQCMaf     <- renderPlot({ req(kinQCResult()); print(kinQCResult()$plot.maf) },        bg="white")
+  output$kinQCMissInd <- renderPlot({ req(kinQCResult()); print(kinQCResult()$plot.missing.ind) }, bg="white")
+  output$kinQCMissSNP <- renderPlot({ req(kinQCResult()); print(kinQCResult()$plot.missing.SNP) }, bg="white")
+  output$kinQCFis     <- renderPlot({ req(kinQCResult()); print(kinQCResult()$plot.Fis) },        bg="white")
+
+  output$DownloadMclean <- downloadHandler(
+    filename = function() paste0("Mclean_", Sys.Date(), ".txt"),
+    content  = function(file) write.table(kinQCResult()$M.clean, file)
+  )
+
+  # Step 2: G Matrix Estimation
+  observeEvent(input$RunGmat, {
+    req(kinQCResult())
+    withProgress(message = "Estimating G Matrix...", value = 0, {
+      kinGmatResult(getGmat(kinQCResult()$M.clean, method = input$kinGmethod))
+    })
+  })
+
+  output$kinGmatMsg <- renderText({ req(kinGmatResult()); kinGmatResult()$msg })
+
+  output$DownloadGmat <- downloadHandler(
+    filename = function() paste0("Gmat_", Sys.Date(), ".csv"),
+    content  = function(file) write.csv(kinGmatResult()$G, file)
+  )
+
+  # Step 3a: Kinship Diagnostics
+  observeEvent(input$RunKinDiag, {
+    req(kinGmatResult())
+    withProgress(message = "Running Kinship Diagnostics...", value = 0, {
+      kinDiagResult(getKinshipDiag(kinGmatResult()$G))
+    })
+  })
+
+  output$kinDiagMsg     <- renderText({ req(kinDiagResult()); kinDiagResult()$msg })
+  output$kinDiagPlot    <- renderPlot({ req(kinDiagResult()); print(kinDiagResult()$plot.diag) },    bg="white")
+  output$kinOffdiagPlot <- renderPlot({ req(kinDiagResult()); print(kinDiagResult()$plot.offdiag) }, bg="white")
+
+  # Step 3b: Fine-tune G
+  observeEvent(input$RunKinTune, {
+    req(kinGmatResult())
+    req(input$kinTuneMethod != "none")
+    withProgress(message = "Fine-tuning G Matrix...", value = 0, {
+      kinTuneResult(getTunedG(
+        kinGmatResult()$G,
+        method = input$kinTuneMethod,
+        pblend = input$kinPblend
+      ))
+    })
+  })
+
+  output$kinTuneMsg         <- renderText({
+    req(kinTuneResult())
+    paste(kinTuneResult()$msg, kinTuneResult()$check_msg, sep = "\n")
+  })
+  output$kinTuneDiagPlot    <- renderPlot({ req(kinTuneResult()); print(kinTuneResult()$check$plot.diag) },    bg="white")
+  output$kinTuneOffdiagPlot <- renderPlot({ req(kinTuneResult()); print(kinTuneResult()$check$plot.offdiag) }, bg="white")
+
+  output$DownloadGtuned <- downloadHandler(
+    filename = function() paste0("G_tuned_", Sys.Date(), ".csv"),
+    content  = function(file) write.csv(kinTuneResult()$Gb, file)
+  )
+
+  # Heatmap — uses tuned G if available, else raw Gmat
+  output$kinHeatmap <- renderPlot({
+    G <- if (!is.null(kinTuneResult())) kinTuneResult()$Gb else {
+      req(kinGmatResult()); kinGmatResult()$G
+    }
+    ASRgenomics::kinship.heatmap(G)
+  }, bg="white")
+
+  # Step 3c: Kinship PCA
+  observeEvent(input$RunKinPCA, {
+    G <- if (!is.null(kinTuneResult())) kinTuneResult()$Gb else {
+      req(kinGmatResult()); kinGmatResult()$G
+    }
+    withProgress(message = "Running Kinship PCA...", value = 0, {
+      kinPCAResult(getKinshipPCA(G, ncp = input$kinNcp))
+    })
+  })
+
+  output$kinPCAScree <- renderPlot({ req(kinPCAResult()); print(kinPCAResult()$plot.scree) }, bg="white")
+  output$kinPCAPlot  <- renderPlot({ req(kinPCAResult()); print(kinPCAResult()$plot.pca) },   bg="white")
+
+  ### ── End Genomic Kinship Server ────────────────────────────────────────────
 
   output$ExportImpGenoDF <- downloadHandler(
     filename = function() {

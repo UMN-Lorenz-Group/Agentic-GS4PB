@@ -37,6 +37,35 @@
     "Name": "./renv/python/virtualenvs/renv-python-3.12"
   },
   "Packages": {
+    "AGHmatrix": {
+      "Package": "AGHmatrix",
+      "Version": "2.1.3",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Requirements": [
+        "R",
+        "Matrix",
+        "methods"
+      ],
+      "Hash": ""
+    },
+    "ASRgenomics": {
+      "Package": "ASRgenomics",
+      "Version": "1.1.4",
+      "Source": "Repository",
+      "Repository": "CRAN",
+      "Requirements": [
+        "R",
+        "Matrix",
+        "ggplot2",
+        "scales",
+        "superheat",
+        "methods",
+        "stats",
+        "grDevices"
+      ],
+      "Hash": ""
+    },
     "AlgDesign": {
       "Package": "AlgDesign",
       "Version": "1.2.1",
