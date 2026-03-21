@@ -2,7 +2,9 @@
 
 makePipelineState <- function() {
   reactiveValues(
-    current_stage    = "not_started",
+    current_stage     = "not_started",
+    workflow_selected = NULL,   # "SE", "ME", or NULL if not yet selected
+    output_dir        = NULL,
     vcf_stats        = NULL,
     filt1_stats      = NULL,
     filt2_stats      = NULL,
@@ -14,7 +16,12 @@ makePipelineState <- function() {
     # Multi-environment workflow
     me_merge_stats   = NULL,
     me_cv_results    = NULL,
+    me_cv_var_long   = NULL,   # variance component summary from var_long
     me_gebv_results  = NULL,
+    # Multi-trait workflow (single-environment)
+    mt_cv_results      = NULL,
+    mt_cv_scheme       = NULL,
+    se_mt_gebv_results = NULL,
     # Parameters
     maf_threshold    = NULL,
     min_not_missing  = NULL,
@@ -22,6 +29,8 @@ makePipelineState <- function() {
     cv_k             = NULL,
     cv_niter         = NULL,
     gp_model         = NULL,
+    se_cv_scheme     = NULL,
+    me_cv_scheme     = NULL,
     traits_selected  = NULL,
     last_updated     = Sys.time()
   )
@@ -33,7 +42,9 @@ writePipelineStateJSON <- function(ps, path) {
     if (is.character(x) && length(x) > 1) paste(x, collapse = "\n") else x
   }
   state <- list(
-    current_stage    = ps$current_stage,
+    current_stage     = ps$current_stage,
+    workflow_selected = ps$workflow_selected,
+    output_dir        = ps$output_dir,
     last_updated     = format(ps$last_updated, "%Y-%m-%d %H:%M:%S"),
     vcf_stats        = ps$vcf_stats,
     filt1_stats      = ps$filt1_stats,
@@ -47,11 +58,17 @@ writePipelineStateJSON <- function(ps, path) {
     cv_k             = ps$cv_k,
     cv_niter         = ps$cv_niter,
     gp_model         = ps$gp_model,
+    se_cv_scheme     = ps$se_cv_scheme,
+    me_cv_scheme     = ps$me_cv_scheme,
     traits_selected  = ps$traits_selected,
     se_cv_results    = fmt_vec(ps$se_cv_results),
     me_cv_results    = fmt_vec(ps$me_cv_results),
-    se_gebv_results  = fmt_vec(ps$se_gebv_results),
-    me_gebv_results  = fmt_vec(ps$me_gebv_results)
+    me_cv_var_long   = fmt_vec(ps$me_cv_var_long),
+    mt_cv_results      = fmt_vec(ps$mt_cv_results),
+    mt_cv_scheme       = ps$mt_cv_scheme,
+    se_gebv_results    = fmt_vec(ps$se_gebv_results),
+    se_mt_gebv_results = fmt_vec(ps$se_mt_gebv_results),
+    me_gebv_results    = fmt_vec(ps$me_gebv_results)
   )
   jsonlite::write_json(state, path, auto_unbox = TRUE, null = "null")
 }

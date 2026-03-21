@@ -6695,6 +6695,7 @@ output$emCVRME <- renderTable({
       error = function(e) "(ME CV results could not be formatted)"
     )
     # Variance component summary: mean component value + % of total per model
+    # GxE_Env* rows (MDe heterogeneous) are compacted: mean% [min%–max%]
     ps$me_cv_var_long <- tryCatch({
       vl <- cvrOutputListME()$var_long
       if (!is.null(vl) && nrow(vl) > 0) {
@@ -6702,10 +6703,33 @@ output$emCVRME <- renderTable({
         vc_tot  <- aggregate(value ~ model, data = vc_mean, sum)
         names(vc_tot)[2] <- "total"
         vc_s <- merge(vc_mean, vc_tot, by = "model")
-        vc_s$mean_value <- round(vc_s$value, 5)
-        vc_s$pct        <- round(vc_s$value / vc_s$total * 100, 1)
-        vc_s <- vc_s[order(vc_s$model, vc_s$component), c("model","component","mean_value","pct")]
-        capture.output(print(vc_s, row.names = FALSE))
+        vc_s$pct <- vc_s$value / vc_s$total * 100
+        # Split env-specific GxE rows (GxE_Env*) from the rest
+        is_gxei <- grepl("^GxE_", vc_s$component)
+        non_gxei <- vc_s[!is_gxei, ]
+        non_gxei$display <- paste0(round(non_gxei$pct, 1), "%")
+        gxei <- vc_s[is_gxei, ]
+        if (nrow(gxei)) {
+          gxei_compact <- do.call(rbind, lapply(split(gxei, gxei$model), function(d) {
+            data.frame(model = as.character(d$model[1]),
+                       component = "GxE (env-specific)",
+                       mean_value = round(mean(d$value), 5),
+                       display = if (nrow(d) > 1)
+                         sprintf("%.1f%% [%.1f\u2013%.1f%%]", mean(d$pct), min(d$pct), max(d$pct))
+                       else
+                         paste0(round(d$pct, 1), "%"),
+                       stringsAsFactors = FALSE)
+          }))
+        } else {
+          gxei_compact <- data.frame(model=character(), component=character(),
+                                     mean_value=numeric(), display=character(),
+                                     stringsAsFactors=FALSE)
+        }
+        non_gxei$mean_value <- round(non_gxei$value, 5)
+        non_gxei <- non_gxei[, c("model","component","mean_value","display")]
+        out <- rbind(non_gxei, gxei_compact)
+        out <- out[order(out$model, out$component), ]
+        capture.output(print(out, row.names = FALSE))
       } else NULL
     }, error = function(e) "(ME CV variance components could not be formatted)")
     ps$me_cv_scheme  <- tryCatch(CVMet(), error = function(e) NULL)

@@ -6100,6 +6100,13 @@ fit_kernel_models <- function(
         comps$Type <- comps$K
         comps$Type[grep(comps$K, pattern = "KGE_")] = "GxE"
         comps$Type[grep(comps$K, pattern = "KG_")] = "Genotype (G)"
+        # Override: KG_GE* kernels are GxE interactions, not main G
+        # KG_GE -> "GxE", KG_GEbw1 -> "GxE_bw1", KG_GE_Env1 -> "GxE_Env1"
+        gxe_idx <- grep(comps$K, pattern = "KG_GE")
+        if (length(gxe_idx)) {
+          sfx <- sub("KG_GE_?", "", comps$K[gxe_idx])
+          comps$Type[gxe_idx] <- ifelse(nchar(sfx) == 0, "GxE", paste0("GxE_", sfx))
+        }
         comps$Type[grep(comps$K, pattern = "^E$")] = "GxE"
         comps$Type[grep(comps$K, pattern = "KE_")] = "Environment (E)"
         comps$CI_upper = NA
