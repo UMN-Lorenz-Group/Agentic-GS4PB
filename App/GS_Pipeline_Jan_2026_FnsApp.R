@@ -8584,9 +8584,10 @@ fit_DTfold_V0 <- function(DT_fold, KG, KE, method, fitEnvModels, genoDat, trait)
 
 # Convert genoDF (rows=markers, cols=5meta+inds) to ind×marker numeric matrix
 .genoDF_to_M <- function(genoDF) {
-  M <- t(apply(genoDF[, -c(1:5)], 2, as.numeric))
-  rownames(M) <- colnames(genoDF)[-c(1:5)]
-  colnames(M) <- genoDF[, 1]
+  geno_only <- as.matrix(genoDF[, -c(1:5)])
+  M <- t(apply(geno_only, 2, as.numeric))
+  rownames(M) <- colnames(genoDF)[-c(1:5)]   # individual IDs
+  colnames(M) <- as.character(genoDF[[1]])    # SNP IDs (use [[1]] not [,1] to get vector from tibble)
   M
 }
 
