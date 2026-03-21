@@ -8596,17 +8596,24 @@ getQCFilteredM <- function(genoDF, maf=0.02, marker.callrate=0.2,
                             ind.callrate=0.20, heterozygosity=0.7,
                             Fis=1, impute=TRUE) {
   M_raw <- .genoDF_to_M(genoDF)
-  msg <- capture.output({
-    result <- ASRgenomics::qc.filtering(
-      M = M_raw, base = FALSE, ref = NULL,
-      maf = maf, marker.callrate = marker.callrate,
-      ind.callrate = ind.callrate, heterozygosity = heterozygosity,
-      Fis = Fis, impute = impute, na.string = "-9", plots = TRUE
-    )
-  })
+  # Capture both stdout (cat) and stderr (message) — qc.filtering uses both
+  msg_out <- character(0)
+  msg_err <- character(0)
+  result <- NULL
+  msg_out <- capture.output({
+    msg_err <- capture.output({
+      result <- ASRgenomics::qc.filtering(
+        M = M_raw, base = FALSE, ref = NULL,
+        maf = maf, marker.callrate = marker.callrate,
+        ind.callrate = ind.callrate, heterozygosity = heterozygosity,
+        Fis = Fis, impute = impute, na.string = "-9", plots = TRUE
+      )
+    }, type = "message")
+  }, type = "output")
+  combined_msg <- paste(c(msg_out, msg_err), collapse = "\n")
   list(
     M.clean        = result$M.clean,
-    msg            = paste(msg, collapse = "\n"),
+    msg            = combined_msg,
     plot.heteroz   = result$plot.heteroz,
     plot.maf       = result$plot.maf,
     plot.missing.ind = result$plot.missing.ind,

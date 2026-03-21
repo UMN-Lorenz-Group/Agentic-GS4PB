@@ -472,6 +472,7 @@ ui <- dashboardPage(skin="black",
     fluidRow(
       column(4,
         box(width=12, title="Step 1: Marker QC Filtering", solidHeader=TRUE, status="primary",
+            collapsible=TRUE, collapsed=FALSE,
           selectInput("kinGenoSel", "Select Genotype Table",
                       choices = c("Raw"="Raw","Filtered 1"="Filtered 1",
                                   "Filtered 2"="Filtered 2","Imputed"="Imputed"),
@@ -491,6 +492,7 @@ ui <- dashboardPage(skin="black",
       ),
       column(8,
         box(width=12, title="QC Filtering Output", solidHeader=TRUE, status="primary",
+            collapsible=TRUE, collapsed=FALSE,
           verbatimTextOutput("kinQCMsg")
         ),
         box(width=12, title="QC Plots", solidHeader=TRUE, status="info",
@@ -510,6 +512,7 @@ ui <- dashboardPage(skin="black",
     fluidRow(
       column(4,
         box(width=12, title="Step 2: Estimate G Matrix", solidHeader=TRUE, status="primary",
+            collapsible=TRUE, collapsed=FALSE,
           selectInput("kinGmethod", "G Matrix Method",
                       choices = c("VanRaden"="VanRaden","Yang"="Yang",
                                   "Legarra"="Legarra","Price"="Price"),
@@ -522,6 +525,7 @@ ui <- dashboardPage(skin="black",
       ),
       column(8,
         box(width=12, title="G Matrix Estimation Output", solidHeader=TRUE, status="primary",
+            collapsible=TRUE, collapsed=FALSE,
           verbatimTextOutput("kinGmatMsg")
         )
       )
@@ -531,6 +535,7 @@ ui <- dashboardPage(skin="black",
     fluidRow(
       column(4,
         box(width=12, title="Step 3: Diagnostics & Visualization", solidHeader=TRUE, status="primary",
+            collapsible=TRUE, collapsed=FALSE,
           tags$h5(tags$strong("Kinship Diagnostics")),
           actionButton("RunKinDiag", "Run Diagnostics", icon=icon("search"), class="btn btn-info"),
           tags$hr(),
@@ -545,6 +550,9 @@ ui <- dashboardPage(skin="black",
           actionButton("RunKinTune", "Fine-tune G", icon=icon("sliders-h"), class="btn btn-warning"),
           tags$br(), tags$br(),
           downloadButton("DownloadGtuned", "Download Tuned G"),
+          tags$hr(),
+          tags$h5(tags$strong("Kinship Heatmap")),
+          actionButton("RunKinHeatmap", "Generate Heatmap", icon=icon("th-large"), class="btn btn-info"),
           tags$hr(),
           tags$h5(tags$strong("Kinship PCA")),
           numericInput("kinNcp", "Number of PCs", value=20, min=2, max=50),
@@ -573,10 +581,10 @@ ui <- dashboardPage(skin="black",
           plotOutput("kinHeatmap", height="500px")
         ),
         box(width=12, title="Kinship PCA", solidHeader=TRUE, status="success",
-            collapsible=TRUE, collapsed=TRUE,
+            collapsible=TRUE, collapsed=FALSE,
           tabsetPanel(
-            tabPanel("Scree Plot", plotOutput("kinPCAScree", height="350px")),
-            tabPanel("PC Plot",    plotOutput("kinPCAPlot",  height="350px"))
+            tabPanel("Scree Plot", plotOutput("kinPCAScree", height="400px")),
+            tabPanel("PC Plot",    plotOutput("kinPCAPlot",  height="400px"))
           )
         )
       )
@@ -6289,12 +6297,21 @@ output$emCVRME <- renderTable({
     content  = function(file) write.csv(kinTuneResult()$Gb, file)
   )
 
-  # Heatmap — uses tuned G if available, else raw Gmat
-  output$kinHeatmap <- renderPlot({
+  # Heatmap — triggered by button; uses tuned G if available, else raw Gmat
+  kinHeatmapResult <- reactiveVal(NULL)
+
+  observeEvent(input$RunKinHeatmap, {
     G <- if (!is.null(kinTuneResult())) kinTuneResult()$Gb else {
       req(kinGmatResult()); kinGmatResult()$G
     }
-    ASRgenomics::kinship.heatmap(G)
+    withProgress(message = "Generating Kinship Heatmap...", value = 0, {
+      kinHeatmapResult(G)
+    })
+  })
+
+  output$kinHeatmap <- renderPlot({
+    req(kinHeatmapResult())
+    ASRgenomics::kinship.heatmap(kinHeatmapResult())
   }, bg="white")
 
   # Step 3c: Kinship PCA
@@ -6307,8 +6324,18 @@ output$emCVRME <- renderTable({
     })
   })
 
-  output$kinPCAScree <- renderPlot({ req(kinPCAResult()); print(kinPCAResult()$plot.scree) }, bg="white")
-  output$kinPCAPlot  <- renderPlot({ req(kinPCAResult()); print(kinPCAResult()$plot.pca) },   bg="white")
+  output$kinPCAScree <- renderPlot({
+    req(kinPCAResult())
+    p <- kinPCAResult()$plot.scree
+    if (!is.null(p)) print(p) else plot.new()
+  }, bg="white")
+
+  output$kinPCAPlot <- renderPlot({
+    req(kinPCAResult())
+    # try $plot.pca first (documented name), fall back to $plot.ind
+    p <- if (!is.null(kinPCAResult()$plot.pca)) kinPCAResult()$plot.pca else kinPCAResult()$plot.ind
+    if (!is.null(p)) print(p) else plot.new()
+  }, bg="white")
 
   ### ── End Genomic Kinship Server ────────────────────────────────────────────
 
