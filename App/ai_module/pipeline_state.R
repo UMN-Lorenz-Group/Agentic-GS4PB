@@ -9,6 +9,10 @@ makePipelineState <- function() {
     filt1_stats      = NULL,
     filt2_stats      = NULL,
     impute_stats     = NULL,
+    # Genetic Data Analysis (optional)
+    pc_results       = NULL,   # summary string from PC Analysis
+    gmat_results     = NULL,   # summary string from Genomic Kinship G matrix
+    gmat_tune_results = NULL,  # summary string from G matrix fine-tuning (blend/bend)
     # Single-environment workflow
     se_merge_stats   = NULL,
     se_cv_results    = NULL,
@@ -50,6 +54,9 @@ writePipelineStateJSON <- function(ps, path) {
     filt1_stats      = ps$filt1_stats,
     filt2_stats      = ps$filt2_stats,
     impute_stats     = ps$impute_stats,
+    pc_results        = fmt_vec(ps$pc_results),
+    gmat_results      = fmt_vec(ps$gmat_results),
+    gmat_tune_results = fmt_vec(ps$gmat_tune_results),
     se_merge_stats   = ps$se_merge_stats,
     me_merge_stats   = ps$me_merge_stats,
     maf_threshold    = ps$maf_threshold,

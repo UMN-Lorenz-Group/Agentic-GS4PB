@@ -147,14 +147,17 @@ ui <- dashboardPage(skin="black",
       id = "sidebarMenu",
       menuItem("Home", tabName = "home", icon = icon("home")),
       menuItem("Start GS Pipeline", tabName = "gs_pipeline", icon = icon("play-circle")),
-      menuItem("GS4PB AI Assistant", tabName = "ai_chat", icon = icon("robot")),
-      
+
       menuItem("Genotypic Data Processing",tabName="genotypic_data",icon = icon("database"),
                menuSubItem("Load Genotypic Data",tabName="loadGeno",icon =icon("database")),
                menuSubItem("Filter Genotypic Data",tabName="filterGeno",icon=icon("filter")),
-               menuSubItem("Impute Genotypic Data",tabName="imputeGeno",icon=icon("pen")),
-               menuSubItem("PC Analysis",tabName="pcaGeno",icon=icon("chart-area")),
-               menuSubItem("Genomic Kinship",tabName="genoKinship",icon=icon("th"))
+               menuSubItem("Impute Genotypic Data",tabName="imputeGeno",icon=icon("pen"))
+      ),
+
+      menuItem("Genetic Data Analysis", tabName="gda_parent", icon=icon("dna"),
+               menuSubItem("Overview",        tabName="gda_home",    icon=icon("info-circle")),
+               menuSubItem("PC Analysis",     tabName="pcaGeno",     icon=icon("chart-area")),
+               menuSubItem("Genomic Kinship", tabName="genoKinship", icon=icon("th"))
       ),
           
       menuItem("Single Env GP Workflow",tabName = "SE Workflow", icon =icon("project-diagram"),
@@ -183,15 +186,49 @@ ui <- dashboardPage(skin="black",
         menuItem("Cross Validations", tabName = "cross_validations", icon = icon("check-circle"),
                  menuSubItem("Single Trait ME CV",tabName="MECV",icon=icon("check-circle"))
         ),
-        menuItem("Genomic Prediction", tabName = "genomic_prediction", icon = icon("chart-line"), 
+        menuItem("Genomic Prediction", tabName = "genomic_prediction", icon = icon("chart-line"),
                  menuSubItem("Single Trait ME GP",tabName="MEGP",icon=icon("chart-line"))
         )
-      )
+      ),
+
+      menuItem("GS4PB AI Assistant", tabName = "ai_chat", icon = icon("robot"))
   )),
 
 
   dashboardBody(
     custom_css,  # Include custom CSS
+
+    # MathJax v3 full build — includes all TeX extensions (boldsymbol, ams, etc.) pre-loaded
+    # tex-chtml-full avoids lazy-loading issues that caused boldsymbol to render as comma
+    tags$script(HTML("
+      MathJax = {
+        tex: { inlineMath: [['$','$']], displayMath: [['$$','$$']], processEscapes: true },
+        options: { skipHtmlTags: ['script','noscript','style','textarea','pre','code'] }
+      };
+    ")),
+    tags$script(src = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml-full.js",
+                async = NA),
+
+    # Re-typeset MathJax whenever new content appears in either chat widget
+    tags$script(HTML("
+      function gs4pb_mathjax_observe(selector) {
+        var el = document.querySelector(selector);
+        if (!el) return false;
+        new MutationObserver(function() {
+          if (window.MathJax && MathJax.typesetPromise) {
+            MathJax.typesetPromise([el]).catch(function(e) {});
+          }
+        }).observe(el, { childList: true, subtree: true });
+        return true;
+      }
+      // Poll until both chat containers exist (they may be lazy-rendered)
+      var gs4pb_mjx_init = setInterval(function() {
+        var a = gs4pb_mathjax_observe('#ai_chat_mod-chat');
+        var b = gs4pb_mathjax_observe('#ai_float_mod-chat');
+        if (a && b) clearInterval(gs4pb_mjx_init);
+      }, 800);
+    ")),
+
     # JS: hide all workflow tabs on load; show relevant ones after workflow selection
     # JS: trigger a Shiny input value from the server (used to auto-send "Hi" to chat)
     tags$script(HTML("
@@ -207,6 +244,7 @@ ui <- dashboardPage(skin="black",
       }
       $(document).on('shiny:sessioninitialized', function() {
         sidebarItem('Genotypic Data Processing').hide();
+        sidebarItem('Genetic Data Analysis').hide();
         sidebarItem('Single Env GP Workflow').hide();
         sidebarItem('Multi-env GP Workflow').hide();
       });
@@ -214,6 +252,7 @@ ui <- dashboardPage(skin="black",
         if (e.name === 'workflow_select') {
           var val = e.value;
           sidebarItem('Genotypic Data Processing').toggle(val === 'SE' || val === 'ME');
+          sidebarItem('Genetic Data Analysis').toggle(val === 'SE' || val === 'ME');
           sidebarItem('Single Env GP Workflow').toggle(val === 'SE');
           sidebarItem('Multi-env GP Workflow').toggle(val === 'ME');
         }
@@ -423,6 +462,40 @@ ui <- dashboardPage(skin="black",
         )
      ),
 
+  ### Genetic Data Analysis Home Tab ###
+  tabItem(tabName = "gda_home",
+    fluidRow(
+      column(12,
+        box(width=12, title=tags$strong("Genetic Data Analysis — Overview"),
+            solidHeader=TRUE, status="primary",
+          tags$div(
+            tags$h4(tags$strong("This is an optional step.")),
+            tags$p("The analyses in this section are not required for genomic prediction. You may
+                    proceed directly to the SE or ME workflows after genotype processing. However,
+                    these tools provide valuable insight into the genetic structure of your population
+                    and can inform decisions about population stratification, marker quality, and
+                    relationship matrix construction."),
+            tags$hr(),
+            tags$h4(tags$strong("Available Analyses")),
+            tags$ul(
+              tags$li(tags$strong("PC Analysis"), " — Compute principal components from the genotype
+                      matrix to visualize population structure and stratification."),
+              tags$li(tags$strong("Genomic Kinship (G Matrix)"), " — Estimate a genomic relationship
+                      matrix (G matrix) using marker data. Includes QC filtering, G-matrix construction
+                      (VanRaden, Yang, Legarra, or Price methods), diagnostics, optional fine-tuning
+                      (blend/bend), kinship heatmap, and kinship PCA."),
+              tags$li(tags$strong("Diagnostic GWAS"), tags$em(" — Coming soon."),
+                      " A marker-based association analysis to identify putative QTL before genomic prediction.")
+            ),
+            tags$hr(),
+            tags$p(tags$em("Note: Results from PC Analysis and Genomic Kinship are available
+                             to the GS4PB AI Assistant for interpretation."))
+          )
+        )
+      )
+    )
+  ),
+
 	 ### PC Analysis Tab ###
 	 tabItem(
 	   tabName = "pcaGeno",
@@ -537,7 +610,14 @@ ui <- dashboardPage(skin="black",
         box(width=12, title="Step 3: Diagnostics & Visualization", solidHeader=TRUE, status="primary",
             collapsible=TRUE, collapsed=FALSE,
           tags$h5(tags$strong("Kinship Diagnostics")),
+          numericInput("kinDupThr", "Duplicate Threshold (off-diagonal)", value=0.98, min=0.5, max=1.0, step=0.01),
           actionButton("RunKinDiag", "Run Diagnostics", icon=icon("search"), class="btn btn-info"),
+          tags$hr(),
+          tags$h5(tags$strong("Remove Duplicates from G")),
+          tags$p(tags$small(tags$em("Removes one individual per duplicate pair (keeps the first of each pair). Requires diagnostics to be run first."))),
+          actionButton("RemoveDuplicates", "Remove Duplicates from G", icon=icon("user-times"), class="btn btn-danger"),
+          tags$br(), tags$br(),
+          downloadButton("DownloadGdedup", "Download Deduplicated G"),
           tags$hr(),
           tags$h5(tags$strong("Fine-tune G Matrix")),
           selectInput("kinTuneMethod", "Tuning Method",
@@ -566,7 +646,17 @@ ui <- dashboardPage(skin="black",
           fluidRow(
             column(6, plotOutput("kinDiagPlot",    height="300px")),
             column(6, plotOutput("kinOffdiagPlot", height="300px"))
+          ),
+          conditionalPanel(
+            condition = "output.kinHasDuplicates",
+            tags$hr(),
+            tags$strong("Duplicate Pairs Detected:"),
+            tableOutput("kinDupTable")
           )
+        ),
+        box(width=12, title="Duplicate Removal Results", solidHeader=TRUE, status="danger",
+            collapsible=TRUE, collapsed=TRUE,
+          verbatimTextOutput("kinDedupMsg")
         ),
         box(width=12, title="Fine-tuned G Diagnostics", solidHeader=TRUE, status="warning",
             collapsible=TRUE, collapsed=TRUE,
@@ -1227,9 +1317,16 @@ ui <- dashboardPage(skin="black",
 		              numericInput(inputId="kMT",label = "Enter k for k-fold cross validation",value=2,min=2,max=10),
   		            numericInput(inputId="nIterMT",label = "Enter n for n-iterations of each cycle of cross validation",value=2,min=2,max=10),
   		            tags$br(),
+  		            selectInput(inputId="mtCVKinSource",
+  		                        label="Kinship Matrix for Kernel Models (RKHS / GBLUP)",
+  		                        choices=c("Compute via rrBLUP (A.mat)"="amat",
+  		                                  "Use G Matrix from Kinship Tab"="gmat"),
+  		                        selected="amat"),
+  		            tags$small(tags$em("'G Matrix' uses the tuned G if available, otherwise the raw G from the Genomic Kinship tab.")),
+  		            tags$br(),
   		            tags$br(),
   		            actionButton("CrossValidationMT", "Run CV for MT Models"),
-  		            tags$br()  
+  		            tags$br()
 		            ),
 		            box(width=12, title="Bayesian MCMC Parameters (BGLR models only)",
 		                solidHeader=T, status="primary", collapsible=TRUE, collapsed=TRUE,
@@ -1599,6 +1696,13 @@ ui <- dashboardPage(skin="black",
   		        tags$br(),
   		        tags$br(),
   		        selectInput(inputId="GPModelMT","Choose Prediction Model for Multiple Traits",c("BRR (BGLR)","RKHS (BGLR)","Spike-Slab(BGLR)","Mmer (Sommer)")),
+  		        selectInput(inputId="mtGPKinSource",
+  		                    label="Kinship Matrix for Kernel Models (RKHS / GBLUP)",
+  		                    choices=c("Compute via rrBLUP (A.mat)"="amat",
+  		                              "Use G Matrix from Kinship Tab"="gmat"),
+  		                    selected="amat"),
+  		        tags$small(tags$em("'G Matrix' uses the tuned G if available, otherwise the raw G from the Genomic Kinship tab.")),
+  		        tags$br(),
   		        actionButton("RunPredictionsMT", "Predict Multiple Traits!"),
   		        tags$br(),
   		        tags$br(),
@@ -2877,6 +2981,15 @@ output$messageGenoFilt1 <- renderText({
     withProgress(message="Running PC Analysis...", value=0, {
       pcaResult(getGenoPC(pcGenoTable(), input$nPCsComp))
     })
+    res <- pcaResult()
+    d   <- res$d
+    pct <- round(100 * d^2 / sum(d^2), 1)
+    ps$pc_results <- paste(
+      c(paste0("Individuals: ", nrow(res$pcDF)),
+        paste0("PCs computed: ", length(d)),
+        paste0("Variance explained (%) by PC: ",
+               paste(paste0("PC", seq_along(pct), "=", pct, "%"), collapse=", "))
+      ), collapse="\n")
   })
 
   pcaDF <- reactive({
@@ -4643,13 +4756,15 @@ output$messageMergedGenoME <- renderText({
   
     if(checkMTData()==TRUE){
     # Start the process in a separate R process
-    callr::r_bg(function(getMTCVR, predictionData, Trait, nTraits, k, nIter, mtCVMet, b_Iter, b_Burnin, b_Thin, b_R2, b_Digits, temp_file5b_path){
+    callr::r_bg(function(getMTCVR, predictionData, Trait, nTraits, k, nIter, mtCVMet, b_Iter, b_Burnin, b_Thin, b_R2, b_Digits, A_ext, temp_file5b_path){
       library(BGLR)
       library(rrBLUP)
       library(NAM)
+      library(doParallel)
+      library(foreach)
 
       sink(temp_file5b_path)
-      result <- getMTCVR(predictionData, Trait, nTraits, k, nIter, mtCVMet, b_iter=b_Iter, b_burnin=b_Burnin, b_thin=b_Thin, b_R2=b_R2, b_digits=b_Digits)
+      result <- getMTCVR(predictionData, Trait, nTraits, k, nIter, mtCVMet, b_iter=b_Iter, b_burnin=b_Burnin, b_thin=b_Thin, b_R2=b_R2, b_digits=b_Digits, A_ext=A_ext)
       sink()
       result
     }, args = list(
@@ -4665,6 +4780,7 @@ output$messageMergedGenoME <- renderText({
       b_Thin   = b_Thin_MTCV(),
       b_R2     = b_R2_MTCV(),
       b_Digits = b_Digits_MTCV(),
+      A_ext    = if (input$mtCVKinSource == "gmat") mt_kin_matrix() else NULL,
       temp_file5b_path = temp_file5b()
     ), stdout = temp_file5b(), stderr = temp_file5b())
     
@@ -5466,7 +5582,7 @@ output$emCVRME <- renderTable({
     if(checkMTData()==TRUE){
       
       # Start the process in a separate R process
-      callr::r_bg(function(getRankedPredictedValuesMT, predictionData, nTraits, Trait, GPModelMT, optTS, temp_file7b_path, nSelTraits, cleanREPV2, b_Iter, b_Burnin, b_Thin, b_R2, b_Digits){
+      callr::r_bg(function(getRankedPredictedValuesMT, predictionData, nTraits, Trait, GPModelMT, optTS, temp_file7b_path, nSelTraits, cleanREPV2, b_Iter, b_Burnin, b_Thin, b_R2, b_Digits, A_ext){
 
         library(BGLR)
         library(rrBLUP)
@@ -5478,7 +5594,7 @@ output$emCVRME <- renderTable({
 
         if(nSelTraits>1){
           cat(paste("Running computations for multi-trait genomic prediction of ",paste(unlist(Trait),collapse=", "),"\n",sep=""))
-          outputDFList <- getRankedPredictedValuesMT(predictionData, nTraits, unlist(Trait), GPModelMT, optTS, b_iter=b_Iter, b_burnin=b_Burnin, b_thin=b_Thin, b_R2=b_R2, b_digits=b_Digits)
+          outputDFList <- getRankedPredictedValuesMT(predictionData, nTraits, unlist(Trait), GPModelMT, optTS, b_iter=b_Iter, b_burnin=b_Burnin, b_thin=b_Thin, b_R2=b_R2, b_digits=b_Digits, A_ext=A_ext)
           cat("\n")
           return(outputDFList)
         }
@@ -5499,7 +5615,8 @@ output$emCVRME <- renderTable({
         b_Burnin = b_Burnin_MTGP(),
         b_Thin   = b_Thin_MTGP(),
         b_R2     = b_R2_MTGP(),
-        b_Digits = b_Digits_MTGP()
+        b_Digits = b_Digits_MTGP(),
+        A_ext    = if (input$mtGPKinSource == "gmat") mt_kin_matrix() else NULL
       ), stdout = temp_file7b(), stderr = temp_file7b())
       
     }else if(checkSTData()==FALSE){
@@ -6201,11 +6318,12 @@ output$emCVRME <- renderTable({
   ### ── Genomic Kinship Server ────────────────────────────────────────────────
 
   # ReactiveVals
-  kinQCResult   <- reactiveVal(NULL)
-  kinGmatResult <- reactiveVal(NULL)
-  kinDiagResult <- reactiveVal(NULL)
-  kinTuneResult <- reactiveVal(NULL)
-  kinPCAResult  <- reactiveVal(NULL)
+  kinQCResult    <- reactiveVal(NULL)
+  kinGmatResult  <- reactiveVal(NULL)
+  kinDiagResult  <- reactiveVal(NULL)
+  kinDedupResult <- reactiveVal(NULL)
+  kinTuneResult  <- reactiveVal(NULL)
+  kinPCAResult   <- reactiveVal(NULL)
 
   # Source reactive — same genotype tables as PC Analysis
   kinGenoTable <- reactive({
@@ -6248,12 +6366,35 @@ output$emCVRME <- renderTable({
   # Step 2: G Matrix Estimation
   observeEvent(input$RunGmat, {
     req(kinQCResult())
+    kinDedupResult(NULL)   # reset dedup when G is re-estimated
     withProgress(message = "Estimating G Matrix...", value = 0, {
       kinGmatResult(getGmat(kinQCResult()$M.clean, method = input$kinGmethod))
     })
+    G   <- kinGmatResult()$G
+    n   <- nrow(G)
+    d_g <- diag(G)
+    od  <- G[upper.tri(G)]
+    ps$gmat_results <- paste(
+      c(paste0("Method: ", input$kinGmethod),
+        paste0("Individuals in G: ", n),
+        paste0("Diagonal — mean: ", round(mean(d_g), 3),
+               ", range: [", round(min(d_g), 3), ", ", round(max(d_g), 3), "]"),
+        paste0("Off-diagonal — mean: ", round(mean(od), 3),
+               ", range: [", round(min(od), 3), ", ", round(max(od), 3), "]"),
+        kinGmatResult()$msg
+      ), collapse="\n")
   })
 
   output$kinGmatMsg <- renderText({ req(kinGmatResult()); kinGmatResult()$msg })
+
+  # Resolve which G matrix to pass to SE:MT CV/GP (NULL = use A.mat inside function)
+  # Priority: tuned G > deduplicated G > raw G > NULL
+  mt_kin_matrix <- reactive({
+    if (!is.null(kinTuneResult()))  kinTuneResult()$Gb
+    else if (!is.null(kinDedupResult())) kinDedupResult()$G_clean
+    else if (!is.null(kinGmatResult())) kinGmatResult()$G
+    else NULL
+  })
 
   output$DownloadGmat <- downloadHandler(
     filename = function() paste0("Gmat_", Sys.Date(), ".csv"),
@@ -6263,14 +6404,57 @@ output$emCVRME <- renderTable({
   # Step 3a: Kinship Diagnostics
   observeEvent(input$RunKinDiag, {
     req(kinGmatResult())
+    kinDedupResult(NULL)   # reset dedup when diagnostics are re-run
     withProgress(message = "Running Kinship Diagnostics...", value = 0, {
-      kinDiagResult(getKinshipDiag(kinGmatResult()$G))
+      kinDiagResult(getKinshipDiag(kinGmatResult()$G, duplicate.thr = input$kinDupThr))
     })
   })
 
   output$kinDiagMsg     <- renderText({ req(kinDiagResult()); kinDiagResult()$msg })
   output$kinDiagPlot    <- renderPlot({ req(kinDiagResult()); print(kinDiagResult()$plot.diag) },    bg="white")
   output$kinOffdiagPlot <- renderPlot({ req(kinDiagResult()); print(kinDiagResult()$plot.offdiag) }, bg="white")
+
+  # Duplicate pairs table — shown only when duplicates exist
+  output$kinHasDuplicates <- reactive({
+    d <- kinDiagResult()
+    !is.null(d) && !is.null(d$list.duplicate) && nrow(d$list.duplicate) > 0
+  })
+  outputOptions(output, "kinHasDuplicates", suspendWhenHidden = FALSE)
+
+  output$kinDupTable <- renderTable({
+    req(kinDiagResult())
+    dup <- kinDiagResult()$list.duplicate
+    req(!is.null(dup) && nrow(dup) > 0)
+    dup
+  }, striped = TRUE, hover = TRUE, bordered = TRUE)
+
+  # Step 3a-extra: Remove Duplicates from G
+  observeEvent(input$RemoveDuplicates, {
+    req(kinDiagResult())
+    dup <- kinDiagResult()$list.duplicate
+    G   <- kinGmatResult()$G
+    withProgress(message = "Removing duplicate individuals from G...", value = 0, {
+      kinDedupResult(removeDuplicatesFromG(G, dup))
+    })
+    # Append dedup summary to AI pipeline state
+    res <- kinDedupResult()
+    if (!is.null(ps$gmat_results)) {
+      ps$gmat_results <- paste(ps$gmat_results, "\n--- Duplicate Removal ---\n", res$msg, sep="")
+    }
+  })
+
+  output$kinDedupMsg <- renderText({
+    req(kinDedupResult())
+    kinDedupResult()$msg
+  })
+
+  output$DownloadGdedup <- downloadHandler(
+    filename = function() paste0("Gmat_dedup_", Sys.Date(), ".csv"),
+    content  = function(file) {
+      req(kinDedupResult())
+      write.csv(kinDedupResult()$G_clean, file)
+    }
+  )
 
   # Step 3b: Fine-tune G
   observeEvent(input$RunKinTune, {
@@ -6283,6 +6467,22 @@ output$emCVRME <- renderTable({
         pblend = input$kinPblend
       ))
     })
+    Gb   <- kinTuneResult()$Gb
+    d_gb <- diag(Gb)
+    od_b <- Gb[upper.tri(Gb)]
+    method_lbl <- if (input$kinTuneMethod == "blend")
+      paste0("Blend (pblend=", input$kinPblend, ")")
+    else
+      "Bend (nearest PD)"
+    ps$gmat_tune_results <- paste(
+      c(paste0("Fine-tuning method: ", method_lbl),
+        paste0("Tuned G diagonal — mean: ", round(mean(d_gb), 3),
+               ", range: [", round(min(d_gb), 3), ", ", round(max(d_gb), 3), "]"),
+        paste0("Tuned G off-diagonal — mean: ", round(mean(od_b), 3),
+               ", range: [", round(min(od_b), 3), ", ", round(max(od_b), 3), "]"),
+        "--- Diagnostic output for tuned G ---",
+        kinTuneResult()$check_msg
+      ), collapse="\n")
   })
 
   output$kinTuneMsg         <- renderText({

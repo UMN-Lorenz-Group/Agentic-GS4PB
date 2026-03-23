@@ -222,6 +222,8 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
     # user bubble + empty spinner placeholder via shiny-chat-input-sent.
     # We advance last_shown past the user turn so the sync observer skips it,
     # then fill_placeholder() fills the spinner when the response arrives.
+    # IMPORTANT: fill_placeholder MUST be called in both success and error paths —
+    # shinychat keeps the input disabled until the spinner placeholder is resolved.
     send_message <- function(user_text) {
       if (is.null(ps$chat_client)) return(invisible(NULL))
       ctx       <- buildPipelineContext(ps)
@@ -235,9 +237,15 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
         new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
         ps$chat_history(new_h2)
         last_shown(length(new_h2))          # skip response in sync observer for THIS widget
-        fill_placeholder(resp_turn)         # fills the browser-created spinner placeholder
+        append_msg(resp_turn)               # non-chunk: reliably re-enables input
       }) %...!% (function(e) {
         showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
+        err_turn <- list(role = "assistant",
+                         content = paste0("*Error communicating with Claude:* ", conditionMessage(e)))
+        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
+        ps$chat_history(new_h_err)
+        last_shown(length(new_h_err))
+        append_msg(err_turn)
       })
     }
 
@@ -370,7 +378,11 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
       fpath <- file.path(out_dir, fname)
       html_doc <- paste0(
         '<!DOCTYPE html><html><head><meta charset="UTF-8">',
-        '<title>GS4PB AI Chat Export</title><style>',
+        '<title>GS4PB AI Chat Export</title>',
+        '<script>MathJax={tex:{inlineMath:[["$","$"]],displayMath:[["$$","$$"]],processEscapes:true},',
+        'options:{skipHtmlTags:["script","noscript","style","textarea","pre","code"]}};</script>',
+        '<script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml-full.js" async></script>',
+        '<style>',
         'body{font-family:sans-serif;max-width:860px;margin:40px auto;padding:0 20px;line-height:1.6;color:#333;}',
         'h1{border-bottom:2px solid #ccc;padding-bottom:8px;}',
         'h2{margin-top:28px;color:#2c5282;}',
@@ -548,9 +560,15 @@ floatingChatServer <- function(id, ps) {
         new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
         ps$chat_history(new_h2)
         last_shown(length(new_h2))          # skip response in sync observer for THIS widget
-        fill_placeholder(resp_turn)         # fills the browser-created spinner placeholder
+        append_msg(resp_turn)               # non-chunk: reliably re-enables input
       }) %...!% (function(e) {
         showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
+        err_turn <- list(role = "assistant",
+                         content = paste0("*Error communicating with Claude:* ", conditionMessage(e)))
+        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
+        ps$chat_history(new_h_err)
+        last_shown(length(new_h_err))
+        append_msg(err_turn)
       })
     }
 

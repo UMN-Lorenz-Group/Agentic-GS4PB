@@ -23,6 +23,15 @@ buildPipelineContext <- function(ps) {
   if (!is.null(ps$impute_stats) && nchar(ps$impute_stats) > 0) {
     lines <- c(lines, "--- Imputation Stats ---", ps$impute_stats, "")
   }
+  if (!is.null(ps$pc_results) && nchar(ps$pc_results) > 0) {
+    lines <- c(lines, "--- [Optional] PC Analysis Results ---", ps$pc_results, "")
+  }
+  if (!is.null(ps$gmat_results) && nchar(ps$gmat_results) > 0) {
+    lines <- c(lines, "--- [Optional] Genomic Kinship (G Matrix) Results ---", ps$gmat_results, "")
+  }
+  if (!is.null(ps$gmat_tune_results) && nchar(ps$gmat_tune_results) > 0) {
+    lines <- c(lines, "--- [Optional] G Matrix Fine-tuning Results ---", ps$gmat_tune_results, "")
+  }
 
   # Single-environment workflow
   if (!is.null(ps$se_merge_stats) && nchar(ps$se_merge_stats) > 0) {

@@ -1522,7 +1522,7 @@ getRankedPredictedValues_V2 <- function(Data_Table_Num_Filt_List,nTraits,trait,G
 
 
 getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GPModelMT,optTS=NULL,
-                                       b_iter=5000, b_burnin=1000, b_thin=10, b_R2=0.5, b_digits=4){
+                                       b_iter=5000, b_burnin=1000, b_thin=10, b_R2=0.5, b_digits=4, A_ext=NULL){
    
 	 TrainData_Table_Num_Filt <- Data_Table_Num_Filt_List[[1]]
 	 TestData_Table_Num_Filt <- Data_Table_Num_Filt_List[[2]]
@@ -1625,7 +1625,11 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
 	
 ## Kinship Matrix 
     	 
-	 A <- A.mat(trainGeno_Imp)	
+	 A <- if (!is.null(A_ext) && all(Geno %in% rownames(A_ext))) {
+	   A_ext[Geno, Geno]
+	 } else {
+	   A.mat(trainGeno_Imp)
+	 }
 	 colnames(A) <- Geno
 	 rownames(A) <- Geno
 
@@ -1668,7 +1672,9 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
 			ETA <- list(list(X=X,model="BRR"))
 			fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=b_iter,burnIn=b_burnin,thin=b_thin,R2=b_R2,verbose=TRUE)
 	}else if(GPModelMT == "RKHS (BGLR)"){ 
-	        A.Tot <- A.mat(X)
+	        A.Tot <- if (!is.null(A_ext) && all(rownames(X) %in% rownames(A_ext))) {
+	          A_ext[rownames(X), rownames(X)]
+	        } else { A.mat(X) }
 			ETA <- list(list(K=A.Tot,model="RKHS"))
 			fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=b_iter,burnIn=b_burnin,thin=b_thin,R2=b_R2,verbose=TRUE)
 	}else if(GPModelMT == "Spike-Slab (BGLR)"){ 
@@ -1677,8 +1683,10 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
 			fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=b_iter,burnIn=b_burnin,thin=b_thin,R2=b_R2,verbose=TRUE)
 	 }else if(GPModelMT == "GBLUP (SOMMER)"){ 
 	         
-			A.Tot <- A.mat(X)
-		    rownames(A.Tot) <- yNA_DF$id 
+			A.Tot <- if (!is.null(A_ext) && all(rownames(X) %in% rownames(A_ext))) {
+		  A_ext[rownames(X), rownames(X)]
+		} else { A.mat(X) }
+		    rownames(A.Tot) <- yNA_DF$id
 			colnames(A.Tot) <- yNA_DF$id 
 			fm3 <- mmer(as.formula(paste("cbind(",paste(trait,collapse=","),")~1",sep="")),
             random=~vs(id,Gu=A.Tot),
@@ -1885,7 +1893,8 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
 
 
 getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet,
-                     b_iter=5000, b_burnin=1000, b_thin=10, b_R2=0.5, b_digits=4) {
+                     b_iter=5000, b_burnin=1000, b_thin=10, b_R2=0.5, b_digits=4,
+                     A_ext = NULL) {
 
   Train <- Data_Table_Num_Filt_List[[1]]
 
@@ -1919,7 +1928,12 @@ getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet,
   rownames(PH)   <- ids
 
   # precompute kernels where applicable
-  A_tot <- rrBLUP::A.mat(Ximp)
+  if (!is.null(A_ext)) {
+    common <- intersect(ids, rownames(A_ext))
+    A_tot  <- A_ext[common, common]
+  } else {
+    A_tot <- rrBLUP::A.mat(Ximp)
+  }
 
   # CV fold generator (balanced; uses all samples)
   make_folds <- function(n, k, seed) {
@@ -1951,74 +1965,109 @@ getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet,
   }
 
   GPModelMT_List <- c("BRR (BGLR)", "RKHS (BGLR)", "Spike-Slab (BGLR)")
-  out_models <- vector("list", length(GPModelMT_List))
 
-  for (m in seq_along(GPModelMT_List)) {
+  # Pre-generate all fold sets so workers receive deterministic splits
+  fold_sets <- lapply(seq_len(nIter), function(r) make_folds(n, k, seed = 125 + r))
+
+  # Build flat task index: (model, rep, trait, fold)
+  if (CVMet == "CV1") {
+    idx <- do.call(rbind, lapply(seq_along(GPModelMT_List), function(m)
+      do.call(rbind, lapply(seq_len(nIter), function(r)
+        data.frame(m = m, r = r, t = NA_integer_, fold = seq_len(k),
+                   stringsAsFactors = FALSE)))))
+  } else if (CVMet == "CV2") {
+    idx <- do.call(rbind, lapply(seq_along(GPModelMT_List), function(m)
+      do.call(rbind, lapply(seq_len(nIter), function(r)
+        do.call(rbind, lapply(seq_len(nTraits), function(t)
+          data.frame(m = m, r = r, t = t, fold = seq_len(k),
+                     stringsAsFactors = FALSE)))))))
+  } else {
+    stop("CVMet must be 'CV1' or 'CV2'.")
+  }
+
+  # Parallel backend — FORK on Linux (numeric registerDoParallel works inside callr);
+  # PSOCK inside callr on Windows causes .doSnowGlobals errors, so fall back to sequential.
+  library(doParallel); library(foreach)
+  n_cores <- min(max(detectCores() - 1, 1), 10)
+  if (.Platform$OS.type == "unix") {
+    registerDoParallel(n_cores)
+    on.exit(stopImplicitCluster(), add = TRUE)
+  } else {
+    registerDoSEQ()   # sequential on Windows — PSOCK inside callr hits .doSnowGlobals
+  }
+
+  task_results <- foreach(
+    j        = seq_len(nrow(idx)),
+    .packages = c("BGLR", "rrBLUP"),
+    .export   = c("get_yhat", "colPA")
+  ) %dopar% {
+
+    m  <- idx$m[j];  r <- idx$r[j];  t <- idx$t[j];  fi <- idx$fold[j]
+    tst        <- fold_sets[[r]][[fi]]
     model_name <- GPModelMT_List[m]
+
+    yNA <- PH
+    if (CVMet == "CV1") {
+      yNA[tst, ] <- NA
+    } else {
+      yNA[tst, t] <- NA
+    }
+
+    ETA <-
+      if (model_name == "BRR (BGLR)")        list(list(X = Ximp, model = "BRR"))      else
+      if (model_name == "RKHS (BGLR)")       list(list(K = A_tot, model = "RKHS"))    else
+      if (model_name == "Spike-Slab (BGLR)") list(list(X = Ximp, model = "SpikeSlab")) else NULL
+
+    # Unique saveAt prefix per task prevents BGLR temp file conflicts across workers
+    save_prefix <- file.path(tempdir(), paste0("mt_m", m, "_r", r, "_t",
+                                               ifelse(is.na(t), 0L, t), "_f", fi, "_"))
+    # First fold of each rep runs verbose so at least one MCMC trace is visible
+    verb <- (fi == 1L)
+
+    fm <- tryCatch(
+      BGLR::Multitrait(y = yNA, ETA = ETA, nIter = b_iter, burnIn = b_burnin,
+                       thin = b_thin, R2 = b_R2, saveAt = save_prefix, verbose = verb),
+      error = function(e) NULL
+    )
+
+    if (is.null(fm)) return(list(m=m, r=r, t=t, fold=fi, pred=NULL, obs=NULL))
+
+    yhat <- get_yhat(fm)
+    if (CVMet == "CV1") {
+      list(m=m, r=r, t=NA_integer_, fold=fi,
+           pred = yhat[tst, , drop=FALSE],
+           obs  =   PH[tst, , drop=FALSE])
+    } else {
+      list(m=m, r=r, t=t, fold=fi,
+           pred = yhat[tst, t],
+           obs  =   PH[tst, t])
+    }
+  }
+
+  # Reassemble flat task results into model × trait accuracy matrix
+  out_models <- vector("list", length(GPModelMT_List))
+  for (m in seq_along(GPModelMT_List)) {
     rep_list <- vector("list", nIter)
-
     for (r in seq_len(nIter)) {
-      folds <- make_folds(n, k, seed = 125 + r)
-
-      # storage per fold
-      pred_all <- list()
-      obs_all  <- list()
-
       if (CVMet == "CV1") {
-        for (i in seq_along(folds)) {
-          tst <- folds[[i]]
-          yNA <- PH
-          yNA[tst, ] <- NA
-
-          ETA <-
-            if (model_name == "BRR (BGLR)")      list(list(X = Ximp, model = "BRR")) else
-            if (model_name == "RKHS (BGLR)")     list(list(K = A_tot, model = "RKHS")) else
-            if (model_name == "Spike-Slab (BGLR)") list(list(X = Ximp, model = "SpikeSlab")) else NULL
-
-          fm <- BGLR::Multitrait(y = yNA, ETA = ETA, nIter = b_iter, burnIn = b_burnin, thin = b_thin, R2 = b_R2, verbose = TRUE)
-          yhat <- get_yhat(fm)
-
-          pred_all[[i]] <- yhat[tst, , drop = FALSE]
-          obs_all[[i]]  <- PH[tst, ,  drop = FALSE]
-        }
-
-        pred_tab <- do.call(rbind, pred_all)
-        obs_tab  <- do.call(rbind,  obs_all)
+        tasks_mr <- Filter(function(x) x$m == m && x$r == r, task_results)
+        tasks_mr <- tasks_mr[order(sapply(tasks_mr, `[[`, "fold"))]
+        pred_tab <- do.call(rbind, lapply(tasks_mr, `[[`, "pred"))
+        obs_tab  <- do.call(rbind, lapply(tasks_mr, `[[`, "obs"))
         rep_list[[r]] <- colPA(pred_tab, obs_tab)
-
-      } else if (CVMet == "CV2") {
-        # evaluate each trait by considering that trait as focal trait 
-		# and masking ONLY that trait in the test set
+      } else {
         pa_vec <- numeric(nTraits)
         for (t in seq_len(nTraits)) {
-          pred_t <- list()
-          obs_t  <- list()
-          for (i in seq_along(folds)) {
-            tst <- folds[[i]]
-            yNA <- PH
-            yNA[tst, t] <- NA
-            ETA <-
-              if (model_name == "BRR (BGLR)")      list(list(X = Ximp, model = "BRR")) else
-              if (model_name == "RKHS (BGLR)")     list(list(K = A_tot, model = "RKHS")) else
-              if (model_name == "Spike-Slab (BGLR)") list(list(X = Ximp, model = "SpikeSlab")) else NULL
-
-            fm <- BGLR::Multitrait(y = yNA, ETA = ETA, nIter = b_iter, burnIn = b_burnin, thin = b_thin, R2 = b_R2, verbose = TRUE)
-            yhat <- get_yhat(fm)
-            pred_t[[i]] <- yhat[tst, t]
-            obs_t[[i]]  <- PH[tst, t]
-          }
-          pred_vec <- unlist(pred_t, use.names = FALSE)
-          obs_vec  <- unlist(obs_t,  use.names = FALSE)
+          tasks_mrt <- Filter(function(x) x$m==m && x$r==r && !is.na(x$t) && x$t==t,
+                              task_results)
+          tasks_mrt <- tasks_mrt[order(sapply(tasks_mrt, `[[`, "fold"))]
+          pred_vec  <- unlist(lapply(tasks_mrt, `[[`, "pred"), use.names=FALSE)
+          obs_vec   <- unlist(lapply(tasks_mrt, `[[`, "obs"),  use.names=FALSE)
           pa_vec[t] <- stats::cor(pred_vec, obs_vec, use = "pairwise.complete.obs")
         }
         rep_list[[r]] <- pa_vec
-
-      } else {
-        stop("CVMet must be 'CV1' or 'CV2'.")
       }
-    } # end replicates
-
-    # average across replicates
+    }
     M <- do.call(rbind, rep_list)
     out_models[[m]] <- colMeans(M, na.rm = TRUE)
   }
@@ -2622,7 +2671,7 @@ metrics_summary <- if (nrow(metrics_long)) {
 		 }
 		
 		 if(GPModelMT == "RKHS (BGLR)"){ 
-				A.Tot <- A.mat(X)
+				A.Tot <- if (!is.null(A_ext) && all(rownames(X) %in% rownames(A_ext))) A_ext[rownames(X), rownames(X)] else A.mat(X)
 				ETA <- list(list(K=A.Tot,model="RKHS"))
 				fm3 <- BGLR::Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500,verbose=TRUE)
 		 }
@@ -2633,7 +2682,7 @@ metrics_summary <- if (nrow(metrics_long)) {
 		 }	
 		 if(GPModelMT == "GBLUP (SOMMER)"){ 
 				 
-				A.Tot <- A.mat(X)
+				A.Tot <- if (!is.null(A_ext) && all(rownames(X) %in% rownames(A_ext))) A_ext[rownames(X), rownames(X)] else A.mat(X)
 				rownames(A.Tot) <- rownames(X) 
 				colnames(A.Tot) <- rownames(X)
 				fm3 <- mmer(as.formula(paste("cbind(",paste(trait,collapse=","),")~1",sep="")),
@@ -7787,11 +7836,15 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
 library(doParallel)
  library(foreach)
 
-# backend — explicit cluster avoids the doSNOW/.doSnowGlobals code path
-cl_par <- makeCluster(min(max(detectCores() - 1, 1), 10))
-#cl_par <- 10
-registerDoParallel(cl_par)
-on.exit(stopCluster(cl_par), add = TRUE)
+# Parallel backend — FORK on Linux (numeric registerDoParallel works inside callr);
+# PSOCK inside callr on Windows causes .doSnowGlobals errors, so fall back to sequential.
+n_cores <- min(max(detectCores() - 1, 1), 10)
+if (.Platform$OS.type == "unix") {
+  registerDoParallel(n_cores)
+  on.exit(stopImplicitCluster(), add = TRUE)
+} else {
+  registerDoSEQ()   # sequential on Windows — PSOCK inside callr hits .doSnowGlobals
+}
 
 # figure out folds per replication (robust even if they vary)
 nFolds_by_rep <- vapply(Dat_Out$DT_masked, length, integer(1))
@@ -8639,6 +8692,37 @@ getKinshipDiag <- function(G, duplicate.thr = 0.98) {
   })
   check$msg <- paste(msg, collapse = "\n")
   check
+}
+
+# Step 3a-extra: Remove duplicate individuals from G matrix
+# Greedy strategy: for each duplicate pair keep the first individual, remove the second,
+# unless the first was already removed by an earlier pair (in which case the second survives).
+removeDuplicatesFromG <- function(G, list.duplicate) {
+  if (is.null(list.duplicate) || nrow(list.duplicate) == 0)
+    return(list(G_clean = G, removed = character(0),
+                n_pairs = 0L, msg = "No duplicate pairs detected — G matrix unchanged."))
+
+  to_remove <- character(0)
+  for (i in seq_len(nrow(list.duplicate))) {
+    s1 <- as.character(list.duplicate[i, 1])
+    s2 <- as.character(list.duplicate[i, 2])
+    if (!s1 %in% to_remove) {
+      # s1 survives — mark s2 for removal (if not already marked)
+      to_remove <- unique(c(to_remove, s2))
+    }
+    # if s1 is already removed, s2 is the survivor — no action
+  }
+
+  keep    <- setdiff(rownames(G), to_remove)
+  G_clean <- G[keep, keep, drop = FALSE]
+
+  msg <- paste0(
+    "Duplicate pairs detected: ", nrow(list.duplicate), "\n",
+    "Individuals removed (one per pair): ", length(to_remove), "\n",
+    "  Removed: ", paste(to_remove, collapse = ", "), "\n",
+    "Individuals retained in G: ", length(keep)
+  )
+  list(G_clean = G_clean, removed = to_remove, n_pairs = nrow(list.duplicate), msg = msg)
 }
 
 # Step 3b: Fine-tune G via ASRgenomics::G.tuneup (blend or bend)
