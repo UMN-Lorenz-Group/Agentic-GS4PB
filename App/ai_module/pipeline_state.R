@@ -1,0 +1,81 @@
+# pipeline_state.R — Pipeline state reactiveValues + JSON writer
+
+makePipelineState <- function() {
+  reactiveValues(
+    current_stage     = "not_started",
+    workflow_selected = NULL,   # "SE", "ME", or NULL if not yet selected
+    output_dir        = NULL,
+    vcf_stats        = NULL,
+    filt1_stats      = NULL,
+    filt2_stats      = NULL,
+    impute_stats     = NULL,
+    # Genetic Data Analysis (optional)
+    pc_results       = NULL,   # summary string from PC Analysis
+    gmat_results     = NULL,   # summary string from Genomic Kinship G matrix
+    gmat_tune_results = NULL,  # summary string from G matrix fine-tuning (blend/bend)
+    # Single-environment workflow
+    se_merge_stats   = NULL,
+    se_cv_results    = NULL,
+    se_gebv_results  = NULL,
+    # Multi-environment workflow
+    me_merge_stats   = NULL,
+    me_cv_results    = NULL,
+    me_cv_var_long   = NULL,   # variance component summary from var_long
+    me_gebv_results  = NULL,
+    # Multi-trait workflow (single-environment)
+    mt_cv_results      = NULL,
+    mt_cv_scheme       = NULL,
+    se_mt_gebv_results = NULL,
+    # Parameters
+    maf_threshold    = NULL,
+    min_not_missing  = NULL,
+    impute_method    = NULL,
+    cv_k             = NULL,
+    cv_niter         = NULL,
+    gp_model         = NULL,
+    se_cv_scheme     = NULL,
+    me_cv_scheme     = NULL,
+    traits_selected  = NULL,
+    last_updated     = Sys.time()
+  )
+}
+
+writePipelineStateJSON <- function(ps, path) {
+  fmt_vec <- function(x) {
+    if (is.null(x)) return(NULL)
+    if (is.character(x) && length(x) > 1) paste(x, collapse = "\n") else x
+  }
+  state <- list(
+    current_stage     = ps$current_stage,
+    workflow_selected = ps$workflow_selected,
+    output_dir        = ps$output_dir,
+    last_updated     = format(ps$last_updated, "%Y-%m-%d %H:%M:%S"),
+    vcf_stats        = ps$vcf_stats,
+    filt1_stats      = ps$filt1_stats,
+    filt2_stats      = ps$filt2_stats,
+    impute_stats     = ps$impute_stats,
+    pc_results        = fmt_vec(ps$pc_results),
+    gmat_results      = fmt_vec(ps$gmat_results),
+    gmat_tune_results = fmt_vec(ps$gmat_tune_results),
+    se_merge_stats   = ps$se_merge_stats,
+    me_merge_stats   = ps$me_merge_stats,
+    maf_threshold    = ps$maf_threshold,
+    min_not_missing  = ps$min_not_missing,
+    impute_method    = ps$impute_method,
+    cv_k             = ps$cv_k,
+    cv_niter         = ps$cv_niter,
+    gp_model         = ps$gp_model,
+    se_cv_scheme     = ps$se_cv_scheme,
+    me_cv_scheme     = ps$me_cv_scheme,
+    traits_selected  = ps$traits_selected,
+    se_cv_results    = fmt_vec(ps$se_cv_results),
+    me_cv_results    = fmt_vec(ps$me_cv_results),
+    me_cv_var_long   = fmt_vec(ps$me_cv_var_long),
+    mt_cv_results      = fmt_vec(ps$mt_cv_results),
+    mt_cv_scheme       = ps$mt_cv_scheme,
+    se_gebv_results    = fmt_vec(ps$se_gebv_results),
+    se_mt_gebv_results = fmt_vec(ps$se_mt_gebv_results),
+    me_gebv_results    = fmt_vec(ps$me_gebv_results)
+  )
+  jsonlite::write_json(state, path, auto_unbox = TRUE, null = "null")
+}
