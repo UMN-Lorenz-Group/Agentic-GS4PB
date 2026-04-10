@@ -184,14 +184,14 @@ ui <- fluidPage(
                                                                         If not leave it blank. Once you upload the target line IDs in csv format, select tehe column containing the target IDs")))
                          ),
                         tags$br(),
-					              fluidRow(
-                         column(1),column(width=4,tags$h4(tags$strong("Genotypic Data"))),
-                         column(6,offset=0,tags$h4(tags$strong("Target Population IDs"))),
-                        ),
-                        
-					                 
+					            fluidRow(
+								 column(1),column(width=4,tags$h4(tags$strong("Genotypic Data"))),
+								 column(6,offset=0,tags$h4(tags$strong("Target Population IDs"))),
+								),
+                        					                 
                         tags$br(),
                        # conditionalPanel(condition="input.InGenoFormat1 == true",
+					   
                                         tags$br(),
                                         fluidRow(
                                          column(width=5,tags$h5(tags$strong("Upload Complete Genotypic Data (Training +Target) (VCF)"))),
@@ -1002,13 +1002,9 @@ ui <- fluidPage(
                       tabPanel("Single Trait",
                        sidebarLayout(
                          sidebarPanel(
-                           numericInput(inputId="k",label = "Enter k for k-fold cross validation",value=2,min=2,max=10),
-                           numericInput(inputId="nIter",label = "Enter n for n-iterations of each cycle of cross validation",value=2,min=2,max=10),
-                           tags$br(),
-                           tags$br(),
-                           actionButton("CrossValidationST", "Run Cross Validation for Single Trait Models"),
-                           tags$br(),
-                           tags$br(),
+                           
+						   
+						    
                          ), 
                          mainPanel(
                            fluidRow(
@@ -1080,8 +1076,8 @@ ui <- fluidPage(
                                   column(1),column(width=7,tags$h3(tags$strong("Cross Validation of GP Models"))), 
                                 ),
                                 fluidRow(
-                                 column(width=10, tags$p("Perform an optional k-fold cross validation with training dataset to identify the model with the best prediction accuracy.
-                                 For multi-trait models, 'Multitrait' and 'mmer' functions implemented in BGLR and Sommer packages are used for cross validations."))),
+                                 column(width=10, tags$p("Perform a k-fold cross validation with training dataset to identify the model with the best prediction accuracy.
+								                          For multi-trait models, 'Multitrait' and 'mmer' functions implemented in BGLR and Sommer packages are used for cross validations."))),
                                 tags$br(),
                                 fluidRow(
                                   column(1),column(width=8,tags$h5(tags$strong(textOutput("cvrHeaderMT"))))),
@@ -1516,7 +1512,7 @@ ui <- fluidPage(
                                                 tags$br(),
                                                 tags$head(
                                                   tags$style(HTML("
-                                                      #messageMEGPRun{
+                                                    #messageMEGPRun{
                                         
                                                       /*max-height: 1200px; Set maximum height */
                                                       overflow-y: scroll; /* Enable vertical scrolling */
@@ -1538,11 +1534,10 @@ ui <- fluidPage(
                                                )
                                        )
                           )
-
                 )
         )
   )
-  
+
 )
 
 

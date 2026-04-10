@@ -78,3 +78,4 @@ CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\", po
 
 EXPOSE 8080
 
+

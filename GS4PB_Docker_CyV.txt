@@ -206,8 +206,6 @@ sudo apt-get install gfortran
 sudo apt-get install libgfortran3
 
 
-
-
 sudo fallocate -l 1.5G /swapfile
 sudo chmod 600 /swapfile
 sudo mkswap /swapfile
@@ -336,28 +334,26 @@ winpty docker run -it gs4pbdock:UpV /bin/bash
 winpty docker run -it -p 3838:3838 ivanvishnu/gs4pb:updated 
 
 winpty docker run --mount type=bind,source=$HOME/Downloads/,target=/root/Results -it -p 3838:3838 gs4pbdock:UpV
+
 ### mount breaks the package symlink in cache and causes failure of renv load
-
-
-##
-docker cp lucid_goodall:/root/Results/ $HOME/Downloads/
+### docker cp lucid_goodall:/root/Results/ $HOME/Downloads/
 
 
 ### Update select output directory for Cyverse version mount volume "/data-store/" 
 
 ### Update app.R file in container GS4PB Cyverse version 
 
-docker rm GS4PBContainerCyVUp
- 
-docker pull ivanvishnu/gs4pbcyv:updated 
+###
 
+docker rm GS4PBContainerCyVUp
+docker pull ivanvishnu/gs4pbcyv:updated 
 winpty docker run -it --name GS4PBContainerCyVUp ivanvishnu/gs4pbcyv:updated bash
+
 
 ### Update app.R in App/ folder
 
 docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/GS4PBAppDockCyV/App/app.R GS4PBContainerCyVUp:/srv/shiny-server/App/
 docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/GS4PBAppDockCyV/App/GS_Pipeline_Jan_2022_FnsApp.R GS4PBContainerCyVUp:/srv/shiny-server/App/
-
 
 docker commit GS4PBContainerCyVUp gs4pbdockcyv:UpV
 docker commit --change='CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\",port = 3838)"]' GS4PBContainerCyVUp gs4pbdockcyv:UpV
@@ -372,3 +368,297 @@ winpty docker run -it --name GS4PB2ContainerV3Up gs4pbdock:UpV bash
 winpty docker run --mount type=bind,source=$HOME/Downloads/,target=/root/Results -it -p 3838:3838 gs4pbdockcyv:UpV
 
 
+#### 08/12/2025 
+
+1) (Ensure docker desktop is on) 
+
+docker rm GS4PBContainerCyVUp
+docker pull umnlorenzgroup/gs4pb:updated 
+winpty docker run -it --name GS4PBContainerCyVUp ivanvishnu/gs4pb:updated bash
+
+
+### Update app.R in App/ folder
+
+docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/GS4PBAppDockCyV/App/app.R GS4PBContainerCyVUp:/srv/shiny-server/App/
+docker cp  /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/GS4PBAppDockCyV/App/GS_Pipeline_Jan_2022_FnsApp.R GS4PBContainerCyVUp:/srv/shiny-server/App/
+
+docker commit GS4PBContainerCyVUp gs4pbdockcyv:UpV
+docker commit --change='CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\",port = 3838)"]' GS4PBContainerCyVUp gs4pbdockcyv:UpV
+
+docker tag gs4pbdockcyv:UpV ivanvishnu/gs4pbcyv:updated
+docker push ivanvishnu/gs4pbcyv:updated 
+
+docker tag gs4pbdockcyv:UpV ivanvishnu/gs4pb:updated
+docker push ivanvishnu/gs4pb:updated 
+
+docker tag gs4pbdockcyv:UpV umnlorenzgroup/gs4pb:updated
+docker push umnlorenzgroup/gs4pb:updated 
+
+#winpty docker run -it --name GS4PB2ContainerV3Up gs4pbdock:UpV bash
+winpty docker run --mount type=bind,source=$HOME/Downloads/,target=/root/Results -it -p 3838:3838 gs4pbdockcyv:UpV 
+
+### 10/30/2025
+### new account umnlorenzgroup 
+### new repo umnlorenzgroup/gs4pb
+
+docker rm GS4PBContainerCyVUp
+docker pull umnlorenzgroup/gs4pb:updated 
+winpty docker run -it --name GS4PBContainerCyVUp umnlorenzgroup/gs4pb:updated bash
+
+docker commit GS4PBContainerCyVUp gs4pbdockcyv:UpV
+docker commit --change='CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\",port = 3838)"]' GS4PBContainerCyVUp gs4pbdockcyv:UpV
+
+docker tag gs4pbdockcyv:UpV umnlorenzgroup/gs4pb:updated
+docker push umnlorenzgroup/gs4pb:updated 
+
+winpty docker run --mount type=bind,source=$HOME/Downloads/,target=/root/Results -it -p 3838:3838 gs4pbdockcyv:UpV 
+
+###
+### 09/05/2025: 
+
+singularity pull docker://ivanvishnu/gs4pb:updated
+# don't use this singularity run docker://ivanvishnu/gs4pb:updated
+
+## singularity uses bind instead of mount type=bind
+
+##1 Good if there aren't any library conflicts: 
+
+singularity exec \
+  --bind $HOME/GS4PBDockerTst/Results:/root/Results \
+  gs4pb_updated.sif \
+  Rscript -e "shiny::runApp('/srv/shiny-server/App/', port=3838, host='0.0.0.0')"
+
+### no -home 
+singularity exec \
+  --no-home --cleanenv \
+  --bind $HOME/GS4PBDockerTst/Results:/root/Results \
+  gs4pb_updated.sif \
+  Rscript -e "shiny::runApp('/srv/shiny-server/App', port=3838, host='0.0.0.0')"
+
+
+### 
+
+SINGULARITYENV_RENV_CONFIG_EXTERNAL_LIBRARIES="/usr/local/lib/R/site-library:/usr/local/lib/R/library" \
+SINGULARITYENV_RENV_CONSENT=TRUE \
+singularity exec \
+  --no-home --cleanenv \
+  --bind "$HOME/GS4PBDockerTst/:/root/Results" \
+  gs4pb_updated.sif \
+  Rscript -e "shiny::runApp('/srv/shiny-server/App/', port=3838, host='0.0.0.0')"
+
+
+
+APPTAINERENV_RENV_CONFIG_AUTOLOADER_ENABLED=FALSE \
+APPTAINERENV_RENV_CONSENT=TRUE \
+APPTAINERENV_R_PROFILE_USER=/dev/null \
+APPTAINERENV_R_ENVIRON_USER=/dev/null \
+singularity exec \
+  --no-home --cleanenv \
+  --bind "$HOME/GS4PBDockerTst/:/root/Results" \
+  gs4pb_updated.sif \
+  Rscript -e "shiny::runApp('/srv/shiny-server/App/', port=3838, host='0.0.0.0')"
+
+
+### CD into the container folder with app and run from there : didn't work as Renv is activating on its own.
+singularity exec \
+  --no-home --cleanenv \
+  --bind "$HOME/GS4PBDockerTst/:/root/Results" \
+  gs4pb_updated.sif \
+  bash -lc "cd /srv/shiny-server/App && Rscript --vanilla -e \"shiny::runApp('.', port=3838, host='0.0.0.0')\""
+
+
+
+APPTAINERENV_RENV_PROJECT=/srv/shiny-server/App \
+APPTAINERENV_RENV_PATHS_LIBRARY=/srv/shiny-server/App/renv/library \
+APPTAINERENV_RENV_CONFIG_USE_SYSTEM_PACKAGES=TRUE \
+APPTAINERENV_RENV_CONSENT=TRUE \
+singularity exec \
+  --no-home --cleanenv \
+  --bind "$HOME/GS4PBDockerTst/:/root/Results" \
+  gs4pb_updated.sif \
+  bash -lc "cd /srv/shiny-server/App && \
+            Rscript --vanilla -e \"options(renv.config.dependencies.limit=Inf);
+                                   source('renv/activate.R');
+                                   cat('libPaths:\\n'); print(.libPaths());
+                                   shiny::runApp('.', port=3838, host='0.0.0.0')\""
+
+
+
+
+## Only this cmd that ignores Renv by providing direct library path inside the container worked  
+
+singularity exec --no-home --cleanenv \
+  --bind "$HOME/GS4PBDockerTst/:/root/Results" \
+  gs4pb_updated.sif \
+  bash -lc "Rscript --vanilla -e \"
+    lp <- '/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu';
+    .libPaths(c(lp, .libPaths()));
+    cat('libPaths:\\n'); print(.libPaths());
+    stopifnot(requireNamespace('BGGE', quietly=TRUE), requireNamespace('BGLR', quietly=TRUE));
+    shiny::runApp('/srv/shiny-server/App', port=3838, host='0.0.0.0')\""
+
+
+
+###
+
+mkdir -p "$HOME/GS4PBDockerTst/{r-home,r-tmp}"
+singularity exec --no-home --cleanenv \
+  --bind "$HOME/GS4PBDockerTst/r-home:/r-home" \
+  --bind "$HOME/GS4PBDockerTst/r-tmp:/r-tmp" \
+  gs4pb_updated.sif bash -lc '
+export HOME=/r-home
+export TMPDIR=/r-tmp
+export PATH="/usr/local/lib/R/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export LD_LIBRARY_PATH="/usr/local/lib/R/lib:/usr/lib/R/lib:$LD_LIBRARY_PATH"
+export R_LIBS_USER="/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu"
+export R_LIBS="$R_LIBS_USER"
+R -q -e "cat(\"parent OK\\n\"); print(.libPaths());
+         cat(\"child callr start...\\n\");
+         print(callr::r_bg(function() list(os=.Platform\$OS.type, r=R.version.string, lib=.libPaths())))"
+'
+
+cat("parent OK\n"); print(.libPaths());
+parent OK
+[1] "/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu"
+[2] "/usr/local/lib/R/site-library"                                                  
+[3] "/usr/local/lib/R/library"                                                       
+>          cat("child callr start...\n");
+child callr start...
+>          print(callr::r_bg(function() list(os=.Platform$OS.type, r=R.version.string, lib=.libPaths())))
+PROCESS 'R', running, pid 841379.
+
+
+
+mkdir -p "$HOME/GS4PBDockerTst/{r-home,r-tmp}"
+singularity exec --no-home --cleanenv \
+  --bind "$HOME/GS4PBDockerTst/r-home:/r-home" \
+  --bind "$HOME/GS4PBDockerTst/r-tmp:/r-tmp" \
+  gs4pb_updated.sif bash -lc '
+export HOME=/r-home
+export TMPDIR=/r-tmp
+export PATH="/usr/local/lib/R/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export LD_LIBRARY_PATH="/usr/local/lib/R/lib:/usr/lib/R/lib:$LD_LIBRARY_PATH"
+export R_LIBS_USER="/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu"
+export R_LIBS="$R_LIBS_USER"
+R -q -e "cat(\"parent OK\\n\"); print(.libPaths());
+         cat(\"child callr start...\\n\");
+         print(callr::r(function() list(os=.Platform\$OS.type, r=R.version.string, lib=.libPaths()),show=TRUE))"
+'
+
+
+parent OK
+[1] "/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu"
+[2] "/usr/local/lib/R/site-library"                                                  
+[3] "/usr/local/lib/R/library"                                                       
+>          cat("child callr start...\n");
+child callr start...
+>          print(callr::r(function() list(os=.Platform$OS.type, r=R.version.string, lib=.libPaths()), show=TRUE))
+$os
+[1] "unix"
+
+$r
+[1] "R version 4.4.1 (2024-06-14)"
+
+$lib
+[1] "/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu"
+[2] "/usr/local/lib/R/site-library"                                                  
+[3] "/usr/local/lib/R/library"                                                       
+
+###
+## one-time: make writable HOME/TMP for child processes
+
+mkdir -p "$HOME/GS4PBDockerTst/r-home" "$HOME/GS4PBDockerTst/r-tmp"
+chmod 700 "$HOME/GS4PBDockerTst/r-home"
+chmod 1777 "$HOME/GS4PBDockerTst/r-tmp"
+
+APP="/srv/shiny-server/App"
+LIB="/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu"
+
+
+APPTAINERENV_HOME="/r-home" \
+APPTAINERENV_TMPDIR="/r-tmp" \
+APPTAINERENV_PATH="/usr/local/lib/R/bin:/usr/local/bin:/usr/bin:/bin" \
+APPTAINERENV_LD_LIBRARY_PATH="/usr/local/lib/R/lib:/usr/lib/R/lib" \
+APPTAINERENV_R_LIBS_USER="$LIB" \
+APPTAINERENV_R_LIBS="$LIB" \
+singularity exec --no-home --cleanenv --writable-tmpfs\
+  --bind "$HOME/GS4PBDockerTst/r-home:/r-home" \
+  --bind "$HOME/GS4PBDockerTst/r-tmp:/r-tmp" \
+  --bind "$HOME/GS4PBDockerTst/:/root/Results" \
+  gs4pb_updated.sif \
+  Rscript --vanilla -e "shiny::runApp('$APP', port=3838, host='0.0.0.0')"
+
+
+
+Error in get_result(out, private$options): ! callr subprocess failed: could not start R, exited with non-zero status, has crashed or was killed
+  122: <Anonymous>
+  121: signalCondition
+  120: throw [/tmp/Rtmp8OAhYf/R.INSTALL74462730365a/callr/R/standalone-errors.R#266]
+  119: get_result [/tmp/Rtmp8OAhYf/R.INSTALL74462730365a/callr/R/result.R#35]
+  118: rp_get_result [/tmp/Rtmp8OAhYf/R.INSTALL74462730365a/callr/R/r-process.R#92]
+  117: rProcess7c()$get_result [/tmp/Rtmp8OAhYf/R.INSTALL74462730365a/callr/R/r-process.R#42]
+  114: <reactive:processStatus7c> [/srv/shiny-server/App/app.R#4938]
+   98: processStatus7c [/tmp/Rtmp4jNiMb/R.INSTALL718534d617c2/shiny/R/reactives.R#870]
+   97: renderText [/srv/shiny-server/App/app.R#4951]
+   96: func [/tmp/Rtmp4jNiMb/R.INSTALL718534d617c2/shiny/R/utils.R#1459]
+   83: renderFunc [/tmp/Rtmp4jNiMb/R.INSTALL718534d617c2/shiny/R/shinywrappers.R#263]
+   82: output$messageMEGPRun [/tmp/Rtmp4jNiMb/R.INSTALL718534d617c2/shiny/R/shinywrappers.R#133]
+    1: shiny::runApp [/tmp/Rtmp4jNiMb/R.INSTALL718534d617c2/shiny/R/runapp.R#388]
+
+
+
+singularity exec --no-home --cleanenv --writable-tmpfs \
+  --bind "$HOME/GS4PBDockerTst/r-home:/r-home" \
+  --bind "$HOME/GS4PBDockerTst/r-tmp:/r-tmp" \
+  --bind "$HOME/GS4PBDockerTst/:/root/Results" \
+  gs4pb_updated.sif \
+  Rscript --vanilla -e "shiny::runApp('$APP', port=3838, host='0.0.0.0')"
+
+
+
+### This worked: adding --writable-tmpfs to the previous command made it work 
+
+singularity pull docker://ivanvishnu/gs4pb:updated
+
+mkdir GS4PBDockerTst
+mkdir -p "$HOME/GS4PBDockerTst/r-home" "$HOME/GS4PBDockerTst/r-tmp"
+chmod 700 "$HOME/GS4PBDockerTst/r-home"
+chmod 1777 "$HOME/GS4PBDockerTst/r-tmp"
+
+APP="/srv/shiny-server/App"
+LIB="/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu"
+
+APPTAINERENV_HOME="/r-home" \
+APPTAINERENV_TMPDIR="/r-tmp" \
+APPTAINERENV_PATH="/usr/local/lib/R/bin:/usr/local/bin:/usr/bin:/bin" \
+APPTAINERENV_LD_LIBRARY_PATH="/usr/local/lib/R/lib:/usr/lib/R/lib" \
+APPTAINERENV_R_LIBS_USER="$LIB" \
+APPTAINERENV_R_LIBS="$LIB" \
+singularity exec --no-home --cleanenv --writable-tmpfs\
+  --bind "$HOME/GS4PBDockerTst/r-home:/r-home" \
+  --bind "$HOME/GS4PBDockerTst/r-tmp:/r-tmp" \
+  --bind "$HOME/GS4PBDockerTst/:/root/Results" \
+  gs4pb_updated.sif \
+  Rscript --vanilla -e "shiny::runApp('$APP', port=3838, host='0.0.0.0')"
+
+###
+
+
+
+
+### 01/30/2026: 
+
+docker pull ivanvishnu/gs4pbcyv:updated 
+winpty docker run -it --name GS4PBContainerCyVUp ivanvishnu/gs4pbcyv:updated bash
+docker commit GS4PBContainerCyVUp gs4pbdockcyv:UpV
+winpty docker run --mount type=bind,source=$HOME/Downloads/,target=/root/Results  -p 3838:3838 ivanvishnu/gs4pbcyv:updated
+
+ harbor.cyverse.org/vice/gs4pbcyv
+
+winpty docker login harbor.cyverse.org 
+
+docker tag ivanvishnu/gs4pbcyv:updated harbor.cyverse.org/vice/gs4pbcyv:1.0.0
+
+docker push harbor.cyverse.org/vice/gs4pbcyv:1.0.0
+
+  

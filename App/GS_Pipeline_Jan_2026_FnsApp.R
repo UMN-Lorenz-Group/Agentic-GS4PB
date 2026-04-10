@@ -632,36 +632,6 @@ getImpGenoData_API <- function(vcfIDTab){
 
 ######
 
-
-getGenoTas_to_DF_Old <- function(tasGeno){
-
-    tasSumExp <- rTASSEL::getSumExpFromGenotypeTable(tasObj = tasGeno)
-	
-	tasGenoDF <- (SummarizedExperiment::assays(tasSumExp)[[1]])
-	colnames(tasGenoDF) <- SummarizedExperiment::colData(tasSumExp)[,"Sample"]
-	
-   	
-    ### Extract Table Report DF 
-	
-	tableReport <- rJava::new(
-    rJava::J("net.maizegenetics.dna.map.PositionListTableReport"),
-    tasGeno %>% rTASSEL:::getPositionList()) %>% 
-    rTASSEL:::tableReportToDF() %>% as.data.frame()
-      	
-	varSplit <- strsplit(tableReport[,"VARIANT"],"/")
-	varSplitTab <- cbind.data.frame(unlist(lapply(varSplit,function(x) x[1])),unlist(lapply(varSplit,function(x) x[2])))
-
-    vcfIDTab <- cbind.data.frame(tableReport[,c("Name","Chromosome","Position")],varSplitTab)
-	colnames(vcfIDTab) <- c("SNPID","Chrom","Position","REF","ALT")
-		
-	gt2d_tasGeno <-as_tibble(cbind.data.frame(vcfIDTab,tasGenoDF))
-	
-	return(gt2d_tasGeno)
-  
-}
-
-
-
 getGenoTas_to_DF <- function(tasGeno){
 
     tasGenoMat <- as.matrix(tasGeno)
@@ -687,6 +657,207 @@ getGenoTas_to_DF <- function(tasGeno){
 	return(gt2d_tasGeno)
   
 }
+
+
+
+getFreq_Alleles <- function(GenoTable){
+
+
+	nMarkers <- dim(GenoTable)[1]
+	nIndividuals <- dim(GenoTable)[2]
+	n_alleles <- 2*nIndividuals
+
+	FreqList <- lapply(1:ncol(GenoTable),function(j){ 
+		p_2_P <- length(which(GenoTable[,j]==2))
+		p_1_H <- length(which(GenoTable[,j]==1))
+		p_0_Q <- length(which(GenoTable[,j]==0))
+
+		count_1 <- ((2*p_2_P)+p_1_H )
+		count_0 <- ((2*p_0_Q)+p_1_H )
+
+		Freq_1 <- count_1/n_alleles
+		Freq_0 <- count_0/n_alleles
+		
+		return(list(Freq_1,Freq_0))
+	})
+     
+	 Freq_1_Vec <- unlist(lapply(FreqList,function(x) x[[1]]))
+     Freq_0_Vec <- unlist(lapply(FreqList,function(x) x[[2]]))
+	 Freq_Tab <- rbind.data.frame(Freq_1_Vec,Freq_0_Vec)
+	
+	return(Freq_Tab)
+
+}
+
+
+
+numMAF <- function(Geno,MAFTh){ 
+   
+   AF_Tab <- getFreq_Alleles(Geno)
+   MAFVec <-  apply(AF_Tab,2,function(x) min(as.numeric(x)))
+   numMAF_LT <- length(which(MAFVec <= MAFTh))
+   return(numMAF_LT)
+}
+
+numMissSites <- function(GenoT,missSitesTH){ 
+
+     Geno <- GenoT[,-c(1:5)]
+     nInd <- ncol(Geno)
+	 nSites <- nrow(Geno)
+	 
+	 NALen <- apply(Geno,1,function(x) length(which(is.na(x))))
+	 numMissingSites <- length(which(NALen >= (missSitesTH*nInd)))
+	 
+	 return(numMissingSites)
+ 
+ }
+ 
+ 
+ 
+numMissInd <- function(Geno,missIndTH){ 
+
+  nInd <- ncol(Geno)
+  nSites <- nrow(Geno)
+ 
+  NALen <- as.vector(apply(Geno,2,function(x) length(which(is.na(x)))))
+  numMissingInd <- length(which(NALen >= missIndTH*nSites))
+ 
+ return(numMissingInd)
+ 
+} 
+
+####
+
+getGenoDiff <- function(Geno1,Geno2){ 
+
+  DiffInd <- abs(ncol(Geno1)-ncol(Geno2)) 
+  DiffSites <- abs(nrow(Geno1)-nrow(Geno2))
+  
+  return(list(DiffSites,DiffInd))
+  
+ }
+
+
+
+#### get genotypic data stats 
+
+getGenoQCStats <- function(GenoT){ 
+ 
+  Geno <- GenoT[,-c(1:5)]
+  nInd <- ncol(Geno)
+  nSites <- nrow(Geno)
+  
+  missNum <- sum(as.vector(apply(Geno,2,function(x) length(which(is.na(x))))))
+  missFrac <- round(missNum/(nInd*nSites),digits=3)
+  #missFrac <- (length(which(is.na(as.vector(Geno))))) / (length(as.vector(Geno)))
+  
+  code <- paste(names(table(apply(Geno,2,as.numeric))),sep="-",collapse="")
+  
+  genoLine <- paste("The genotype table has genotype scores for ", nInd," genotypes and ", nSites, " markers. \n",sep="")
+  genoCodingLine <- paste("The genotype scores are coded in ",code," format. \n",sep="")
+  missScoresLines <- paste(missFrac*100," % of the genotype scores in the table have missing values. \n",sep="") 
+  outMsg <- paste(genoLine,genoCodingLine,missScoresLines,sep="")
+  
+  return(outMsg)
+}
+  
+ 
+    
+getGenoQCStatsFilt1 <- function(GenoT,GenoFilt1T,missSitesTH,MAFTH){ 
+
+  Geno <- GenoT[,-c(1:5)]
+  GenoFilt1 <- GenoFilt1T[,-c(1:5)]
+
+
+
+  # missSitesGTH <- numMissSites(Geno,missSitesTH)
+  # mafLTH <- numMAF(Geno,MAFTH)
+  
+  nInd <- ncol(GenoFilt1)
+  nSites <- nrow(GenoFilt1)
+  code <- paste(names(table(apply(GenoFilt1,2,as.numeric))),sep="-",collapse="")
+  
+  diffStats <- getGenoDiff(Geno,GenoFilt1)
+  
+  genoLine <- paste("The genotype table has genotype scores for ", nInd," genotypes and ", nSites, " markers. \n",sep="")
+  genoCodingLine <- paste("The genotype scores are coded in ",code, " format. \n",sep="")
+  # MAFLine <- paste(mafLTH," markers have MAF less than ",MAFTH, " threshold. \n",sep="\t")
+  # missSiteLine <- paste(missSitesGTH," markers have missing values in more than ",missSitesTH*100," % of the genotypes. \n",sep="")
+  filtLine <- paste(diffStats[[2]]," genotypes and ",diffStats[[1]]," markers have been removed in the filtered table. \n")
+  #MAFLine,missSiteLine,
+  outMsg <- paste(genoLine,genoCodingLine,filtLine,sep="")
+  
+  return(outMsg)
+}
+ 
+
+
+getGenoQCStatsFilt2 <- function(GenoFilt1T,GenoFilt2T,missIndTH){ 
+
+  GenoFilt1 <- GenoFilt1T[,-c(1:5)]
+  GenoFilt2 <- GenoFilt2T[,-c(1:5)]
+  
+  nInd <- ncol(GenoFilt2)
+  nSites <- nrow(GenoFilt2)
+  diffStats <- getGenoDiff(GenoFilt1,GenoFilt2)
+  code <- paste(names(table(apply(GenoFilt2,2,as.numeric))),sep="-",collapse="")
+  
+ # missIndGTH <- numMissInd(GenoFilt1,missIndTH)
+  
+  
+  genoLine <- paste("The genotype table has genotype scores for ", nInd," genotypes and ", nSites, " markers. \n",sep="")
+  genoCodingLine <- paste("The genotype scores are coded in ",code, " format. \n",sep="")
+ # missIndLine <- paste(missIndGTH," genotypes had missing values in more than ",missIndTH*100," % of the markers. \n",sep="")
+  filtLine <- paste(diffStats[[2]]," genotypes and ",diffStats[[1]]," markers have been removed in the filtered table. \n")
+  #missIndLine,
+  outMsg <- paste(genoLine,genoCodingLine,filtLine,sep="")
+  
+  return(outMsg)
+}
+
+
+####
+
+getGenoImp1Stats <- function(Geno_DF,GenoImp_DF1){ 
+   
+  Geno <- Geno_DF[,-c(1:5)]
+  nInd <- ncol(Geno)
+  nSites <- nrow(Geno)
+     
+  GenoImp <- GenoImp_DF1[,-c(1:5)]
+  nInd_I <- ncol(GenoImp)
+  nSites_I <- nrow(GenoImp)
+  
+  missNum <- sum(as.vector(apply(Geno,2,function(x) length(which(is.na(x))))))
+  missFrac <- round(missNum/(nInd*nSites),digits=3)
+  code <- paste(names(table(apply(Geno,2,as.numeric))),sep="-",collapse="")
+
+  
+  
+  missNumI <- sum(as.vector(apply(GenoImp,2,function(x) length(which(is.na(x))))))
+  missFracI <- round(missNumI/(nInd_I*nSites_I),digits=3)
+  codeI <- paste(names(table(apply(GenoImp,2,as.numeric))),sep="-",collapse="")
+
+  diffStats <- getGenoDiff(Geno,GenoImp)
+  
+  breakLine0 <- "Input Genotype Table \n"
+  genoLine <- paste("The input genotype table has genotype scores for ", nInd," genotypes and ", nSites, " markers. \n",sep="")
+  genoCodingLine <- paste("The genotype scores are coded in ",code," format. \n",sep="")
+  missScoresLines <- paste(missFrac*100," % of the genotype scores in the table have missing values. \n",sep="") 
+  breakLine1 <- "\n"
+  breakLine2 <- "Imputed Genotype Table \n"
+  genoLineI <- paste("The imputed genotype table has genotype scores for ", nInd_I," genotypes and ", nSites_I, " markers. \n",sep="")
+  genoCodingLineI <- paste("The genotype scores in the imputed table are coded in ",codeI," format. \n",sep="")
+  missScoresLinesI <- paste(missFracI*100," % of the genotype scores in the table have missing values. \n",sep="") 
+  
+  filtLine <- paste(diffStats[[2]]," genotypes and ",diffStats[[1]]," markers have been removed in the imputed compared to the input table. \n")
+
+  
+  outMsg <- paste(breakLine0,genoLine,genoCodingLine,missScoresLines,breakLine1,breakLine2,genoLineI,genoCodingLineI,missScoresLinesI,filtLine,sep="")
+ 
+}
+   
+
 
 
 
@@ -969,286 +1140,6 @@ getRankedPredictedValues_V2 <- function(Data_Table_Num_Filt_List,nTraits,trait,G
 
 ### Step 2 : Get predicted genetic values usin kin.blup 
 
- getRankedPredictedValues_Old <- function(Data_Table_Num_Filt_List,nTraits,trait,GPModel,fixedX=NULL,optTS=NULL){ 
-    
-     if(!is.null(fixedX) & fixedX !="NULL"){ 
-	   GPModel <- "rrBLUP (rrBLUP)"
-	   Fixed.X <- fixedX[[1]]
-	   Test.X <- fixedX[[2]]
-	   
-	 }
-	   
-	 TrainData_Table_Num_Filt <- Data_Table_Num_Filt_List[[1]]
-	 TestData_Table_Num_Filt <- Data_Table_Num_Filt_List[[2]]
-	 
-	
-	 TestGenoTable <- apply(TestData_Table_Num_Filt[,-1],2,as.numeric)
-	 initCol <- grep("ss",colnames(TrainData_Table_Num_Filt))[1]
-	 finalCol <- grep("ss",colnames(TrainData_Table_Num_Filt))[length(grep("ss",colnames(TrainData_Table_Num_Filt)))]
-	 
-	
-	 if(is.null(optTS)){
-	    
-		 trainPheno0 <- as.numeric(as.character(TrainData_Table_Num_Filt[,trait]))
-		 geno_012 <- apply(TrainData_Table_Num_Filt[,c(initCol:finalCol)],2,as.numeric)
-		 trainGeno <- apply(geno_012,2,function(x) x-1)
-		 Geno <- as.character(TrainData_Table_Num_Filt[,1])
-		 rownames(trainGeno) <- Geno
-	 }
-	 
-	 if(!is.null(optTS)){
-	     strainID <- as.character(TrainData_Table_Num_Filt[,1])
-		 trainSetID <- as.character(as.vector(optTS))
-	     trainIndices <- which(strainID %in% trainSetID)
-		 trainPheno0 <- as.numeric(as.character(TrainData_Table_Num_Filt[trainIndices,trait]))
-		 geno_012 <- apply(TrainData_Table_Num_Filt[trainIndices,c(initCol:finalCol)],2,as.numeric)
-		 trainGeno <- apply(geno_012,2,function(x) x-1)
-		 Geno <- as.character(TrainData_Table_Num_Filt[trainIndices,1])
-		 rownames(trainGeno) <- Geno
-	 } 
-	 
-	### Check if the markers are missing in > 99% of the lines 
-	 
-	    allNAMarkers <- apply(trainGeno,2,function(x) if(length(which(is.na(x)))==nrow(trainGeno)){1}else{0})
-        allNAMarkerIndices <- which(allNAMarkers!=0)
-		if(length(allNAMarkerIndices)>=1){
-		 trainGeno0 <- trainGeno[,-allNAMarkerIndices]
-		}else{ trainGeno0 <- trainGeno}
-	 
-	 
-		 
-	 
-	 if(anyNA(trainGeno0)){	 
-		trainGeno_Imp0 <- snpQC(trainGeno0,impute=TRUE,remove=FALSE)
-	 }else{trainGeno_Imp0 <- trainGeno0}
-	 
-	 
-	  if(anyNA(TestGenoTable)){ 
-	    testGeno_Imp0 <- snpQC(TestGenoTable,impute=TRUE,remove=FALSE)
-		testGeno_Imp <- apply(testGeno_Imp0,2,function(x) as.numeric(x-1))
-		
-		testNA <- apply(testGeno_Imp,2,function(x) length(which(is.na(x))))
-		testNAIndices <-(which(unlist(testNA) !=0))
-		if(length(testNAIndices)<1){
-		   testNAIndices <- NULL
-		}
-	 }else{testGeno_Imp <- apply(TestGenoTable,2,function(x) as.numeric(x-1)) 
-	    testNAIndices <- NULL
-	 }
-	 
-	
-
- ### Remove lines with missing pheno	 
-	  
-	if(anyNA(trainPheno0)){
-	   ph_NA_Indices <- which(is.na(trainPheno0))
-	   trainPheno <- trainPheno0[-ph_NA_Indices] 
-	   trainGeno_Imp <- trainGeno_Imp0[-ph_NA_Indices,]
-	   Geno <- as.character(TrainData_Table_Num_Filt[-ph_NA_Indices,1])
-	   if(!is.null(fixedX)  & fixedX !="NULL" ){
-	     Fixed.X.Mod <- Fixed.X[-ph_NA_Indices,]
-	   }
-	   
-	 }
-	 if(!anyNA(trainPheno0)){
-	  
-	   trainPheno <- trainPheno0
-	   trainGeno_Imp <- trainGeno_Imp0
-	   Geno <- as.character(TrainData_Table_Num_Filt[,1])
-	   if(!is.null(fixedX)  & fixedX !="NULL"){
-	     Fixed.X.Mod <- Fixed.X
-	   }
-	  
-	 } 
-	 
-####### Set the same set of markers for both train and test sets with the same order 
-     ##Check with sorted markers and check with test set 
-	  trainssIDs <- colnames(trainGeno_Imp)
-	  testssIDs <- colnames(testGeno_Imp) 
-	  testGeno_Imp_Ord <- testGeno_Imp[, match(trainssIDs,testssIDs)]
-	  testGeno_Imp <- testGeno_Imp_Ord
-	 
-	  
-## Kinship Matrix
-	 # A <- A.mat(trainGeno_Imp)	
-	 # colnames(A) <- Geno
-	 # rownames(A) <- Geno
-
-## Prepare Data Table for GP 
-	 Data <- cbind.data.frame(Geno,trainPheno)
-	 colnames(Data) <- c("Geno","Pheno")
-	 Geno <- "Geno"
-	 Pheno <- "Pheno"
-	
-#### Impute trainGeno and train using mixed.solve
-	
-	
-	 
-	if(GPModel == "rrBLUP (rrBLUP)"){ 
-	  
-	
-	 if(!is.null(fixedX) & fixedX !="NULL"){
-	   pred <- mixed.solve(trainPheno,Z=trainGeno_Imp,X=Fixed.X.Mod,SE=FALSE,return.Hinv =FALSE) 
-	   Mean <- Fixed.X.Mod %*% pred$beta
-	 }
-	 if(is.null(fixedX) | fixedX =="NULL"){
-	     pred <- mixed.solve(trainPheno,Z=trainGeno_Imp,SE=FALSE,return.Hinv =FALSE) 
-	     Mean <- as.numeric(pred$beta)
-	 }
- 	  Effects <- pred$u
-   
-    while(anyNA(testGeno_Imp)){
-      testGeno_Imp_Mod <- testGeno_Imp
-      trainGeno_Imp_Mod <- trainGeno_Imp
-      Effects_Mod <- Effects
-      testNA <- apply(testGeno_Imp_Mod,2,function(x) length(which(is.na(x))))
-      testNAIndices <-(which(unlist(testNA) !=0))
-      testGeno_Imp <-testGeno_Imp_Mod[,-testNAIndices]
-      Effects <- Effects_Mod[-testNAIndices]
-      trainGeno_Imp <- trainGeno_Imp_Mod[,-testNAIndices]
-    }
- 	  PredictedValues <- Mean + (trainGeno_Imp %*% Effects)
- 	  SortedPredictedValues <- sort.int(PredictedValues,decreasing=TRUE,index.return=TRUE)
- 	  
-   
-	   if(!is.null(fixedX) & fixedX !="NULL"){
-	        Mean.tst <- Test.X %*% pred$beta
-		  }
-		  if(is.null(fixedX) | fixedX =="NULL" ){
-		    Mean.tst <- as.numeric(pred$beta)
-		  }
-     
-    
-		 		  
-	   Test_PredictedValues <-  Mean.tst + (testGeno_Imp %*% Effects)
-	 
-	   Test_SortedPredictedValues <- sort.int(Test_PredictedValues,decreasing=TRUE,index.return=TRUE) 
-	   Test_StrainID <- rownames(TestData_Table_Num_Filt)
-    
-	 }
-	 
-	 
-	 if(GPModel == "rrBLUP (bWGR)"){
-	 
-		 pred <- emRR(trainPheno,trainGeno_Imp) 
-		 Mean <- as.numeric(pred$mu)
-		 Effects <- pred$b
-		 
-		 while(anyNA(testGeno_Imp)){
-		   testGeno_Imp_Mod <- testGeno_Imp
-		   trainGeno_Imp_Mod <- trainGeno_Imp
-		   Effects_Mod <- Effects
-		   testNA <- apply(testGeno_Imp_Mod,2,function(x) length(which(is.na(x))))
-		   testNAIndices <-(which(unlist(testNA) !=0))
-		   testGeno_Imp <-testGeno_Imp_Mod[,-testNAIndices]
-		   Effects <- Effects_Mod[-testNAIndices]
-		   trainGeno_Imp <- trainGeno_Imp_Mod[,-testNAIndices]
-		 }
-		 
-		 PredictedValues <- Mean + (trainGeno_Imp %*% Effects)
-		 SortedPredictedValues <- sort.int(PredictedValues,decreasing=TRUE,index.return=TRUE)
-		 Test_PredictedValues <-  Mean + (testGeno_Imp %*% Effects)
-		 Test_SortedPredictedValues <- sort.int(Test_PredictedValues,decreasing=TRUE,index.return=TRUE) 
-		 Test_StrainID <- rownames(TestData_Table_Num_Filt)
-    
-	 }
-	 
-	 
-	  if(GPModel == "BayesB (bWGR)"){ 
-	 
-		 pred <- emBB(trainPheno,trainGeno_Imp) 
-		 Mean <- as.numeric(pred$mu)
-		 Effects <- pred$b
-		 
-		 while(anyNA(testGeno_Imp)){
-		   testGeno_Imp_Mod <- testGeno_Imp
-		   trainGeno_Imp_Mod <- trainGeno_Imp
-		   Effects_Mod <- Effects
-		   testNA <- apply(testGeno_Imp_Mod,2,function(x) length(which(is.na(x))))
-		   testNAIndices <-(which(unlist(testNA) !=0))
-		   testGeno_Imp <-testGeno_Imp_Mod[,-testNAIndices]
-		   Effects <- Effects_Mod[-testNAIndices]
-		   trainGeno_Imp <- trainGeno_Imp_Mod[,-testNAIndices]
-		 }
-		 
-		 
-		 PredictedValues <- Mean + (trainGeno_Imp %*% Effects)
-		 SortedPredictedValues <- sort.int(PredictedValues,decreasing=TRUE,index.return=TRUE)
-		 
-		 Test_PredictedValues <-  Mean + (testGeno_Imp %*% Effects)
-		 Test_SortedPredictedValues <- sort.int(Test_PredictedValues,decreasing=TRUE,index.return=TRUE) 
-		 Test_StrainID <- rownames(TestData_Table_Num_Filt)
-    }
-	  
-	  if(GPModel == "BayesLASSO (bWGR)"){ 
-	 
-		 pred <- emBL(trainPheno,trainGeno_Imp) 
-		 Mean <- as.numeric(pred$mu)
-		 Effects <- pred$b
-		 
-		 while(anyNA(testGeno_Imp)){
-		   testGeno_Imp_Mod <- testGeno_Imp
-		   trainGeno_Imp_Mod <- trainGeno_Imp
-		   Effects_Mod <- Effects
-		   testNA <- apply(testGeno_Imp_Mod,2,function(x) length(which(is.na(x))))
-		   testNAIndices <-(which(unlist(testNA) !=0))
-		   testGeno_Imp <-testGeno_Imp_Mod[,-testNAIndices]
-		   Effects <- Effects_Mod[-testNAIndices]
-		   trainGeno_Imp <- trainGeno_Imp_Mod[,-testNAIndices]
-		 }
-		 
-		 	 
-		 PredictedValues <- Mean + (trainGeno_Imp %*% Effects)
-		 SortedPredictedValues <- sort.int(PredictedValues,decreasing=TRUE,index.return=TRUE)
-	   Test_PredictedValues <-  Mean + (testGeno_Imp %*% Effects)
-	   Test_SortedPredictedValues <- sort.int(Test_PredictedValues,decreasing=TRUE,index.return=TRUE) 
-	   Test_StrainID <- rownames(TestData_Table_Num_Filt)
-    }
-	  
-### 
-	# pred.kb <- kin.blup(as.data.frame(Data),Geno,Pheno,GAUSS=FALSE,K=A,covariate=NULL,PEV=TRUE,n.core=1,theta.seq=NULL)
-		 
-### Upper bound of Reliability
-    # if(length(testNAIndices)>0){
-       # trainGeno_Imp2 <- apply(trainGeno_Imp[,-testNAIndices],2,function(x) x+1)  
-	# }
-	# if(length(testNAIndices)==0){ }
-	 
-	#print(anyNA(trainGeno_Imp2))
-	#print(anyNA(trainPheno))
-	#write.table(trainPheno,"trainPhenoCRep.csv")
-	#write.table(trainGeno_Imp2,"trainGenoTab.txt",sep="\t",quote=FALSE,row.names=FALSE)
-   	trainGeno_Imp2 <- apply(trainGeno_Imp,2,function(x) x+1) 
-	cleanData <- cleanREPV2(trainPheno,trainGeno_Imp2)
-    M <-  cleanData[[2]]
-    M.Pdt <- t(M)%*% solve(M %*% t(M) + diag(nrow(M))) %*% M
-      
-    getU <- function(M.Pdt,v){
-	   v.hat <- M.Pdt %*% v
-	   U <- (t(v.hat)%*% v.hat)/ (t(v) %*% v)
-	   return(U)
-    }
-	
-	# if(length(testNAIndices)>0){
-      # U <- apply(testGeno_Imp[,-testNAIndices],1,function(x) getU(M.Pdt,x)) 
-	# }
-	# if(length(testNAIndices)==0){ }
-	  
-	U <- apply(testGeno_Imp,1,function(x) getU(M.Pdt,x)) 
-	
-	
-	Test_SortedIndices <- Test_SortedPredictedValues[[2]]
-	Sorted_Test_StrainID <- Test_StrainID[Test_SortedIndices]
-	U_Sorted <- U[(Test_SortedIndices)]
-	
-	outputDF <- cbind.data.frame(Sorted_Test_StrainID ,round(Test_SortedPredictedValues[[1]],digits=2),round(U_Sorted,digits=5))
-	colnames(outputDF) <- c("LineID",paste("Predicted Value for ",trait,sep=""),"Upper Bound of Reliability")
-	
-	
-   return(outputDF)
-	
- }
- 
  
 	
 ### 
@@ -1630,7 +1521,8 @@ getRankedPredictedValues_V2 <- function(Data_Table_Num_Filt_List,nTraits,trait,G
  # GPModelMT <- GPModelMT()
 
 
-getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GPModelMT,optTS=NULL){ 
+getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GPModelMT,optTS=NULL,
+                                       b_iter=5000, b_burnin=1000, b_thin=10, b_R2=0.5, b_digits=4){
    
 	 TrainData_Table_Num_Filt <- Data_Table_Num_Filt_List[[1]]
 	 TestData_Table_Num_Filt <- Data_Table_Num_Filt_List[[2]]
@@ -1774,15 +1666,21 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
 	if(GPModelMT == "BRR (BGLR)"){ 
 				  
 			ETA <- list(list(X=X,model="BRR"))
-			fm3 <- Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500)
+			fm3 <- BGLR::Multitrait(y=yNA, ETA=ETA,
+			                        nIter=b_iter, burnIn=b_burnin, thin=b_thin,
+			                        R2=b_R2, verbose=TRUE)
 	}else if(GPModelMT == "RKHS (BGLR)"){ 
 	        A.Tot <- A.mat(X)
 			ETA <- list(list(K=A.Tot,model="RKHS"))
-			fm3 <- Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500)
+			fm3 <- BGLR::Multitrait(y=yNA, ETA=ETA,
+			                        nIter=b_iter, burnIn=b_burnin, thin=b_thin,
+			                        R2=b_R2, verbose=TRUE)
 	}else if(GPModelMT == "Spike-Slab (BGLR)"){ 
 				  
 			ETA <- list(list(X=X,model="SpikeSlab"))
-			fm3 <- Multitrait(y=yNA,ETA=ETA,nIter=1000,burnIn=500)
+			fm3 <- BGLR::Multitrait(y=yNA, ETA=ETA,
+			                        nIter=b_iter, burnIn=b_burnin, thin=b_thin,
+			                        R2=b_R2, verbose=TRUE)
 	 }else if(GPModelMT == "GBLUP (SOMMER)"){ 
 	         
 			A.Tot <- A.mat(X)
@@ -1930,7 +1828,7 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
 	
  }
  
- ### 
+### 
  
  
  
@@ -1942,7 +1840,7 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
     return(out)
   }
   
-  ##
+##
 
 
   
@@ -1992,7 +1890,8 @@ getRankedPredictedValuesMT <- function(Data_Table_Num_Filt_List,nTraits,trait,GP
 # CVMet <- mtCVMet() 
 
 
-getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet) {
+getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet,
+                     b_iter=5000, b_burnin=1000, b_thin=10, b_R2=0.5, b_digits=4) {
 
   Train <- Data_Table_Num_Filt_List[[1]]
 
@@ -2082,7 +1981,9 @@ getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet) 
             if (model_name == "RKHS (BGLR)")     list(list(K = A_tot, model = "RKHS")) else
             if (model_name == "Spike-Slab (BGLR)") list(list(X = Ximp, model = "SpikeSlab")) else NULL
 
-          fm <- BGLR::Multitrait(y = yNA, ETA = ETA, nIter = 1000, burnIn = 500, verbose = FALSE)
+          fm <- BGLR::Multitrait(y = yNA, ETA = ETA,
+                                 nIter = b_iter, burnIn = b_burnin, thin = b_thin,
+                                 R2 = b_R2, verbose = TRUE)
           yhat <- get_yhat(fm)
 
           pred_all[[i]] <- yhat[tst, , drop = FALSE]
@@ -2110,7 +2011,9 @@ getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet) 
               if (model_name == "Spike-Slab (BGLR)") list(list(X = Ximp, model = "SpikeSlab")) else NULL
 ls()
 
-            fm <- BGLR::Multitrait(y = yNA, ETA = ETA, nIter = 1000, burnIn = 500, verbose = FALSE)
+            fm <- BGLR::Multitrait(y = yNA, ETA = ETA,
+                                   nIter = b_iter, burnIn = b_burnin, thin = b_thin,
+                                   R2 = b_R2, verbose = TRUE)
             yhat <- get_yhat(fm)
             pred_t[[i]] <- yhat[tst, t]
             obs_t[[i]]  <- PH[tst, t]
@@ -2304,8 +2207,10 @@ metrics_summary <- if (nrow(metrics_long)) {
 # noCandidates <- noCandidates() 
 # nTrainToSelect <- nTrainToSelect()
 # GAParameters <- GAParams
-
 # save(Data_Table_Num_Filt_List,trait,nTraits,noCandidates,nTrainToSelect,GAParameters,file="TestOptTS.RData")
+
+####
+
 
  getOptimalTS <- function(Data_Table_Num_Filt_List,trait,nTraits,noCandidates,nTrainToSelect,GAParameters){
   
@@ -2884,1027 +2789,162 @@ getFixedData_List <- function(Processed_Data_Table_Num_Split_Filt,trait,fixedCoV
 }
 
 
+####
 
-getRankedPredictedValuesME_SOMMER <- function(Data_Table_Num_Filt_List,nTraits,trait,GPModelVarCor,optTS=NULL){ 
-   
-	 TrainData_Table_Num_Filt <- Data_Table_Num_Filt_List[[1]]
-	 TestData_Table_Num_Filt <- Data_Table_Num_Filt_List[[2]]
-	 			 
-	 TestGenoTable <- apply(TestData_Table_Num_Filt[,-1],2,as.numeric)
-	 
-	
-	 rownames(TestGenoTable) <- TestData_Table_Num_Filt[,1]
-	 
-	 set.seed(125)
-	 strainID <- as.character(TrainData_Table_Num_Filt[,1])
-	 
-	 initCol <- grep("ss",colnames(TrainData_Table_Num_Filt))[1]
-	 
-	 # trainSetID <- as.character(as.vector( strainID[sample(c(1:length(strainID)),500)]))
-	 # optTS <- cbind(trainSetID,c(1:500))
-	 
-	 trainSetID <- as.character(as.vector(strainID))
-	 optTS <- cbind(trainSetID,c(1:length(trainSetID)))
-	 
-	 initCol <- grep("ss",colnames(TrainData_Table_Num_Filt))[1]
-	 finalCol <- grep("ss",colnames(TrainData_Table_Num_Filt))[length(grep("ss",colnames(TrainData_Table_Num_Filt)))]
-	 
-	
-	 if(is.null(optTS)){
-	
-		 trainPheno0 <- TrainData_Table_Num_Filt[,c(trait,"environ")]
-		 geno_012 <- apply(TrainData_Table_Num_Filt[,c(initCol:finalCol)],2,as.numeric)
-		 trainGeno <- apply(geno_012,2,function(x) x-1)
-		 #Geno <- rownames(TrainData_Table_Num_Filt)
-		 Geno <- as.character(TrainData_Table_Num_Filt[,1])
-	 }
-	 
-	 if(!is.null(optTS)){
-	     
-	     strainID <- as.character(TrainData_Table_Num_Filt[,1])
-		 trainSetID <- as.character(as.vector(optTS[,1]))
-	     trainIndices <- which(strainID %in% trainSetID)
-		 trainPheno0 <- TrainData_Table_Num_Filt[trainIndices,c(trait,"environ")]
-		 geno_012 <- apply(TrainData_Table_Num_Filt[trainIndices,c(initCol:finalCol)],2,as.numeric)
-		 trainGeno <- apply(geno_012,2,function(x) x-1)
-		 Geno <- as.character(TrainData_Table_Num_Filt[trainIndices,1])
-	 }
-	  
-## Prepare Data Table for GP 
-	 # Data <- cbind.data.frame(Geno,trainPheno)
-	 # colnames(Data) <- c("Geno","Pheno")
-	 # Geno <- "Geno"
-	 # Pheno <- "Pheno"
-	
+stdizePhVarNames <- function(PhenoME,IDColsME,StrainME,EnvVarME,LocMEColVar,YrMEColVar){
 
-#### Impute trainGeno and train using mixed.solve
-	
-	# if(anyNA(trainGeno)){	 
-		# trainGeno_Imp <- snpQC(trainGeno,impute=TRUE,remove=FALSE)
-	# }else{trainGeno_Imp <- trainGeno}
-	
-	
-### Check if the markers are missing in > 99% of the lines 
-	 
-	  allNAMarkers <- apply(trainGeno,2,function(x) if(length(which(is.na(x)))==nrow(trainGeno)){1}else{0})
-     
-	  allNAMarkerIndices <- which(allNAMarkers!=0)
-	  
-	  if(length(allNAMarkerIndices)>=1){
-		 trainGeno0 <- trainGeno[,-allNAMarkerIndices]
-	  }else{ trainGeno0 <- trainGeno}
-	 	 
-	 
-	 if(anyNA(trainGeno0)){	 
-		trainGeno_Imp0 <- snpQC(trainGeno0,impute=TRUE,remove=FALSE)
-	 }else{trainGeno_Imp0 <- trainGeno0}
-	 
-	 
-	  if(anyNA(TestGenoTable)){ 
-	    testGeno_Imp0 <- snpQC(TestGenoTable,impute=TRUE,remove=FALSE)
-		testGeno_Imp <- apply(testGeno_Imp0,2,function(x) as.numeric(x-1))
+    print(IDColsME)
+
+	cNamesPhME <- colnames(PhenoME) ## FIX bug1: initialise cNamesPhME before any if-block so it is always defined
+
+	if(!is.null(LocMEColVar) & !is.null(YrMEColVar)){
+
+		locInd <- which(colnames(PhenoME)%in% LocMEColVar)
+		PhenoME$LocNew <- PhenoME[,locInd]
+
+		cNamesPhME <- colnames(PhenoME) ## FIX bug1: refresh cNamesPhME after adding LocNew column
+		cNamesPhME[which(cNamesPhME %in% YrMEColVar)] <- "Year"
+		##
+		IDColsME <- c(IDColsME,"LocNew")
+		IDColsME[which(IDColsME %in% YrMEColVar)] <- "Year"
+
 		
-		testNA <- apply(testGeno_Imp,2,function(x) length(which(is.na(x))))
-		testNAIndices <-(which(unlist(testNA) !=0))
-		if(length(testNAIndices)<1){
-		   testNAIndices <- NULL
+	}
+
+	## If the selected env var is not "Env" , change any Env into EnvSplName
+	if(!is.null(EnvVarME)){
+		if(EnvVarME != "Env"){
+			preEnvInd <- which(cNamesPhME %in% "Env")
+			if(length(preEnvInd) >0) {cNamesPhME[preEnvInd] <- "EnvSplName" }
+
+			idPreEnvInd <- which(IDColsME %in% "Env")
+			if(length(idPreEnvInd)>0){ IDColsME[idPreEnvInd] <- "EnvSplName"}
 		}
-	 }else{testGeno_Imp <- apply(TestGenoTable,2,function(x) as.numeric(x-1)) 
-	    testNAIndices <- NULL
-	 }
-	 
-	
-
- ### Remove lines with missing pheno	 
-	  
-	if(anyNA(trainPheno0)){
-	   ph_NA_Indices_Tab <- apply(trainPheno0,2,function(x) which(is.na(x)))
-	   ph_NA_Indices <- unique(c(unlist(ph_NA_Indices_Tab)))
-	   trainPheno<- trainPheno0[-ph_NA_Indices,]
-	   trainGeno_Imp <- trainGeno_Imp0[-ph_NA_Indices,]
-	   Geno <- as.character(TrainData_Table_Num_Filt[-ph_NA_Indices,1])
 	}
-	if(!anyNA(trainPheno0)){
-	  
-	   trainPheno <- trainPheno0
-	   trainGeno_Imp <- trainGeno_Imp0
-	   Geno <- as.character(TrainData_Table_Num_Filt[,1])
+
+	### Reset EnvVar to a standardized "Env" and strainvarME to "Strain
+	cNamesPhME[which(cNamesPhME %in% StrainME)] <- "Strain"
+	cNamesPhME[which(cNamesPhME %in% EnvVarME)] <- "Env"
+
+	##
+	IDColsME[which(IDColsME %in% StrainME)] <- "Strain"
+	IDColsME[which(IDColsME %in% EnvVarME)] <- "Env"
+
+	if(length(grep("LocNew",cNamesPhME))>0){ ## FIX bug2: was cNamePhME (typo), now cNamesPhME
+		cNamesPhME <- gsub("LocNew","Loc",cNamesPhME)
+		IDColsME <- gsub("LocNew","Loc",IDColsME)
 	}
-	 
-####### Set the same set of markers for both train and test sets with the same order 
-     ##Check with sorted markers and check with test set 
-	  trainssIDs <- colnames(trainGeno_Imp)
-	  testssIDs <- colnames(testGeno_Imp) 
-	  testGeno_Imp_Ord <- testGeno_Imp[, match(trainssIDs,testssIDs)]
-	  testGeno_Imp <- testGeno_Imp_Ord
+	colnames(PhenoME) <- cNamesPhME ## FIX bug2: moved outside if-block so colnames are always written back
 
-## Kinship Matrix 
-    # rownames(trainGeno_Imp) <- Geno
-	 #rownames(trainPheno) <- Geno
-	 A <- A.mat(trainGeno_Imp)	
-	 colnames(A) <- Geno
-	 rownames(A) <- Geno
+	EnvVarMEMod <- "Env" 
+	outList <- list(PhenoME,IDColsME,EnvVarMEMod)
+    print(IDColsME)
 
-	 Y <- trainPheno
-	 X <- rbind(trainGeno_Imp,TestGenoTable)
-	 rownames(X) <- c(Geno,rownames(TestGenoTable))
-	 #rownames(X) <- c(rownames(trainGeno_Imp),rownames(TestGenoTable))
-	 n <- nrow(X)
-	 p <- ncol(X)
-	 
-	 A.Tot <- A.mat(X)	
-	 colnames(A.Tot) <- rownames(X)
-	 rownames(A.Tot) <- rownames(X)
-	 
-	 predEnviron <- PredEnviron
-	 nTst <- nrow(TestGenoTable)
-	 Ytst <- as.data.frame(matrix(rep(NA,nTst*ncol(Y)),nrow=nTst,ncol=ncol(Y)))
-	 colnames(Ytst) <- colnames(Y)
-	 Ytst$environ <- as.factor(rep(predEnviron,nTst))
-	 yNA <- rbind.data.frame(Y,Ytst)
-	 yNA_DF <- as.data.frame(yNA)
-	 
-	 #yNA_DF$id <- as.factor(rownames(X))
-	 #yNA_DF$id <- as.factor(paste(c(Geno,rownames(TestGenoTable)),"_",yNA_DF[,1],sep=""))
-	 yNA_DF$strain <- as.factor(c(Geno,rownames(TestGenoTable)))
-     yNA_DF$environ <- as.factor(yNA_DF$environ)
-	 
-	 nTrt <- length(trait)
-	 yNA_DF[,c(1:nTrt)] <- apply(yNA_DF[,c(1:nTrt)],2,as.numeric) 
-	 
-	 # tst <- c((length(trainSetID)+1):nrow(X))
-	 # if(GPModelMT != "GBLUP (SOMMER)"){ 
-	  # Test_PredictedValues <- fm3$ETAHat[tst,]
-	 # }
-	 # if(GPModelMT == "GBLUP (SOMMER)"){  
-	  # UMat <- do.call(cbind,lapply(fm3$U$`u:id`,function(x) x))
-	  # Test_PredictedValues <- c()
-	  # for(nT in 1:length(trait)){
-	    # Test_PredictedValues <- cbind(Test_PredictedValues,(UMat[,nT]+fm3$Beta[nT,3])[tst])
-	  # }
-	 # }
-	 
-	 
-#### 
-### a) Model with Main Effect
-
-   if(GPModelVarCor == "Main Effect"){
-
-       fitMain1 <- mmer(YieldBuA~factor(environ)-1,
-                random=~vsr(strain,Gu=A.Tot),
-                rcov=~units,
-                data=yNA_DF,verbose=FALSE)
-       summary(fitMain1)
-
-	   m <- model.matrix(~factor(environ)-1 ,data=yNA_DF)
-	   m1 <- model.matrix(~factor(strain)-1 ,data=yNA_DF)
-	   m_beta <- m %*% as.numeric(fitMain1$Beta[,3]) 
-	   PredMain1 <- m_beta + (m1%*% fitMain1$U$`u:strain`$YieldBuA)
-
-	   #cor(PredMain1,yNA_DF[,"Yield_blup"]) 
-
-      # plot(yNA_DF[,"Yield_blup"],PredMain,xlab="Observed",ylab="Predicted")
-
-    }
-
-### b) Model with Compound Symmetry Var-CoVar Structure 
-  
-   if(GPModelVarCor == "Homogeneous Variance (CS)"){
-#E <- diag(length(unique(yNA_DF$environ)))
-
-		E <- diag(length(levels(factor(yNA_DF$environ))))
-		rownames(E) <- colnames(E) <- levels(factor(yNA_DF$environ))
-
-		EA <- kronecker(E,A.Tot, make.dimnames = TRUE)
-		yNA_DF$environ <- as.factor(yNA_DF$environ)
-		yNA_DF$strain <- as.factor(yNA_DF$strain)
-
-		fitCS <- mmer(Yield_blup~factor(environ)-1,
-					  random= ~ vsr(strain, Gu=A.Tot) + vsr(factor(environ):strain, Gu=EA),
-					  rcov= ~ units,tolPar=1e-03,tolParInv=10,
-					  data=yNA_DF, verbose = TRUE)
-					  
-
-		summary(fitCS)
-
-#####
-
-		 m <- model.matrix(~ factor(environ)-1 ,data=yNA_DF)
-		 m_beta <- m %*% as.numeric(fitCS$Beta[,3]) 
-
-		 envNames <- levels(factor(yNA_DF$environ))
-		 print(envNames)
-		 strainSub <- lapply(envNames,function(x) yNA_DF[which((yNA_DF$environ) %in% x),"strain"])
-		 strainEnv <- lapply(c(1:length(envNames)), function(x) paste(envNames[x],strainSub[[x]],sep=":"))
-		 strainEnv_Unq <- lapply(strainEnv,unique)
-		 
-		 strSubInd <- lapply(strainEnv_Unq,function(x) (lapply(x, function(y) grep(y,names(fitCS$U$`u:environ:strain`$Yield_blup)))))
-		 length(unlist(strSubInd))
-		 unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))]
-
-		 DT_Sub2 <- cbind.data.frame(yNA_DF,paste(yNA_DF$environ,yNA_DF$strain,sep=":"))
-		 colnames(DT_Sub2)[ncol(DT_Sub2)] <- "environ-strain"
-		 DT_Sub2A <- DT_Sub2[-which(duplicated(DT_Sub2$`environ-strain`)),]
-		 dim(DT_Sub2A)
-		 
-		 length(which(names(PredCS) %in% DT_Sub2A$`environ-strain`))
-		 
-		 strEnvSubInd <- lapply(envNames, function(y) grep(y,names(fitCS$U$`u:environ:strain`$Yield_blup)))
-		 
-		 rmStrain <- setdiff(unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))],unlist(strainEnv_Unq))
-		 # [1] "Wanatah_IN-2020:A14019141"     "Williamston_MI-2020:A14019141"
-		 
-		 strainEnv_out <- unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))]
-		 strainEnv_unq_out <-  strainEnv_out[-which(unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))] %in% rmStrain)]
-
-		 which(unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))] %in% rmStrain)
-
-		 strainEnv_Unq_rm <-  strainEnv_Unq[which(unlist(strainEnv_Unq) %in% rmStrain)]
-		 if(length(strainEnv_Unq_rm) ==0){ 
-		 
-				strainEnv_Unq_rm <- strainEnv_Unq
-		 }
-
-		 strSubInd <- lapply(strainEnv_unq_out,function(x) (lapply(x, function(y) grep(y,names(fitCS$U$`u:environ:strain`$Yield_blup)))))
-		 length(unlist(strSubInd))
-		 strSub<- lapply(strainEnv_unq_out,function(x) (lapply(x, function(y) grep(y,names(fitCS$U$`u:environ:strain`$Yield_blup),value=TRUE))))
-		 
-		 PredCS <- unlist(lapply(c(1:length(envNames)),function(x) as.numeric(fitCS$Beta[x,3]) + fitCS$U$`u:environ:strain`$Yield_blup[strEnvSubInd[[x]]]))
-
-# strSubInd <- lapply(strainEnv_unq_out,function(y) grep(y,names(PredCS)))
-
-		 
-		 PredCS_DTInd <- (which(names(PredCS) %in% DT_Sub2A$`environ-strain`))
-		 PredCS_DT_Sub2A <- PredCS[PredCS_DTInd]
-
-		 PredCS_DT_Sub2A_Sort <- PredCS_DT_Sub2A[match(DT_Sub2A[,"environ-strain"],names(PredCS_DT_Sub2A))]
-	     cor(PredCS_DT_Sub2A_Sort,DT_Sub2A[,"Yield_blup"])
-# 0.9312556
-          plot(PredCS,yNA_DF[,"Yield_blup"])
- }
- 
-#### c) Model with CS+DG (Heterogeneous Var-Covar 
- 
-   if(GPModelVarCor == "Heterogeneous Variance (CS+DG)"){
-
-
-		fitCSDG <- mmer(YieldBuA~environ-1,
-                random=~vsr(strain,Gu=A.Tot) +vsr(dsr(as.factor(environ)),strain,Gu=A.Tot),
-                rcov=~units,tolPar=1e-03,tolParInv=1e-09,
-                data=yNA_DF,verbose=TRUE) 
-				
-
-		
-				
-# Error in mmer(Yield_blup ~ environ - 1, random = ~vsr(strain, Gu = A.Tot) +  :
-# Cube::init(): requested size is too large; suggest to enable ARMA_64BIT_WORD
-# In addition: Warning message:
-# fixed-effect model matrix is rank deficient so dropping 1262 columns / coefficients
-
-
-# Error: Mat::init(): requested size is too large; suggest to enable
-# | ARMA_64BIT_WORD or compiling usin C++11
-# To enable ARMA_64BIT_WORD in RcppArmadillo on a locally installed version or RcppArmadillo we did
-
-# wget https://cran.r-project.org/src/contrib/RcppArmadillo_0.11.4.0.1.tar.gz
-# tar -xvzf RcppArmadillo_0.9.100.5.0.tar.gz
-# vi RcppArmadillo/src/Makefile.in
-# Add the line PKG_CPPFLAGS = -DARMA_64BIT_WORD=1 after the first line of the file. Then sta
-# install.packages("RcppArmadillo", repos=NULL)
-
-
-
-		geno_imp <- markov(apply(geno_num5[,-1],2,as.numeric))
-		rownames(geno_imp) <- geno_num5[,"strain"]
-		dim(geno_imp)
-		env_geno_sub_indices <- which(rownames(geno_imp) %in% unique(DT[,"strain"]))
-		geno_imp_sub <- geno_imp[env_geno_sub_indices,]
-
-		dim(geno_imp_sub)
-
-		Pheno_DT <- as.matrix(DT_Sub1[,"Yield_blup"]) 
-		rownames(Pheno_DT) <- DT_Sub1[,"strain"] 
-
-		genoQC1 <- cleanREPV2(Pheno_DT,geno_imp_sub)
-
-		#### 
-
-		K_rr <- A.mat(genoQC1[[2]])
-		colnames(K_rr) <-rownames(genoQC1[[2]])
-		rownames(K_rr) <- rownames(genoQC1[[2]])
-		A <- K_rr
-		dim(A)
-
-		####
-
-
-		K_rr <- A.mat(geno_imp_sub)
-		colnames(K_rr) <-rownames(geno_imp_sub)
-		rownames(K_rr) <- rownames(geno_imp_sub)
-		A <- K_rr
-		dim(A)
-
-		#A_Sub <- A[1:500,1:500]
-
-		#DT_Pheno <- Pheno_DT[which(rownames(Pheno_DT) %in% rownames(A_Sub)),]
-		A_Sub <- A+diag(nrow(A))
-
-		DT_Sub <- DT[which(DT[,"strain"] %in% rownames(A_Sub)),]
-
-		E <- diag(length(unique(DT_Sub$environ)))
-		rownames(E) <- colnames(E) <- unique(DT_Sub$environ)
-		dim(E)
-
-		### Same set of strains in each of the environments 
-		# 
-		# rmStrains <- names(which(table(DT_Sub[,"strain"]) <45))
-		# DT_Sub1 <- DT_Sub[-which(DT_Sub[,"strain"] %in% rmStrains),]
-		# 
-		# A.Tot <- A_Sub[-which(rownames(A_Sub) %in% rmStrains),-which(rownames(A_Sub) %in% rmStrains)]
-		# dim(A.Tot) 
-
-		 EFactors <- levels(factor(DT_Sub$environ)) 
-		 EFactors2019 <- EFactors[ grep("2019",levels(factor(DT_Sub$environ)))]
-		 EFactors2020 <- EFactors[ grep("2020",levels(factor(DT_Sub$environ)))] 
-
-		 E2019Indx <-  grep("2019",levels(factor(DT_Sub$environ)))
-		 E2020Indx <-  grep("2020",levels(factor(DT_Sub$environ))) 
-		  
-		 Efactors_Sub1 <- c(EFactors2019,EFactors2020)
-		 Sub1Indx <- which(as.character(DT_Sub$environ) %in% Efactors_Sub1)
-		 #Sub1Indx <- which(as.character(DT_Sub$environ) %in% EFactors2020)
-
-
-		### NUST - GxE 
-
-		DT_Sub1 <- DT_Sub[Sub1Indx,]
-		A_Sub_FiltIndx <- which(rownames(A_Sub) %in% as.character(DT_Sub1[,"strain"]))
-		A.Tot <- A_Sub[A_Sub_FiltIndx,A_Sub_FiltIndx]
-
-		fitCSDG1 <- mmer(Yield_blup~factor(environ)-1,
-						random=~vsr((strain),Gu=A.Tot) +vsr(dsr(factor(environ)),(strain),Gu=A.Tot),
-						rcov=~units,tolParInv=1e-03,
-						data=DT_Sub1,verbose=TRUE) 
-
-		summary(fitCSDG) 
-
-
-  
-		  
-		m2 <- model.matrix(~factor(environ)-1 ,data=yNA_DF)
-		m_beta <- m2 %*% as.numeric(fitCSDG$Beta[,3]) 
-		length(m_beta)
-
-		m_env_strain <- do.call(cbind,lapply(fitCSDG$U,function(x) x$Yield_blup))
-		dim(m_env_strain)
-		envStrain_blup <-c(m_env_strain[,2:4])                              
-				
-
-		m1 <- model.matrix(~factor(strain)-1,data=yNA_DF)
-
-		YldBlp <- as.matrix(fitCSDG$U$`u:strain`$Yield_blup)
-
-		YldBlp_Strain <- m1%*% YldB
-		Pred <- m_beta+YldBlp_Strain[,1]
-		
-		cor(Pred,DT_Sub1[,"Yield_blup"])
-### 
-		summary(fitCSDG1)
-
-		 
-		m2 <- model.matrix(~factor(environ)-1 ,data=DT_Sub1)
-		m_beta <- m2 %*% as.numeric(fitCSDG1$Beta[,3]) 
-		length(m_beta)
-
-		m_env_strain <- do.call(cbind,lapply(fitCSDG1$U,function(x) x$Yield_blup))
-		dim(m_env_strain)
-		envStrain_blup <-c(m_env_strain[,2:4])                              
-				
-
-		m1 <- model.matrix(~factor(strain)-1,data=DT_Sub1)
-
-		YldBlp <- as.matrix(fitCSDG1$U$`u:strain`$Yield_blup)
-
-		YldBlp_Strain <- m1%*% YldBlp
-		Pred <- m_beta+YldBlp_Strain[,1]
-		length(Pred)
-		cor(Pred,DT_Sub1[,"Yield_blup"])
-
+	return(outList)
 }
-
-#### d) Model with unstructured Var-Covar
-
-   if(GPModelVarCor == "Unstructured (US)"){
-	
-  	 fitUS <- mmer(YieldBuA~factor(environ)-1,
-					random=~vsr(usr(factor(environ)),strain,Gu=A.Tot),
-					rcov=~units,tolParInv=10,
-					data=yNA_DF,verbose=TRUE) 
-	 summary(fitUS) 
-  
-	 envNames <- levels(factor(yNA_DF$environ))
-	 print(envNames)
-	 print(names(fitUS$U))
-
-	#env1Ind <- c(1,3,6)
-	 EnvSplit <- strsplit(names(fitUS$U),":")
-	 env1Ind <- which(unlist(lapply(EnvSplit,length))==2)
-
-	 U_envStrain <- list()
-	 PredUS <- list()
-		for(i in 1:length(envNames)){
-		   envInd <-  grep(envNames[i],names(fitUS$U))
-		   envIndNames <-  grep(envNames[i],names(fitUS$U),value=TRUE)
-		   strainSub <- yNA_DF[which(factor(yNA_DF$environ) %in% envNames[i]),"strain"]
-		   strSubInd <- which(names(fitUS$U[[env1Ind[i]]]$Yield_blup) %in% strainSub)
-		   U_envStrain[[i]] <-  as.numeric(fitUS$U[[env1Ind[i]]]$Yield_blup)[strSubInd]
-		   
-		   for(j  in 2:length(envInd)){ 
-			 indJ <- envInd[j]
-			 b <- cbind(names(fitUS$U[[indJ]]$Yield_blup),fitUS$U[[indJ]]$Yield_blup)
-			 colnames(b) <- c("strain","Yield_blup")
-			 b_sub <- b[which(b[,"strain"] %in% strainSub),]
-			 b_group <- as_tibble(b_sub) %>% group_by(strain)
-			 YldBlup_group <- b_group %>% summarise(Yield_blup = sum(as.numeric(Yield_blup)))
-			 U_envStrain[[i]] <- U_envStrain[[i]] +YldBlup_group[,2]
-			
-		   }
-		  # names(U_envStrain[[i]][[1]]) <- unlist(YldBlup_group[,1])
-		   
-		   PredUS[[i]] <- c(U_envStrain[[i]][[1]] + fitUS$Beta[i,3])
-		   names(PredUS[[i]]) <-  paste(envNames[i],unlist(YldBlup_group[,1]),sep=":")
-		}
-
-	 PredUS1 <- unlist(PredUS)
-	 
-	 PredUS_DTInd <- (which(names(PredUS1) %in% DT_Sub2A$`environ-strain`))
-	 PredUS_DT_Sub2A <- PredUS1[PredUS_DTInd]
-	 PredUS_DT_Sub2A_Sort <- PredUS_DT_Sub2A[match(DT_Sub2A[,"environ-strain"],names(PredUS_DT_Sub2A))]
-	 cor(unlist(PredUS_DT_Sub2A_Sort),DT_Sub2A[,"Yield_blup"]) 
-	 
-	}
-
-	Test_SortedPredictedValues <- sort.int(Test_PredictedValues[,1],decreasing=TRUE,index.return=TRUE) 
-	Test_StrainID <- rownames(TestData_Table_Num_Filt)	
-	
-### Upper bound of Reliability
-
-   # trainGeno_Imp2 <- apply(trainGeno_Imp,2,function(x) x+1)  
-   
-    cleanData <- cleanREP(trainPheno,trainGeno_Imp)
-    M <-  cleanData[[2]]
-    M.Pdt <- t(M)%*% solve(M %*% t(M) + diag(nrow(M))) %*% M
-      
-    getU <- function(M.Pdt,v){
-	   v.hat <- M.Pdt %*% v
-	   U <- (t(v.hat)%*% v.hat)/ (t(v) %*% v)
-	   return(U)
-    }
-    U <- apply(TestGenoTable,1,function(x) getU(M.Pdt,x)) 
-
-### Sort Output
-	
-	Test_SortedIndices <- Test_SortedPredictedValues[[2]]
-	Sorted_Test_StrainID <- Test_StrainID[Test_SortedIndices]
-	U_Sorted <- U[(Test_SortedIndices)]
-	
-	Test_SortedPredValuesTab <- apply(Test_PredictedValues[Test_SortedIndices,],2,function(x) round(x,digits=2))
-	
-### Output DF	
-	outputDF <- cbind.data.frame(Sorted_Test_StrainID ,Test_SortedPredValuesTab,round(U_Sorted,digits=5))
-	colnames(outputDF) <- c("LineID",colnames(Test_SortedPredValuesTab),"Upper Bound of Reliability")
-	
-	
-   return(outputDF)
-	
- }
-
-
-
-#### 
-
-
-
-getRankedPredictedValuesME_BGGE <- function(Data_Table_Num_Filt_List,nTraits,trait,GPModelVarCor,optTS=NULL){ 
-   
-	 TrainData_Table_Num_Filt <- Data_Table_Num_Filt_List[[1]]
-	 TestData_Table_Num_Filt <- Data_Table_Num_Filt_List[[2]]
-	 			 
-	 TestGenoTable <- apply(TestData_Table_Num_Filt[,-1],2,as.numeric)
-	 rownames(TestGenoTable) <- TestData_Table_Num_Filt[,1]
-	 
-	 set.seed(125)
-	 strainID <- as.character(TrainData_Table_Num_Filt[,1])
-	 
-	 initCol <- grep("ss",colnames(TrainData_Table_Num_Filt))[1]
-	 
-	 # trainSetID <- as.character(as.vector( strainID[sample(c(1:length(strainID)),500)]))
-	 # optTS <- cbind(trainSetID,c(1:500))
-	 
-	 trainSetID <- as.character(as.vector(strainID))
-	 optTS <- cbind(trainSetID,c(1:length(trainSetID)))
-	 
-	 initCol <- grep("ss",colnames(TrainData_Table_Num_Filt))[1]
-	 finalCol <- grep("ss",colnames(TrainData_Table_Num_Filt))[length(grep("ss",colnames(TrainData_Table_Num_Filt)))]
-	 
-	
-	 if(is.null(optTS)){
-	
-		 trainPheno0 <- TrainData_Table_Num_Filt[,c(trait,"environ")]
-		 geno_012 <- apply(TrainData_Table_Num_Filt[,c(initCol:finalCol)],2,as.numeric)
-		 trainGeno <- apply(geno_012,2,function(x) x-1)
-		 #Geno <- rownames(TrainData_Table_Num_Filt)
-		 Geno <- as.character(TrainData_Table_Num_Filt[,1])
-	 }
-	 
-	 if(!is.null(optTS)){
-	     
-	     strainID <- as.character(TrainData_Table_Num_Filt[,1])
-		 trainSetID <- as.character(as.vector(optTS[,1]))
-	     trainIndices <- which(strainID %in% trainSetID)
-		 trainPheno0 <- TrainData_Table_Num_Filt[trainIndices,c(trait,"environ")]
-		 geno_012 <- apply(TrainData_Table_Num_Filt[trainIndices,c(initCol:finalCol)],2,as.numeric)
-		 trainGeno <- apply(geno_012,2,function(x) x-1)
-		 Geno <- as.character(TrainData_Table_Num_Filt[trainIndices,1])
-	 }
-	  
-## Prepare Data Table for GP 
-	 # Data <- cbind.data.frame(Geno,trainPheno)
-	 # colnames(Data) <- c("Geno","Pheno")
-	 # Geno <- "Geno"
-	 # Pheno <- "Pheno"
-	
-
-#### Impute trainGeno and train using mixed.solve
-	
-	# if(anyNA(trainGeno)){	 
-		# trainGeno_Imp <- snpQC(trainGeno,impute=TRUE,remove=FALSE)
-	# }else{trainGeno_Imp <- trainGeno}
-	
-	
-### Check if the markers are missing in > 99% of the lines 
-	 
-	  allNAMarkers <- apply(trainGeno,2,function(x) if(length(which(is.na(x)))==nrow(trainGeno)){1}else{0})
-     
-	  allNAMarkerIndices <- which(allNAMarkers!=0)
-	  
-	  if(length(allNAMarkerIndices)>=1){
-		 trainGeno0 <- trainGeno[,-allNAMarkerIndices]
-	  }else{ trainGeno0 <- trainGeno}
-	 	 
-	 
-	 if(anyNA(trainGeno0)){	 
-		trainGeno_Imp0 <- snpQC(trainGeno0,impute=TRUE,remove=FALSE)
-	 }else{trainGeno_Imp0 <- trainGeno0}
-	 
-	 
-	  if(anyNA(TestGenoTable)){ 
-	    testGeno_Imp0 <- snpQC(TestGenoTable,impute=TRUE,remove=FALSE)
-		testGeno_Imp <- apply(testGeno_Imp0,2,function(x) as.numeric(x-1))
-		
-		testNA <- apply(testGeno_Imp,2,function(x) length(which(is.na(x))))
-		testNAIndices <-(which(unlist(testNA) !=0))
-		if(length(testNAIndices)<1){
-		   testNAIndices <- NULL
-		}
-	 }else{testGeno_Imp <- apply(TestGenoTable,2,function(x) as.numeric(x-1)) 
-	    testNAIndices <- NULL
-	 }
-	 
-	
-
- ### Remove lines with missing pheno	 
-	  
-	if(anyNA(trainPheno0)){
-	   ph_NA_Indices_Tab <- apply(trainPheno0,2,function(x) which(is.na(x)))
-	   ph_NA_Indices <- unique(c(unlist(ph_NA_Indices_Tab)))
-	   trainPheno<- trainPheno0[-ph_NA_Indices,]
-	   trainGeno_Imp <- trainGeno_Imp0[-ph_NA_Indices,]
-	   Geno <- as.character(TrainData_Table_Num_Filt[-ph_NA_Indices,1])
-	}
-	if(!anyNA(trainPheno0)){
-	  
-	   trainPheno <- trainPheno0
-	   trainGeno_Imp <- trainGeno_Imp0
-	   Geno <- as.character(TrainData_Table_Num_Filt[,1])
-	}
-	 
-####### Set the same set of markers for both train and test sets with the same order 
-     ##Check with sorted markers and check with test set 
-	  trainssIDs <- colnames(trainGeno_Imp)
-	  testssIDs <- colnames(testGeno_Imp) 
-	  testGeno_Imp_Ord <- testGeno_Imp[, match(trainssIDs,testssIDs)]
-	  testGeno_Imp <- testGeno_Imp_Ord
-
-## Kinship Matrix 
-    # rownames(trainGeno_Imp) <- Geno
-	 #rownames(trainPheno) <- Geno
-	 A <- A.mat(trainGeno_Imp)	
-	 colnames(A) <- Geno
-	 rownames(A) <- Geno
-
-	 Y <- trainPheno
-	 X <- rbind(trainGeno_Imp,TestGenoTable)
-	 rownames(X) <- c(Geno,rownames(TestGenoTable))
-	 #rownames(X) <- c(rownames(trainGeno_Imp),rownames(TestGenoTable))
-	 n <- nrow(X)
-	 p <- ncol(X)
-	 
-	 A.Tot <- A.mat(X)	
-	 colnames(A.Tot) <- rownames(X)
-	 rownames(A.Tot) <- rownames(X)
-	 
-	 predEnviron <- PredEnviron
-	 nTst <- nrow(TestGenoTable)
-	 Ytst <- as.data.frame(matrix(rep(NA,nTst*ncol(Y)),nrow=nTst,ncol=ncol(Y)))
-	 colnames(Ytst) <- colnames(Y)
-	 Ytst$environ <- as.factor(rep(predEnviron,nTst))
-	 yNA <- rbind.data.frame(Y,Ytst)
-	 yNA_DF <- as.data.frame(yNA)
-	 
-	 #yNA_DF$id <- as.factor(rownames(X))
-	 #yNA_DF$id <- as.factor(paste(c(Geno,rownames(TestGenoTable)),"_",yNA_DF[,1],sep=""))
-	 yNA_DF$strain <- as.factor(c(Geno,rownames(TestGenoTable)))
-     yNA_DF$environ <- as.factor(yNA_DF$environ)
-	 
-	 nTrt <- length(trait)
-	 yNA_DF[,c(1:nTrt)] <- apply(yNA_DF[,c(1:nTrt)],2,as.numeric) 
-	 
-	 # tst <- c((length(trainSetID)+1):nrow(X))
-	 # if(GPModelMT != "GBLUP (SOMMER)"){ 
-	  # Test_PredictedValues <- fm3$ETAHat[tst,]
-	 # }
-	 # if(GPModelMT == "GBLUP (SOMMER)"){  
-	  # UMat <- do.call(cbind,lapply(fm3$U$`u:id`,function(x) x))
-	  # Test_PredictedValues <- c()
-	  # for(nT in 1:length(trait)){
-	    # Test_PredictedValues <- cbind(Test_PredictedValues,(UMat[,nT]+fm3$Beta[nT,3])[tst])
-	  # }
-	 # }
-	 
-	 
-#### 
-### a) Model with Main Effect
-
-   if(GPModelVarCor == "Main Effect"){
-
-       fitMain1 <- mmer(YieldBuA~factor(environ)-1,
-                random=~vsr(strain,Gu=A.Tot),
-                rcov=~units,
-                data=yNA_DF,verbose=FALSE)
-       summary(fitMain1)
-
-	   m <- model.matrix(~factor(environ)-1 ,data=yNA_DF)
-	   m1 <- model.matrix(~factor(strain)-1 ,data=yNA_DF)
-	   m_beta <- m %*% as.numeric(fitMain1$Beta[,3]) 
-	   PredMain1 <- m_beta + (m1%*% fitMain1$U$`u:strain`$YieldBuA)
-
-	   #cor(PredMain1,yNA_DF[,"Yield_blup"]) 
-
-      # plot(yNA_DF[,"Yield_blup"],PredMain,xlab="Observed",ylab="Predicted")
-
-    }
-
-### b) Model with Compound Symmetry Var-CoVar Structure 
-  
-   if(GPModelVarCor == "Homogeneous Variance (CS)"){
-#E <- diag(length(unique(yNA_DF$environ)))
-
-		E <- diag(length(levels(factor(yNA_DF$environ))))
-		rownames(E) <- colnames(E) <- levels(factor(yNA_DF$environ))
-
-		EA <- kronecker(E,A.Tot, make.dimnames = TRUE)
-		yNA_DF$environ <- as.factor(yNA_DF$environ)
-		yNA_DF$strain <- as.factor(yNA_DF$strain)
-
-		fitCS <- mmer(Yield_blup~factor(environ)-1,
-					  random= ~ vsr(strain, Gu=A.Tot) + vsr(factor(environ):strain, Gu=EA),
-					  rcov= ~ units,tolPar=1e-03,tolParInv=10,
-					  data=yNA_DF, verbose = TRUE)
-					  
-
-		summary(fitCS)
-
-#####
-
-		 m <- model.matrix(~ factor(environ)-1 ,data=yNA_DF)
-		 m_beta <- m %*% as.numeric(fitCS$Beta[,3]) 
-
-		 envNames <- levels(factor(yNA_DF$environ))
-		 print(envNames)
-		 strainSub <- lapply(envNames,function(x) yNA_DF[which((yNA_DF$environ) %in% x),"strain"])
-		 strainEnv <- lapply(c(1:length(envNames)), function(x) paste(envNames[x],strainSub[[x]],sep=":"))
-		 strainEnv_Unq <- lapply(strainEnv,unique)
-		 
-		 strSubInd <- lapply(strainEnv_Unq,function(x) (lapply(x, function(y) grep(y,names(fitCS$U$`u:environ:strain`$Yield_blup)))))
-		 length(unlist(strSubInd))
-		 unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))]
-
-		 DT_Sub2 <- cbind.data.frame(yNA_DF,paste(yNA_DF$environ,yNA_DF$strain,sep=":"))
-		 colnames(DT_Sub2)[ncol(DT_Sub2)] <- "environ-strain"
-		 DT_Sub2A <- DT_Sub2[-which(duplicated(DT_Sub2$`environ-strain`)),]
-		 dim(DT_Sub2A)
-		 
-		 length(which(names(PredCS) %in% DT_Sub2A$`environ-strain`))
-		 
-		 strEnvSubInd <- lapply(envNames, function(y) grep(y,names(fitCS$U$`u:environ:strain`$Yield_blup)))
-		 
-		 rmStrain <- setdiff(unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))],unlist(strainEnv_Unq))
-		 # [1] "Wanatah_IN-2020:A14019141"     "Williamston_MI-2020:A14019141"
-		 
-		 strainEnv_out <- unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))]
-		 strainEnv_unq_out <-  strainEnv_out[-which(unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))] %in% rmStrain)]
-
-		 which(unique(names(fitCS$U$`u:environ:strain`$Yield_blup))[unique(unlist(strSubInd))] %in% rmStrain)
-
-		 strainEnv_Unq_rm <-  strainEnv_Unq[which(unlist(strainEnv_Unq) %in% rmStrain)]
-		 if(length(strainEnv_Unq_rm) ==0){ 
-		 
-				strainEnv_Unq_rm <- strainEnv_Unq
-		 }
-
-		 strSubInd <- lapply(strainEnv_unq_out,function(x) (lapply(x, function(y) grep(y,names(fitCS$U$`u:environ:strain`$Yield_blup)))))
-		 length(unlist(strSubInd))
-		 strSub<- lapply(strainEnv_unq_out,function(x) (lapply(x, function(y) grep(y,names(fitCS$U$`u:environ:strain`$Yield_blup),value=TRUE))))
-		 
-		 PredCS <- unlist(lapply(c(1:length(envNames)),function(x) as.numeric(fitCS$Beta[x,3]) + fitCS$U$`u:environ:strain`$Yield_blup[strEnvSubInd[[x]]]))
-
-# strSubInd <- lapply(strainEnv_unq_out,function(y) grep(y,names(PredCS)))
-
-		 
-		 PredCS_DTInd <- (which(names(PredCS) %in% DT_Sub2A$`environ-strain`))
-		 PredCS_DT_Sub2A <- PredCS[PredCS_DTInd]
-
-		 PredCS_DT_Sub2A_Sort <- PredCS_DT_Sub2A[match(DT_Sub2A[,"environ-strain"],names(PredCS_DT_Sub2A))]
-	     cor(PredCS_DT_Sub2A_Sort,DT_Sub2A[,"Yield_blup"])
-# 0.9312556
-          plot(PredCS,yNA_DF[,"Yield_blup"])
- }
- 
-#### c) Model with CS+DG (Heterogeneous Var-Covar 
- 
-   if(GPModelVarCor == "Heterogeneous Variance (CS+DG)"){
-
-
-		fitCSDG <- mmer(YieldBuA~environ-1,
-                random=~vsr(strain,Gu=A.Tot) +vsr(dsr(as.factor(environ)),strain,Gu=A.Tot),
-                rcov=~units,tolPar=1e-03,tolParInv=1e-09,
-                data=yNA_DF,verbose=TRUE) 
-				
-
-		
-				
-# Error in mmer(Yield_blup ~ environ - 1, random = ~vsr(strain, Gu = A.Tot) +  :
-# Cube::init(): requested size is too large; suggest to enable ARMA_64BIT_WORD
-# In addition: Warning message:
-# fixed-effect model matrix is rank deficient so dropping 1262 columns / coefficients
-
-
-# Error: Mat::init(): requested size is too large; suggest to enable
-# | ARMA_64BIT_WORD or compiling usin C++11
-# To enable ARMA_64BIT_WORD in RcppArmadillo on a locally installed version or RcppArmadillo we did
-
-# wget https://cran.r-project.org/src/contrib/RcppArmadillo_0.11.4.0.1.tar.gz
-# tar -xvzf RcppArmadillo_0.9.100.5.0.tar.gz
-# vi RcppArmadillo/src/Makefile.in
-# Add the line PKG_CPPFLAGS = -DARMA_64BIT_WORD=1 after the first line of the file. Then sta
-# install.packages("RcppArmadillo", repos=NULL)
-
-
-
-		geno_imp <- markov(apply(geno_num5[,-1],2,as.numeric))
-		rownames(geno_imp) <- geno_num5[,"strain"]
-		dim(geno_imp)
-		env_geno_sub_indices <- which(rownames(geno_imp) %in% unique(DT[,"strain"]))
-		geno_imp_sub <- geno_imp[env_geno_sub_indices,]
-
-		dim(geno_imp_sub)
-
-		Pheno_DT <- as.matrix(DT_Sub1[,"Yield_blup"]) 
-		rownames(Pheno_DT) <- DT_Sub1[,"strain"] 
-
-		genoQC1 <- cleanREPV2(Pheno_DT,geno_imp_sub)
-
-		#### 
-
-		K_rr <- A.mat(genoQC1[[2]])
-		colnames(K_rr) <-rownames(genoQC1[[2]])
-		rownames(K_rr) <- rownames(genoQC1[[2]])
-		A <- K_rr
-		dim(A)
-
-		####
-
-
-		K_rr <- A.mat(geno_imp_sub)
-		colnames(K_rr) <-rownames(geno_imp_sub)
-		rownames(K_rr) <- rownames(geno_imp_sub)
-		A <- K_rr
-		dim(A)
-
-		#A_Sub <- A[1:500,1:500]
-
-		#DT_Pheno <- Pheno_DT[which(rownames(Pheno_DT) %in% rownames(A_Sub)),]
-		A_Sub <- A+diag(nrow(A))
-
-		DT_Sub <- DT[which(DT[,"strain"] %in% rownames(A_Sub)),]
-
-		E <- diag(length(unique(DT_Sub$environ)))
-		rownames(E) <- colnames(E) <- unique(DT_Sub$environ)
-		dim(E)
-
-		### Same set of strains in each of the environments 
-		# 
-		# rmStrains <- names(which(table(DT_Sub[,"strain"]) <45))
-		# DT_Sub1 <- DT_Sub[-which(DT_Sub[,"strain"] %in% rmStrains),]
-		# 
-		# A.Tot <- A_Sub[-which(rownames(A_Sub) %in% rmStrains),-which(rownames(A_Sub) %in% rmStrains)]
-		# dim(A.Tot) 
-
-		 EFactors <- levels(factor(DT_Sub$environ)) 
-		 EFactors2019 <- EFactors[ grep("2019",levels(factor(DT_Sub$environ)))]
-		 EFactors2020 <- EFactors[ grep("2020",levels(factor(DT_Sub$environ)))] 
-
-		 E2019Indx <-  grep("2019",levels(factor(DT_Sub$environ)))
-		 E2020Indx <-  grep("2020",levels(factor(DT_Sub$environ))) 
-		  
-		 Efactors_Sub1 <- c(EFactors2019,EFactors2020)
-		 Sub1Indx <- which(as.character(DT_Sub$environ) %in% Efactors_Sub1)
-		 #Sub1Indx <- which(as.character(DT_Sub$environ) %in% EFactors2020)
-
-
-		### NUST - GxE 
-
-		DT_Sub1 <- DT_Sub[Sub1Indx,]
-		A_Sub_FiltIndx <- which(rownames(A_Sub) %in% as.character(DT_Sub1[,"strain"]))
-		A.Tot <- A_Sub[A_Sub_FiltIndx,A_Sub_FiltIndx]
-
-		fitCSDG1 <- mmer(Yield_blup~factor(environ)-1,
-						random=~vsr((strain),Gu=A.Tot) +vsr(dsr(factor(environ)),(strain),Gu=A.Tot),
-						rcov=~units,tolParInv=1e-03,
-						data=DT_Sub1,verbose=TRUE) 
-
-		summary(fitCSDG) 
-
-
-  
-		  
-		m2 <- model.matrix(~factor(environ)-1 ,data=yNA_DF)
-		m_beta <- m2 %*% as.numeric(fitCSDG$Beta[,3]) 
-		length(m_beta)
-
-		m_env_strain <- do.call(cbind,lapply(fitCSDG$U,function(x) x$Yield_blup))
-		dim(m_env_strain)
-		envStrain_blup <-c(m_env_strain[,2:4])                              
-				
-
-		m1 <- model.matrix(~factor(strain)-1,data=yNA_DF)
-
-		YldBlp <- as.matrix(fitCSDG$U$`u:strain`$Yield_blup)
-
-		YldBlp_Strain <- m1%*% YldB
-		Pred <- m_beta+YldBlp_Strain[,1]
-		
-		cor(Pred,DT_Sub1[,"Yield_blup"])
-### 
-		summary(fitCSDG1)
-
-		 
-		m2 <- model.matrix(~factor(environ)-1 ,data=DT_Sub1)
-		m_beta <- m2 %*% as.numeric(fitCSDG1$Beta[,3]) 
-		length(m_beta)
-
-		m_env_strain <- do.call(cbind,lapply(fitCSDG1$U,function(x) x$Yield_blup))
-		dim(m_env_strain)
-		envStrain_blup <-c(m_env_strain[,2:4])                              
-				
-
-		m1 <- model.matrix(~factor(strain)-1,data=DT_Sub1)
-
-		YldBlp <- as.matrix(fitCSDG1$U$`u:strain`$Yield_blup)
-
-		YldBlp_Strain <- m1%*% YldBlp
-		Pred <- m_beta+YldBlp_Strain[,1]
-		length(Pred)
-		cor(Pred,DT_Sub1[,"Yield_blup"])
-
-}
-
-#### d) Model with unstructured Var-Covar
-
-   if(GPModelVarCor == "Unstructured (US)"){
-	
-  	 fitUS <- mmer(YieldBuA~factor(environ)-1,
-					random=~vsr(usr(factor(environ)),strain,Gu=A.Tot),
-					rcov=~units,tolParInv=10,
-					data=yNA_DF,verbose=TRUE) 
-	 summary(fitUS) 
-  
-	 envNames <- levels(factor(yNA_DF$environ))
-	 print(envNames)
-	 print(names(fitUS$U))
-
-	#env1Ind <- c(1,3,6)
-	 EnvSplit <- strsplit(names(fitUS$U),":")
-	 env1Ind <- which(unlist(lapply(EnvSplit,length))==2)
-
-	 U_envStrain <- list()
-	 PredUS <- list()
-		for(i in 1:length(envNames)){
-		   envInd <-  grep(envNames[i],names(fitUS$U))
-		   envIndNames <-  grep(envNames[i],names(fitUS$U),value=TRUE)
-		   strainSub <- yNA_DF[which(factor(yNA_DF$environ) %in% envNames[i]),"strain"]
-		   strSubInd <- which(names(fitUS$U[[env1Ind[i]]]$Yield_blup) %in% strainSub)
-		   U_envStrain[[i]] <-  as.numeric(fitUS$U[[env1Ind[i]]]$Yield_blup)[strSubInd]
-		   
-		   for(j  in 2:length(envInd)){ 
-			 indJ <- envInd[j]
-			 b <- cbind(names(fitUS$U[[indJ]]$Yield_blup),fitUS$U[[indJ]]$Yield_blup)
-			 colnames(b) <- c("strain","Yield_blup")
-			 b_sub <- b[which(b[,"strain"] %in% strainSub),]
-			 b_group <- as_tibble(b_sub) %>% group_by(strain)
-			 YldBlup_group <- b_group %>% summarise(Yield_blup = sum(as.numeric(Yield_blup)))
-			 U_envStrain[[i]] <- U_envStrain[[i]] +YldBlup_group[,2]
-			
-		   }
-		  # names(U_envStrain[[i]][[1]]) <- unlist(YldBlup_group[,1])
-		   
-		   PredUS[[i]] <- c(U_envStrain[[i]][[1]] + fitUS$Beta[i,3])
-		   names(PredUS[[i]]) <-  paste(envNames[i],unlist(YldBlup_group[,1]),sep=":")
-		}
-
-	 PredUS1 <- unlist(PredUS)
-	 
-	 PredUS_DTInd <- (which(names(PredUS1) %in% DT_Sub2A$`environ-strain`))
-	 PredUS_DT_Sub2A <- PredUS1[PredUS_DTInd]
-	 PredUS_DT_Sub2A_Sort <- PredUS_DT_Sub2A[match(DT_Sub2A[,"environ-strain"],names(PredUS_DT_Sub2A))]
-	 cor(unlist(PredUS_DT_Sub2A_Sort),DT_Sub2A[,"Yield_blup"]) 
-	 
-	}
-
-	Test_SortedPredictedValues <- sort.int(Test_PredictedValues[,1],decreasing=TRUE,index.return=TRUE) 
-	Test_StrainID <- rownames(TestData_Table_Num_Filt)	
-	
-### Upper bound of Reliability
-
-   # trainGeno_Imp2 <- apply(trainGeno_Imp,2,function(x) x+1)  
-   
-    cleanData <- cleanREP(trainPheno,trainGeno_Imp)
-    M <-  cleanData[[2]]
-    M.Pdt <- t(M)%*% solve(M %*% t(M) + diag(nrow(M))) %*% M
-      
-    getU <- function(M.Pdt,v){
-	   v.hat <- M.Pdt %*% v
-	   U <- (t(v.hat)%*% v.hat)/ (t(v) %*% v)
-	   return(U)
-    }
-    U <- apply(TestGenoTable,1,function(x) getU(M.Pdt,x)) 
-
-### Sort Output
-	
-	Test_SortedIndices <- Test_SortedPredictedValues[[2]]
-	Sorted_Test_StrainID <- Test_StrainID[Test_SortedIndices]
-	U_Sorted <- U[(Test_SortedIndices)]
-	
-	Test_SortedPredValuesTab <- apply(Test_PredictedValues[Test_SortedIndices,],2,function(x) round(x,digits=2))
-	
-### Output DF	
-	outputDF <- cbind.data.frame(Sorted_Test_StrainID ,Test_SortedPredValuesTab,round(U_Sorted,digits=5))
-	colnames(outputDF) <- c("LineID",colnames(Test_SortedPredValuesTab),"Upper Bound of Reliability")
-	
-	
-   return(outputDF)
-	
- }
 
 ####
 
-stdizePhVarNames <- function(PhenoME,IDColsME,StrainME,EnvVarME){ 
-  
-      cNamesPhME <- colnames(PhenoME)
-	  
-	 ## If the selected env var is not "Env" , change any Env into EnvSplName  
-	  if(EnvVarME != "Env"){ 
-		   preEnvInd <- which(cNamesPhME %in% "Env")
-		   if(length(preEnvInd) >0) {cNamesPhME[preEnvInd] <- "EnvSplName" }
-		   
-		   idPreEnvInd <- which(IDColsME %in% "Env")
-		   IDColsME[idPreEnvInd] <- "EnvSplName"
-	  }
-	  
-	  ### Reset EnvVar to a standardized "Env" and strainvarME to "Strain
-	   cNamesPhME[which(cNamesPhME %in% StrainME)] <- "Strain" 
-       cNamesPhME[which(cNamesPhME %in% EnvVarME)] <- "Env" 
-	   colnames(PhenoME) <- cNamesPhME 
-	  
-	  
-	   IDColsME[which(IDColsME %in% StrainME)] <- "Strain"
-	   IDColsME[which(IDColsME %in% EnvVarME)] <- "Env"
-     
-	 return(list(PhenoME,IDColsME))
-  }
 
-####
+
+### PC Analysis helper ###
+# genoDF: rows = markers; cols 1:5 = SNPID/Chrom/Position/REF/ALT; cols 6+ = sample IDs
+# nPCs: number of principal components to compute (default 2)
+# Returns: list(pcDF = data.frame with Strain + PC columns, d = singular values)
+
+getGenoPC <- function(genoDF, nPCs = 2){
+
+	# Extract genotype matrix (rows=markers, cols=samples)
+	genoMat <- genoDF[, -c(1:5)]
+
+	# Convert to numeric
+	genoNum <- apply(genoMat, 2, as.numeric)  # rows=markers, cols=samples
+
+	# Transpose so rows=samples, cols=markers
+	ZZ <- t(genoNum)
+	strainIDs <- colnames(genoMat)
+
+	# Center markers; replace any residual NAs with 0
+	ZZ_centered <- scale(ZZ, center = TRUE, scale = FALSE)
+	ZZ_centered[is.na(ZZ_centered)] <- 0
+
+	# Cap nPCs to matrix dimensions
+	nPCs <- min(nPCs, nrow(ZZ_centered) - 1, ncol(ZZ_centered) - 1)
+
+	# SVD via RSpectra
+	pc <- RSpectra::svds(ZZ_centered, k = nPCs)
+
+	# Build PC data frame
+	pcDF <- as.data.frame(pc$u)
+	colnames(pcDF) <- paste0("PC", seq_len(nPCs))
+	pcDF$Strain <- strainIDs
+	pcDF <- pcDF[, c("Strain", paste0("PC", seq_len(nPCs)))]
+
+	return(list(pcDF = pcDF, d = pc$d))
+}
+
+
+
+stdizeCVCovarNames <- function(IDColsME,StrainME,EnvVarME,varEnv_MECV,fix_MECV,factVar_MECV){
+
+	IDColsME[which(IDColsME %in% StrainME)] <- "Strain"
+
+	if(!is.null(EnvVarME)){ ## FIX bug8: wrap both env conditionals in null-guard
+
+		if(varEnv_MECV == EnvVarME){
+			IDColsME[which(IDColsME %in% varEnv_MECV)] <- "Env"
+			varEnv_MECV_Mod <- "Env"
+		}else{ varEnv_MECV_Mod <- varEnv_MECV}
+
+		if(fix_MECV == EnvVarME){
+			IDColsME[which(IDColsME %in% EnvVarME)] <- "Env" ## FIX bug7: use EnvVarME as search key (fix_MECV==EnvVarME here, and prior block may have renamed it)
+			fix_MECV_Mod <- "Env"
+		}else{fix_MECV_Mod <- fix_MECV}
+
+		if(factVar_MECV == EnvVarME){
+			IDColsME[which(IDColsME %in% EnvVarME)] <- "Env" ## FIX bug7: use EnvVarME as search key (fix_MECV==EnvVarME here, and prior block may have renamed it)
+			factVar_MECV_Mod <- "Env"
+		}else{factVar_MECV_Mod <- factVar_MECV}
+
+	} ## end if(!is.null(EnvVarME)) FIX bug8
+
+	return(list(varEnv_MECV_Mod,fix_MECV_Mod,factVar_MECV_Mod,IDColsME)) ## FIX bug6: return IDColsME as third element
+
+}
+	   
+
+
+stdizeGPCovarNames <- function(IDColsME,StrainME,EnvVarME,varEnv_MEGP,fixMEGP,mskFactrGP){
+
+	IDColsME[which(IDColsME %in% StrainME)] <- "Strain"
+
+	if(!is.null(EnvVarME)){ ## FIX bug8b: wrap both env conditionals in null-guard
+
+		if(varEnv_MEGP == EnvVarME){
+			IDColsME[which(IDColsME %in% varEnv_MEGP)] <- "Env"
+			varEnv_MEGP_Mod <- "Env"
+		}else{varEnv_MEGP_Mod <- varEnv_MEGP}
+
+		if(fixMEGP == EnvVarME){
+			IDColsME[which(IDColsME %in% EnvVarME)] <- "Env" ## FIX bug7b: use EnvVarME as search key (fixMEGP==EnvVarME here, and prior block may have renamed it)
+			fixMEGP_Mod <- "Env"
+		}else{fixMEGP_Mod <- fixMEGP}
+		
+		if(mskFactrGP == EnvVarME){
+			IDColsME[which(IDColsME %in% EnvVarME)] <- "Env" ## FIX bug7b: use EnvVarME as search key (mskFactrGP==EnvVarME here, and prior block may have renamed it)
+			mskFactrGP_Mod <- "Env"
+		}else{mskFactrGP_Mod <- mskFactrGP}
+		
+
+	} ## end if(!is.null(EnvVarME)) FIX bug8b
+
+	return(list(varEnv_MEGP_Mod,fixMEGP_Mod,mskFactrGP_Mod,IDColsME)) ## FIX bug6b: return IDColsME as third element
+
+}
+		 
+
+###		
+     
 
 
 getPhenoMEData <- function(PhenoME,TraitME,nSelTraits,IDColsME,StrainME){
@@ -3987,7 +3027,7 @@ getMergedDataME <- function(phData,genoImp,TargetIDs){
 	  phData <- Ph_Mat_list[[nTrt]]
 	  
 	  rmID <- which(colnames(genoImp) %in% c("SNPID","Chrom","Position","REF","ALT"))
-	  genoImpDF <- as.data.frame(t(genoImp[,-c(1:5)]))
+	  genoImpDF <- as.data.frame(t(genoImp[,-rmID]))
 	  colnames(genoImpDF) <- paste("ss",as.vector(as.data.frame(genoImp)[,"SNPID"]),sep="-")
 	  
 	  ### Merge Data
@@ -4001,8 +3041,6 @@ getMergedDataME <- function(phData,genoImp,TargetIDs){
 	  rownames(genoDat) <- Data[,1]
 	  is.matrix(genoDat)
 	  
-	  #anyNA(genoDat)
-	  #table(genoDat)
 	  genoDat_List[[nTrt]] <- genoDat
 	  
 	  #### PhenoData
@@ -4032,8 +3070,7 @@ getMergedDataME <- function(phData,genoImp,TargetIDs){
 	  DT_1_Filt <- droplevels(DT_1_Filt)
 	  
 	  DT_1_Filt_List[[nTrt]] <- DT_1_Filt
-	  
-	
+	 	
 	##
 	
 	 if(nTrt ==1){
@@ -4085,11 +3122,11 @@ getPhenoDistbnPlots <- function(DT_1_Filt_List,TraitME,nTrt,EnvVar,outDirPath){
 	trait <- TraitME
 #### Trait BLUPs
   
-	# DT_2B <- DT_1_Filt
-	# envColInd <- which(colnames(DT_2B) %in% EnvVar)
-	# colnames(DT_2B)[envColInd] <- "EnvVar"
+	 DT_2B <- DT_1_Filt
+	 envColInd <- which(colnames(DT_2B) %in% "Env")
+	 colnames(DT_2B)[envColInd] <- "EnvVar"
 	
-	DT_2B <- DT_1_Filt %>% rename(EnvVar=Env)
+	#DT_2B <- DT_1_Filt %>% rename(EnvVar = Env)
 	DT_2B$EnvVar <- as.factor(DT_2B$EnvVar)
 	  
 	print(table(DT_2B$EnvVar))
@@ -4105,13 +3142,13 @@ getPhenoDistbnPlots <- function(DT_1_Filt_List,TraitME,nTrt,EnvVar,outDirPath){
 		labs(x = "Environment", y = gsub("_"," ",trait))+
 		#scale_fill_manual(values = c("North" = "gray","Central"="blue", "South" = "red")) +
 		theme_minimal() +
-		theme(axis.text.x = element_text(size=26,angle = 45, hjust = 1,face="bold",color = "black"),
-			  axis.text.y= element_text(size=26,face="bold",color="black"),
+		theme(axis.text.x = element_text(size=20,angle = 45, hjust = 1,face="bold",color = "black"),
+			  axis.text.y= element_text(size=20,face="bold",color="black"),
 			  panel.grid = element_blank(),
 			  panel.grid.major = element_blank(),
 			  panel.grid.minor = element_blank(),
-			  axis.title.y = element_text(size = 26, face = "bold"),
-			  axis.title.x = element_text(size = 26, face = "bold"),
+			  axis.title.y = element_text(size = 22, face = "bold"),
+			  axis.title.x = element_text(size = 22, face = "bold"),
 			  legend.position = "none",
 			  legend.title = element_blank(), #text(size = 26, face = "bold"),
 			  legend.text = element_blank()) #(size = 26, face = "bold"))
@@ -4146,6 +3183,7 @@ getPhenoDistbnPlots <- function(DT_1_Filt_List,TraitME,nTrt,EnvVar,outDirPath){
   }
 
 
+#####
 
 getEnvData <- function(Coord_Data_Tab,startDate,endDate){
     
@@ -4199,13 +3237,8 @@ getEnvKernel <- function(Env.Data,process=FALSE,Gaussian=FALSE){
 	
 	return(KE)
    }
-	
-# ### Based on four variables
 
-# var2 = c("PRECTOT","T2M","ALLSKY_SFC_SW_DWN","RH2M")
-# EC.Dat = W_matrix(env.data = env.data.Dat,env.id="env", var.id = var2) 
-# KE.Raw <- list(W = env_kernel(env.data = EC.Dat,gaussian=FALSE)[[2]])
-
+###
 
 plotEnvRel <- function(KE,outDirPath){
     #dev.off()
@@ -4461,10 +3494,7 @@ fixRefMismatches <- function(GenoTable_In, sampleInd){
 
 }
 
-##### 
-
-
-### 
+###### 
 
 getAGPVCF_Data <- function(AGP_Pop_Geno_Filt){
 
@@ -4705,1283 +3735,6 @@ if(length(scaffoldInd)>0){AGP_Geno_Data_Out_Filt3 <- AGP_Geno_Data_Out_Filt2[-sc
 
 #######
 
-# DT_1_Filt_List <-  DT_Filt_List()
-# genoDat_List <- genoDat_List()
-# traits <- TraitME()
-# KG=NULL 
-# KE=NULL 
-# KMethod= KGMethod() 
-# FitEnvModels= fitEnvCovs()
-# fixedME=fixME()
-# envVar=varEnv()
-# IDColsME = IDColsME()
-# LocME=LocationME()
-# YrME=YearME()
-
-
-getMEPred <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,KMethod="Linear",FitEnvModels=FALSE,fixedME=fixME,envVar=varEnv,IDColsME,LocME=LocationME,YrME=YearME){
-
- nTraits <- length(traits)
- GK_Pred_Trt <- list()
- 
- for(nTrt in 1:nTraits){
- 
-  DT_1 <- DT_1_Filt_List[[nTrt]]
-  genoDat <- genoDat_List[[nTrt]]
-  trait <- traits[nTrt]
- 
-   if(LocME == "All"){
-		DT_1A <- DT_1
-  }else if(LocME != "All"){
-	    locInd <- which(DT_1$Loc %in% LocME)
-		DT_1A <- DT_1[locInd,]
-  } 
- 
-	 if(YrME =="All"){ 
-		DT_1B <- DT_1A
-	 }else if(YrME != "All"){ 
-		yrInd <- which(DT_1A$Year %in% YrME)
-		DT_1B <- DT_1A[yrInd,] 
-	 }
-
-  
-  DT_2 <- DT_1B
-  dim(DT_2)
-  
-  DT_2$Loc <- as.factor(DT_2$Loc) 
-  DT_2$Location <- DT_2$Loc
-  Loc <- levels(factor(DT_2$env))
-  
-  nanInd <-   which(is.nan(DT_2[,trait]))
-  if(length(nanInd)>0){DT_2 <- DT_2[-nanInd,]}
-  
-  DT_2 <- droplevels(DT_2)
-  
- #EnvVar <- "Loc"
- 
-  EnvVar <- envVar
-  LineID <- "Strain"
-  Trait <- trait
-
-### Set Env and Trait Value Columns   
-
-  selColInd <- match(c(EnvVar,LineID,Trait),colnames(DT_2))
-  selIDColInd <- match(c(EnvVar,LineID),IDColsME)
-  
-  colnames(DT_2)[selColInd] <- c("env","gid","value") 
-  loc <- levels(factor(DT_2$Loc))
-  
-  IDColsMEMod <- IDColsME
-  IDColsMEMod[selIDColInd] <- c("env","gid")
-  
-  Fixed= fixedME
-  ke <- KE
-
- IDColsMEList <- list(IDColsME,IDColsMEMod)
- names(IDColsMEList) <- c("IDCols","IDColsMod")
- 
- 
- fitMEModels_Predictions <- function(DT,genoDat,strainGeno,KG=NULL,KE=NULL,method,fitEnvModels=FALSE,FixedTerm=Fixed,IDColsList=IDColsMEList){ 
-  
-### Prepare Data for CV
-  
-  DT_2A <- DT
-  DT_2B <- DT
-     
-  dim(DT_2B)
-  DT_2B <- droplevels(DT_2B)
-  
-  Y <- DT_2B[,c("env","gid","value")]
-  
-  y <- "value"
-  gid <- "gid"
-  env <- "env"
-  
-  X <- genoDat
-  
- ### Here IDCols is the vector with 'gid', 'env' and 'value'
- 
-  IDCols <- IDColsList$`IDColsMod`
-  
- ### IDColsMod is the vector with the original IDs  for output
-  IDColsMod <- IDColsList$`IDCols`
-  
- ###
-  
-  if(!is.null(KG)){
-    method <- NULL
-  }
-  
-  Fixed <- FixedTerm
-  
-  if(fitEnvModels==FALSE & is.null(KE) & !is.null(KG) & is.null(method)){
-    
-    ## Creating kernel models with EnvRtype::get_kernel
-    
-    system.time({
-      MM = EnvRtype::get_kernel(K_G = KG, y=y, gid = gid, env = env, data = DT_2B, model = "MM")
-    })
-    
-    system.time({
-      MDs = EnvRtype::get_kernel(K_G = KG, y=y, gid = gid, env = env, data = DT_2B, model = "MDs")
-    })
-    
-    ### Fit heterogeneous variance using BGGE    
-    
-    MDe <- get_kernel_MDe(Y,KG,KE,intercept.random=FALSE,dimension_KE=NULL)
-
-    fixed= model.matrix(~0+env,DT_2B)
-    
-    system.time({
-      fit_MM= EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MM, fixed=fixed)
-    })
-    
-    
-    system.time({
-      fit_MDs= EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MDs, fixed=fixed)
-    })
-    
-    
-    y_MDe <- DT_2B[,"value"]
-    NE <- table(DT_2B$env)
-    
-    system.time({
-      fit_MDe <- BGGE(y_MDe,K=MDe,XF=fixed,ne=NE)
-    })
-    
-    digits <- 3
-    VarComp = Vcomp.BGGE(model = fit_MDe, env = Y$env, 
-                         gid = Y$gid, digits = digits)
-    
-    fit_MDe_Out = list(yHat = fit_MDe$yHat, varE = fit_MDe$varE, random = fit_MDe$K, 
-                       BGGE = fit_MDe, VarComp = VarComp)
-    
-    corMM_LOT_CV <- cor(fit_MM$yHat[tstIndices2],DT_2A[DT_tstIndices2,"value"])
-    corMDs_LOT_CV <- cor(fit_MDs$yHat[tstIndices2],DT_2A[DT_tstIndices2,"value"])
-    corMDe_LOT_CV <- cor(fit_MDe_Out$yHat[tstIndices2],DT_2A[DT_tstIndices2,"value"])
-    
-    varMM_LOT_CV <- fit_MM$VarComp
-    varMDs_LOT_CV <- fit_MDs$VarComp
-    varMDe_LOT_CV <- fit_MDe_Out$VarComp
-   
-  }else if(fitEnvModels ==FALSE & is.null(KE) & is.null(KG) & !is.null(method)){
-    if(method=="GB"){
-      ## Creating kernel models with EnvRtype::get_kernel
-      
-      system.time({
-        MM_GB = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MM",method="GB",dimension_KE=NULL)
-      })
-      
-      system.time({
-        MDs_GB =get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDs",method="GB",dimension_KE=NULL)
-      })
-      
-      
-      system.time({
-        MDe_GB <- get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDe",method="GB",dimension_KE=NULL)
-        
-      })
-      
-      fixed=model.matrix(~0+env,DT_2B)
-      
-      system.time({
-        fit_MM_GB=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MM_GB, fixed=fixed)
-      })
-      
-      
-      system.time({
-        fit_MDs_GB=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MDs_GB, fixed=fixed)
-      })
-	  
-      
-      ###Fit heterogeneous variance using BGGE    
-      
-      y_MDe <- DT_2B[,"value"]
-      NE <- table(DT_2B$env)
-      system.time({
-        fit_MDe_GB <- BGGE::BGGE(y_MDe,K=MDe_GB,XF=fixed,ne=NE)
-      })
-      
-      digits <- 3
-      VarComp = Vcomp.BGGE(model = fit_MDe_GB, env = Y$env, 
-                           gid = Y$gid, digits = digits)
-      
-      
-      fit_MDe_GB_Out = list(yHat = fit_MDe_GB$yHat, varE = fit_MDe_GB$varE, random = fit_MDe_GB$K, 
-                            BGGE = fit_MDe_GB, VarComp = VarComp)
-      
-      
-      corMM_LOT_CV <- cor(fit_MM_GB$yHat,DT_2A[,"value"])
-      corMDs_LOT_CV <- cor(fit_MDs_GB$yHat,DT_2A[,"value"])
-      corMDe_LOT_CV <- cor(fit_MDe_GB_Out$yHat,DT_2A[,"value"])
-      
-      varMM_LOT_CV <- fit_MM_GB$VarComp
-      varMDs_LOT_CV <- fit_MDs_GB$VarComp
-      varMDe_LOT_CV <- fit_MDe_GB_Out$VarComp
-          
-   
-      fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MM_GB$yHat)
-      fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MDs_GB$yHat)
-      fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MDe_GB_Out$yHat)
-   
-      colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-   
-    
-    }
-	if(method=="GK"){
-      ## Creating kernel models with EnvRtype::get_kernel
-      
-      system.time({
-        MM_GK = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MM",method="GK",dimension_KE=NULL)
-      })
-      
-      system.time({
-        MDs_GK = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDs",method="GK",dimension_KE=NULL)
-      })
-      
-      ### Fit heterogeneous variance using BGGE    
-      system.time({
-        MDe_GK <- get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDe",method="GK",dimension_KE=NULL)
-        
-      })
-      
-####      
-      
-      fixed=model.matrix(~0+env,DT_2B)
-      
-      system.time({
-        fit_MM_GK=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MM_GK, fixed=fixed)
-      })
-      
-      
-      system.time({
-        fit_MDs_GK=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MDs_GK, fixed=fixed)
-      })
-      
-      ### MDe
-      
-      y_MDe <- DT_2B[,"value"]
-      NE <- table(DT_2B$env)
-      system.time({
-        fit_MDe_GK <- BGGE::BGGE(y_MDe,K=MDe_GK,XF=fixed,ne=NE)
-      })
-      
-      digits <- 3
-      VarComp = Vcomp.BGGE(model = fit_MDe_GK, env = Y$env, 
-                           gid = Y$gid, digits = digits)
-      
-      
-      fit_MDe_GK_Out = list(yHat = fit_MDe_GK$yHat, varE = fit_MDe_GK$varE, random = fit_MDe_GK$K, 
-                            BGGE = fit_MDe_GK, VarComp = VarComp)
-      
-      ###
-      
-      corMM_LOT_CV <- cor(fit_MM_GK$yHat,DT_2A[,"value"])
-      corMDs_LOT_CV <- cor(fit_MDs_GK$yHat,DT_2A[,"value"])
-      corMDe_LOT_CV <- cor(fit_MDe_GK_Out$yHat,DT_2A[,"value"])
-      
-      varMM_LOT_CV <- fit_MM_GK$VarComp
-      varMDs_LOT_CV <- fit_MDs_GK$VarComp
-      varMDe_LOT_CV <- fit_MDe_GK_Out$VarComp
-      
-    	  
-	  fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MM_GK$yHat)
-      fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MDs_GK$yHat)
-      fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MDe_GK_Out$yHat)
-   
-      colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-	  
-    }
-  }else if(fitEnvModels ==TRUE & !is.null(KE) & !is.null(KG) & is.null(method)){
-    
-    EMM = EnvRtype::get_kernel(K_G = KG, K_E = KE, y= y, gid = gid, env = env, data = DT_2B,model = "EMM",ne=nrow(KE))
-    
-    EMDs = EnvRtype::get_kernel(K_G = KG, K_E = KE, y=y, gid = gid, env = env, data = DT_2B,model = "EMDs")
-    
-    EMDe <- get_kernel_MDe(Y,KG,KE,intercept.random=FALSE,dimension_KE=NULL)
-    
-    fixed=model.matrix(~0+env,DT_2B)
-    
-    system.time({
-      fit_EMM =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMM, fixed=fixed)
-    })
-    
-    system.time({
-      fit_EMDs=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMDs, fixed=fixed)
-    })
-    
-    y <- DT_2B[,"value"]
-    NE <- table(DT_2B$env)
-    
-    system.time({
-      fit_EMDe <- BGGE::BGGE(y,K=EMDe,XF=fixed,ne=NE)
-    })
-    
-    digits <-3
-    VarComp = Vcomp.BGGE(model = fit_EMDe, env = Y$env, 
-                         gid = Y$gid, digits = digits)
-    
-    fit_EMDe_Out = list(yHat = fit_EMDe$yHat, varE = fit_EMDe$varE, random = fit_EMDe$K, 
-                        BGGE = fit_EMDe, VarComp = VarComp)
-    
-    
-    corMM_LOT_CV <- cor(fit_EMM$yHat,DT_2A[,"value"])
-    corMDs_LOT_CV <- cor(fit_EMDs$yHat,DT_2A[,"value"])
-    corMDe_LOT_CV <- cor(fit_EMDe$yHat,DT_2A[,"value"])
-    
-	fit_MM_Out <- fit_EMM
-	fit_MDs_Out <- fit_EMDs
-	fit_MDe_Out <- fit_EMDe_Out
-	
-    varMM_LOT_CV <- fit_EMM$VarComp
-    varMDs_LOT_CV <- fit_EMDs$VarComp
-    varMDe_LOT_CV <- fit_EMDe_Out$VarComp
-	
-	fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMM$yHat)
-    fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDs$yHat)
-    fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDe_Out$yHat)
-   
-    colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-    colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-    colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-	  
-	
-    
-  }else if(fitEnvModels ==TRUE & !is.null(KE) & is.null(KG) & !is.null(method)){
-    
-    if(method=="GK"){
-      system.time({ 
-        EMM_GK = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MM",method="GK",dimension_KE=NULL)
-      }) 
-      system.time({ 
-        EMDs_GK = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDs",method="GK",dimension_KE=NULL)
-      })
-      system.time({ 
-        EMDe_GK <- get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDe",method="GK",dimension_KE=NULL)
-      })
-      
-      fixed= model.matrix(~0+env,DT_2B)
-      
-      system.time({
-        fit_EMM_GK =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMM_GK, fixed=fixed)
-      })
-      
-      system.time({
-        fit_EMDs_GK =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMDs_GK, fixed=fixed)
-      })
-      
-      y <- DT_2B[,"value"]
-      NE <- table(DT_2B$env)
-      
-      system.time({
-        fit_EMDe_GK <- BGGE::BGGE(y,K=EMDe_GK,XF=fixed,ne=NE)
-      })
-      
-      digits <-3
-      VarComp = Vcomp.BGGE(model = fit_EMDe_GK, env = Y$env, 
-                           gid = Y$gid, digits = digits)
-      
-      fit_EMDe_GK_Out = list(yHat = fit_EMDe_GK$yHat, varE = fit_EMDe_GK$varE, random = fit_EMDe_GK$K, 
-                             BGGE = fit_EMDe_GK, VarComp = VarComp)
-      
-      
-      corMM_LOT_CV <- cor(fit_EMM_GK$yHat,DT_2A[,"value"])
-      corMDs_LOT_CV <- cor(fit_EMDs_GK$yHat,DT_2A[,"value"])
-      corMDe_LOT_CV <- cor(fit_EMDe_GK_Out$yHat,DT_2A[,"value"])
-      
-      varMM_LOT_CV <- fit_EMM_GK$VarComp
-      varMDs_LOT_CV <- fit_EMDs_GK$VarComp
-      varMDe_LOT_CV <- fit_EMDe_GK_Out$VarComp
-	  
-	  # fit_MM_Out <- fit_EMM_GK
-	  # fit_MDs_Out <- fit_EMDs_GK
-	  # fit_MDe_Out <- fit_EMDe_GK_Out
-	  
-	  fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMM_GK$yHat)
-      fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDs_GK$yHat)
-      fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDe_GK_Out$yHat)
-   
-      colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-	  
-      
-    } 
-	if(method=="GB"){
-      system.time({
-        EMM_GB = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MM",method="GB",dimension_KE=NULL)
-      })
-      
-      system.time({
-        EMDs_GB =get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDs",method="GB",dimension_KE=NULL)
-      })
-      
-      ### Fit heterogeneous variance using BGGE    
-      system.time({
-        EMDe_GB <- get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDe",method="GB",dimension_KE=NULL)
-        
-      })
-      
-      
-      fixed=model.matrix(~0+env,DT_2B)
-      
-      system.time({
-        fit_EMM_GB =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMM_GB, fixed=fixed)
-      })
-      
-      system.time({
-        fit_EMDs_GB =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMDs_GB, fixed=fixed)
-      })
-      
-      y <- DT_2B[,"value"]
-      NE <- table(DT_2B$env)
-      
-      system.time({
-        fit_EMDe_GB <- BGGE::BGGE(y,K=EMDe_GB,XF=fixed,ne=NE)
-      })
-      
-      digits <-3
-      VarComp = Vcomp.BGGE(model = fit_EMDe_GB, env = Y$env, 
-                           gid = Y$gid, digits = digits)
-      
-      fit_EMDe_GB_Out = list(yHat = fit_EMDe_GB$yHat, varE = fit_EMDe_GB$varE, random = fit_EMDe_GB$K, 
-                             BGGE = fit_EMDe_GB, VarComp = VarComp)
-      
-      
-      corMM_LOT_CV <- cor(fit_EMM_GB$yHat,DT_2A[,"value"])
-      corMDs_LOT_CV <- cor(fit_EMDs_GB$yHat,DT_2A[,"value"])
-      corMDe_LOT_CV <- cor(fit_EMDe_GB_Out$yHat,DT_2A[,"value"])
-      
-      varMM_LOT_CV <- fit_EMM_GB$VarComp
-      varMDs_LOT_CV <- fit_EMDs_GB$VarComp
-      varMDe_LOT_CV <- fit_EMDe_GB_Out$VarComp
-	  
-	  
-	  fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMM_GB$yHat)
-      fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDs_GB$yHat)
-      fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDe_GB_Out$yHat)
-   
-      colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-    
-   }
-  }  
-  
-  cor_LOT_CV_List <- list(corMM_LOT_CV,corMDs_LOT_CV,corMDe_LOT_CV)
-  var_LOT_CV_List <- list(varMM_LOT_CV,varMDs_LOT_CV,varMDe_LOT_CV)
-  fit_Out_LOT_CV_List <- list(fit_MM_Out,fit_MDs_Out,fit_MDe_Out)
-  
-  return(list(cor_LOT_CV_List,var_LOT_CV_List,fit_Out_LOT_CV_List))
-  
-}
-
-  # EMM_GK = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,,dimension_KE=NULL)
-      # }) 
-	  
-	  # model="MM"
-	  # method="GK"
-
-get_geno_kernel <- function(Y,X,KG,KE,intercept.random=FALSE,model,method,dimension_KE=NULL){
-  
-  ne = length(unique(Y$env))
-  Zg <- stats::model.matrix(~0 + gid, Y)
-  colnames(Zg) = gsub(colnames(Zg), pattern = "gid", replacement = "")
-  ng <- length(unique(Y$gid))
-  
-  K_G = KG 
-  K_E = KE
-  
-  model_b <- model
-  
-  if(is.null(KG)){
-    if(method=="GB"){
-      K= getK(Y = Y,X=X, kernel = "GB", model = model_b, intercept.random = intercept.random) 
-    }else if(method=="GK"){
-      K = getK(Y = Y, X= X,kernel = "GK", model = model_b, intercept.random = intercept.random) 
-    }
-  }else if(!is.null(KG)){
-    
-    K= getK(Y = Y, setKernel = K_G, model = model_b, intercept.random = intercept.random) 
-  }
-  
-  names(K)[grep(names(K),pattern="^G$")] <- paste0("KG_", names(K)[grep("^G$",names(K))])
-  names(K)[grep("KG_G$",names(K),invert = T)] <- paste0("KGE_", names(K)[grep("KG_G$",names(K),invert = T)])
-  
-  obs_GxE = paste0(Y$env, ":", Y$gid) 
-  
-  for (j in 1:length(K)) colnames(K[[j]]$Kernel) = rownames(K[[j]]$Kernel) = obs_GxE
-  
-  if(!is.null(KE)){
-    if (is.null(dimension_KE))
-      dimension_KE <- "q"
-    
-    if (dimension_KE == "q") {
-      K_Em = list()
-      Jg = matrix(1, ncol = ng, nrow = ng)
-      colnames(Jg) = rownames(Jg) = levels(factor(Y$gid))
-      for (q in 1:length(K_E)) K_Em[[q]] = kronecker(K_E[[q]],Jg, make.dimnames = T)
-      for (q in 1:length(K_Em)) K_Em[[q]] = K_Em[[q]][rownames(K_Em[[q]]) %in% obs_GxE, colnames(K_Em[[q]]) %in% obs_GxE]
-    }
-    
-    if (dimension_KE == "n") {
-      K_Em <- K_E
-      for (j in 1:length(K_Em)) colnames(K_Em[[j]]) = rownames(K_Em[[j]]) = obs_GxE
-      for (q in 1:length(K_Em)) K_Em[[q]] = K_Em[[q]][rownames(K_Em[[q]]) %in% 
-                                                        obs_GxE, colnames(K_Em[[q]]) %in% obs_GxE]
-    }
-    
-    
-    h <- length(K_E)
-    n <- length(K)
-    K_e <- list()
-    for (q in 1:h) K_e[[q]] = list(Kernel = K_Em[[q]], Type = "D")
-    names(K_e) <- paste0("KE_", names(K_E))
-    
-    K_f <- Map(c, c(K, K_e)) 
-    
-  }else {K_f <- K } 
-  
-  return(K_f)
-}
-
-
-#### Function to extract variance components and estimate CI..
-
-Vcomp.BGGE <- function(model, env, gid, digits = digits, 
-                       alfa = 0.1){
-  t = length(unique(gid))
-  e = length(unique(env))
-  n = t * e
-  K = model$K
-  size = length(K)
-  comps = data.frame(matrix(NA, ncol = 3, nrow = size))
-  VarE = data.frame(matrix(NA, ncol = 3, nrow = 1))
-  names(comps) = names(VarE) = c("K", "Var", "SD.var")
-  for (k in 1:size) {
-    comps[k, 1] = names(K)[k]
-    comps[k, 2] = round(K[[k]]$varu, digits)
-    comps[k, 3] = round(K[[k]]$varu.sd, digits)
-  }
-  VarE[1, 1] = "Residual"
-  VarE[1, 2] = round(model$varE, digits)
-  VarE[1, 3] = round(model$varE.sd, digits)
-  comps = rbind(comps, VarE)
-  comps$Type <- comps$K
-  comps$Type[grep(comps$K, pattern = "KGE_")] = "GxE"
-  comps$Type[grep(comps$K, pattern = "KG_")] = "Genotype (G)"
-  comps$Type[grep(comps$K, pattern = "^E$")] = "GxE"
-  comps$Type[grep(comps$K, pattern = "KE_")] = "Environment (E)"
-  comps$CI_upper = NA
-  comps$CI_lower = NA
-  ENV = which(comps$Type %in% "Environment (E)")
-  GID = which(comps$Type %in% "Genotype (G)")
-  GE = which(comps$Type %in% "GxE")
-  R = which(comps$Type %in% "Residual")
-  
-  #### Upper CI
-  comps$CI_upper[ENV] = (n - e) * comps$Var[ENV]/qchisq((alfa/2), 
-                                                        n - e)
-  comps$CI_upper[GID] = (n - t) * comps$Var[GID]/qchisq((alfa/2), 
-                                                        n - t)
-  comps$CI_upper[GE] = (n - t - e) * comps$Var[GE]/qchisq((alfa/2), 
-                                                          n - t - e)
-  comps$CI_upper[R] = (n - t - e) * comps$Var[R]/qchisq((alfa/2), 
-                                                        n - t - e)
-  
-  #### Lower CI
-  comps$CI_lower[ENV] = (n - e) * comps$Var[ENV]/qchisq((1 - 
-                                                           alfa/2), n - e)
-  comps$CI_lower[GID] = (n - t) * comps$Var[GID]/qchisq((1 - 
-                                                           alfa/2), n - t)
-  comps$CI_lower[GE] = (n - t - e) * comps$Var[GE]/qchisq((1 - 
-                                                             alfa/2), n - t - e)
-  comps$CI_lower[R] = (n - t - e) * comps$Var[R]/qchisq((1 - 
-                                                           alfa/2), n - t - e)
-  
-  
-  comps$CI_upper = round(comps$CI_upper, digits)
-  comps$CI_lower = round(comps$CI_lower, digits)
-  comps <- comps[, c(4, 1:2, 6, 5, 3)]
-  
-  p = c("KG_", "KE_", "KGE_")
-  for (i in 1:3) comps$K = gsub(x = comps$K, pattern = p[i], 
-                                replacement = "")
-  return(comps)
-}
-
-
-
-getK <- function (Y, X, kernel = c("GK", "GB"), setKernel = NULL, bandwidth = 1, 
-          model = c("SM", "MM", "MDs", "MDe"), quantil = 0.5, intercept.random = FALSE) 
-{
-  Y <- as.data.frame(Y)
-  Y[colnames(Y)[1:2]] <- lapply(Y[colnames(Y)[1:2]], factor)
-  subjects <- levels(Y[, 2])
-  env <- levels(Y[, 1])
-  nEnv <- length(env)
-  if (any(table(Y[, c(1:2)]) > 1)) 
-    warning("There are repeated genotypes in some environment. They were kept")
-    switch(model, SM = {
-     if (nEnv > 1) stop("Single model choosen, but more than one environment is in the phenotype file")
-      Zg <- model.matrix(~factor(Y[, 2L]) - 1)
-     }, Cov = {
-      Zg <- model.matrix(~factor(subjects) - 1)
-     }, {
-      Ze <- model.matrix(~factor(Y[, 1L]) - 1)
-      Zg <- model.matrix(~factor(Y[, 2L]) - 1)
-    })
-  if (is.null(setKernel)){
-    if (is.null(rownames(X))) 
-      stop("Genotype names are missing")
-    if (!all(subjects %in% rownames(X))) 
-      stop("Not all genotypes presents in the phenotypic file are in marker matrix")
-    X <- X[subjects, ]
-    switch(kernel, GB = {
-      ker.tmp <- tcrossprod(X)/ncol(X)
-      G <- list(list(Kernel = Zg %*% tcrossprod(ker.tmp, 
-                                                Zg), Type = "D"))
-    }, GK = {
-      D <- (as.matrix(dist(X)))^2
-      G <- list()
-      for (i in 1:length(bandwidth)) {
-        ker.tmp <- exp(-bandwidth[i] * D/quantile(D, 
-                                                  quantil))
-        G[[i]] <- list(Kernel = Zg %*% tcrossprod(ker.tmp, 
-                                                  Zg), Type = "D")
-      }
-    }, {
-      stop("kernel selected is not available. Please choose one method available or make available other kernel through argument K")
-    })
-    names(G) <- seq(length(G))
-  }
-  else {
-    nullNames <- sapply(setKernel, function(x) any(sapply(dimnames(x), 
-                                                          is.null)))
-    if (any(nullNames)) 
-      stop("Genotype names are missing in some kernel")
-    equalNames <- sapply(setKernel, function(x) mapply(function(z, 
-                                                                y) all(z %in% y), z = list(subjects), y = dimnames(x)))
-    if (!all(equalNames)) 
-      stop("Not all genotypes presents in phenotypic file are in the kernel matrix.\n             Please check dimnames")
-    K <- lapply(setKernel, function(x) x[subjects, subjects])
-    ker.tmp <- K
-    G <- lapply(ker.tmp, function(x) list(Kernel = Zg %*% 
-                                            tcrossprod(x, Zg), Type = "D"))
-    if (is.null(names(K))) {
-      names(G) <- seq(length(G))
-    }
-    else {
-      names(G) <- names(setKernel)
-    }
-  }
-  # tmp.names <- names(G)
-  # names(G) <- if (length(G) > 1) 
-  #   paste("G", tmp.names, sep = "_")
-  # else "G"
-  # 
-  if (length(G) == 0) {
-    names(G) <- character(0)
-  } else {
-    tmp.names <- names(G)
-    if (is.null(tmp.names)) tmp.names <- seq_along(G)
-    names(G) <- if (length(G) > 1) 
-      paste("G", tmp.names, sep = "_")
-    else "G"
-  }
-  switch(model, SM = {
-    out <- G
-  }, MM = {
-    out <- G
-  }, MDs = {
-    E <- tcrossprod(Ze)
-    GE <- lapply(G, function(x) list(Kernel = x$Kernel * 
-                                       E, Type = "BD"))
-    names(GE) <- if (length(G) > 1) paste("GE", tmp.names, 
-                                          sep = "_") else "GE"
-    out <- c(G, GE)
-  }, MDe = {
-    ZEE <- matrix(data = 0, nrow = nrow(Ze), ncol = ncol(Ze))
-    out.tmp <- list()
-    for (j in 1:length(G)) {
-      out.tmp <- c(out.tmp, lapply(1:nEnv, function(i) {
-        ZEE[, i] <- Ze[, i]
-        ZEEZ <- ZEE %*% t(Ze)
-        K3 <- list(Kernel = G[[j]]$Kernel * ZEEZ, Type = "BD")
-        return(K3)
-      }))
-    }
-    if (length(G) > 1) {
-      names(out.tmp) <- paste(rep(env, length(G)), rep(tmp.names, 
-                                                       each = nEnv), sep = "_")
-    } else {
-      names(out.tmp) <- env
-    }
-    out <- c(G, out.tmp)
-  }, {
-    stop("Model selected is not available ")
-  })
-  if (intercept.random) {
-    Gi <- list(Kernel = Zg %*% tcrossprod(diag(length(subjects)), 
-                                          Zg), Type = "D")
-    out <- c(out, list(Gi = Gi))
-  }
-  return(out)
-}
-
- 
- 
-  if(FitEnvModels==FALSE){
-    GK_Pred <- fitMEModels_Predictions(DT_2,genoDat,strainGeno,KG=NULL,KE=NULL,method=KMethod,fitEnvModels=FitEnvModels,FixedTerm=Fixed,IDColsList=IDColsMEList)
-  }else if(FitEnvModels==TRUE){ 
-    GK_Pred <- fitMEModels_Predictions(DT_2,genoDat,strainGeno,KG=NULL,KE=ke,method=KMethod,fitEnvModels=FitEnvModels,FixedTerm=Fixed,IDColsList=IDColsMEList)
-  } 
- 
-  GK_Pred_Trt[[nTrt]] <- GK_Pred 
-   
-  }
-	return(GK_Pred_Trt)
-	
-
-}
-
-#### 
-
-# getK
-# function (Y, X, kernel = c("GK", "GB"), setKernel = NULL, bandwidth = 1, 
-          # model = c("SM", "MM", "MDs", "MDe"), quantil = 0.5, intercept.random = FALSE) 
-# {
-  # Y <- as.data.frame(Y)
-  # Y[colnames(Y)[1:2]] <- lapply(Y[colnames(Y)[1:2]], factor)
-  # subjects <- levels(Y[, 2])
-  # env <- levels(Y[, 1])
-  # nEnv <- length(env)
-  # if (any(table(Y[, c(1:2)]) > 1)) 
-    # warning("There are repeated genotypes in some environment. They were kept")
-    # switch(model, SM = {
-     # if (nEnv > 1) stop("Single model choosen, but more than one environment is in the phenotype file")
-      # Zg <- model.matrix(~factor(Y[, 2L]) - 1)
-     # }, Cov = {
-      # Zg <- model.matrix(~factor(subjects) - 1)
-     # }, {
-      # Ze <- model.matrix(~factor(Y[, 1L]) - 1)
-      # Zg <- model.matrix(~factor(Y[, 2L]) - 1)
-    # })
-  # if (is.null(setKernel)){
-    # if (is.null(rownames(X))) 
-      # stop("Genotype names are missing")
-    # if (!all(subjects %in% rownames(X))) 
-      # stop("Not all genotypes presents in the phenotypic file are in marker matrix")
-    # X <- X[subjects, ]
-    # switch(kernel, GB = {
-      # ker.tmp <- tcrossprod(X)/ncol(X)
-      # G <- list(list(Kernel = Zg %*% tcrossprod(ker.tmp, 
-                                                # Zg), Type = "D"))
-    # }, GK = {
-      # D <- (as.matrix(dist(X)))^2
-      # G <- list()
-      # for (i in 1:length(bandwidth)) {
-        # ker.tmp <- exp(-bandwidth[i] * D/quantile(D, 
-                                                  # quantil))
-        # G[[i]] <- list(Kernel = Zg %*% tcrossprod(ker.tmp, 
-                                                  # Zg), Type = "D")
-      # }
-    # }, {
-      # stop("kernel selected is not available. Please choose one method available or make available other kernel through argument K")
-    # })
-    # names(G) <- seq(length(G))
-  # }
-  # else {
-    # nullNames <- sapply(setKernel, function(x) any(sapply(dimnames(x), 
-                                                          # is.null)))
-    # if (any(nullNames)) 
-      # stop("Genotype names are missing in some kernel")
-    # equalNames <- sapply(setKernel, function(x) mapply(function(z, 
-                                                                # y) all(z %in% y), z = list(subjects), y = dimnames(x)))
-    # if (!all(equalNames)) 
-      # stop("Not all genotypes presents in phenotypic file are in the kernel matrix.\n             Please check dimnames")
-    # K <- lapply(setKernel, function(x) x[subjects, subjects])
-    # ker.tmp <- K
-    # G <- lapply(ker.tmp, function(x) list(Kernel = Zg %*% 
-                                            # tcrossprod(x, Zg), Type = "D"))
-    # if (is.null(names(K))) {
-      # names(G) <- seq(length(G))
-    # }
-    # else {
-      # names(G) <- names(setKernel)
-    # }
-  # }
-  # # tmp.names <- names(G)
-  # # names(G) <- if (length(G) > 1) 
-  # #   paste("G", tmp.names, sep = "_")
-  # # else "G"
-  # # 
-  # if (length(G) == 0) {
-    # names(G) <- character(0)
-  # } else {
-    # tmp.names <- names(G)
-    # if (is.null(tmp.names)) tmp.names <- seq_along(G)
-    # names(G) <- if (length(G) > 1) 
-      # paste("G", tmp.names, sep = "_")
-    # else "G"
-  # }
-  # switch(model, SM = {
-    # out <- G
-  # }, MM = {
-    # out <- G
-  # }, MDs = {
-    # E <- tcrossprod(Ze)
-    # GE <- lapply(G, function(x) list(Kernel = x$Kernel * 
-                                       # E, Type = "BD"))
-    # names(GE) <- if (length(G) > 1) paste("GE", tmp.names, 
-                                          # sep = "_") else "GE"
-    # out <- c(G, GE)
-  # }, MDe = {
-    # ZEE <- matrix(data = 0, nrow = nrow(Ze), ncol = ncol(Ze))
-    # out.tmp <- list()
-    # for (j in 1:length(G)) {
-      # out.tmp <- c(out.tmp, lapply(1:nEnv, function(i) {
-        # ZEE[, i] <- Ze[, i]
-        # ZEEZ <- ZEE %*% t(Ze)
-        # K3 <- list(Kernel = G[[j]]$Kernel * ZEEZ, Type = "BD")
-        # return(K3)
-      # }))
-    # }
-    # if (length(G) > 1) {
-      # names(out.tmp) <- paste(rep(env, length(G)), rep(tmp.names, 
-                                                       # each = nEnv), sep = "_")
-    # } else {
-      # names(out.tmp) <- env
-    # }
-    # out <- c(G, out.tmp)
-  # }, {
-    # stop("Model selected is not available ")
-  # })
-  # if (intercept.random) {
-    # Gi <- list(Kernel = Zg %*% tcrossprod(diag(length(subjects)), 
-                                          # Zg), Type = "D")
-    # out <- c(out, list(Gi = Gi))
-  # }
-  # return(out)
-# }
-
-    
-	
-
-fitMEModels_Predictions <- function(DT,genoDat,strainGeno,KG=NULL,KE=NULL,method,fitEnvModels=FALSE,FixedTerm=Fixed,IDColsList=IDColsMEList){ 
-  
-### Prepare Data for CV
-  
-  DT_2A <- DT
-  DT_2B <- DT
-     
-  dim(DT_2B)
-  DT_2B <- droplevels(DT_2B)
-  
-  Y <- DT_2B[,c("env","gid","value")]
-  
-  y <- "value"
-  gid <- "gid"
-  env <- "env"
-  
-  X <- genoDat
-  
-  Y$gid <- as.factor(Y$gid)
-  
- ### Here IDCols is the vector with 'gid', 'env' and 'value'
- 
-  IDCols <- IDColsList$`IDColsMod`
-  
- ### IDColsMod is the vector with the original IDs  for output
-  IDColsMod <- IDColsList$`IDCols`
-  
- ###
-  
-  if(!is.null(KG)){
-    method <- NULL
-  }
-  
-  Fixed <- FixedTerm
-  
-  if(fitEnvModels==FALSE & is.null(KE) & !is.null(KG) & is.null(method)){
-    
-    ## Creating kernel models with EnvRtype::get_kernel
-    
-    system.time({
-      MM = EnvRtype::get_kernel(K_G = KG, y=y, gid = gid, env = env, data = DT_2B, model = "MM")
-    })
-    
-    system.time({
-      MDs = EnvRtype::get_kernel(K_G = KG, y=y, gid = gid, env = env, data = DT_2B, model = "MDs")
-    })
-    
-    ### Fit heterogeneous variance using BGGE    
-    
-    MDe <- get_kernel_MDe(Y,KG,KE,intercept.random=FALSE,dimension_KE=NULL)
-
-    fixed= model.matrix(~0+env,DT_2B)
-    
-    system.time({
-      fit_MM= EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MM, fixed=fixed)
-    })
-    
-    
-    system.time({
-      fit_MDs= EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MDs, fixed=fixed)
-    })
-    
-    
-    y_MDe <- DT_2B[,"value"]
-    NE <- table(DT_2B$env)
-    
-    system.time({
-      fit_MDe <- BGGE(y_MDe,K=MDe,XF=fixed,ne=NE)
-    })
-    
-    digits <- 3
-    VarComp = Vcomp.BGGE(model = fit_MDe, env = Y$env, 
-                         gid = Y$gid, digits = digits)
-    
-    fit_MDe_Out = list(yHat = fit_MDe$yHat, varE = fit_MDe$varE, random = fit_MDe$K, 
-                       BGGE = fit_MDe, VarComp = VarComp)
-    
-    corMM_LOT_CV <- cor(fit_MM$yHat[tstIndices2],DT_2A[DT_tstIndices2,"value"])
-    corMDs_LOT_CV <- cor(fit_MDs$yHat[tstIndices2],DT_2A[DT_tstIndices2,"value"])
-    corMDe_LOT_CV <- cor(fit_MDe_Out$yHat[tstIndices2],DT_2A[DT_tstIndices2,"value"])
-    
-    varMM_LOT_CV <- fit_MM$VarComp
-    varMDs_LOT_CV <- fit_MDs$VarComp
-    varMDe_LOT_CV <- fit_MDe_Out$VarComp
-   
-  }else if(fitEnvModels ==FALSE & is.null(KE) & is.null(KG) & !is.null(method)){
-    if(method=="GB"){
-      ## Creating kernel models with EnvRtype::get_kernel
-      
-      system.time({
-        MM_GB = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MM",method="GB",dimension_KE=NULL)
-      })
-      
-      system.time({
-        MDs_GB =get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDs",method="GB",dimension_KE=NULL)
-      })
-      
-      
-      system.time({
-        MDe_GB <- get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDe",method="GB",dimension_KE=NULL)
-        
-      })
-      
-      fixed=model.matrix(~0+env,DT_2B)
-      
-      system.time({
-        fit_MM_GB=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MM_GB, fixed=fixed)
-      })
-      
-      
-      system.time({
-        fit_MDs_GB=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MDs_GB, fixed=fixed)
-      })
-	  
-      
-      ###Fit heterogeneous variance using BGGE    
-      
-      y_MDe <- DT_2B[,"value"]
-      NE <- table(DT_2B$env)
-      system.time({
-        fit_MDe_GB <- BGGE::BGGE(y_MDe,K=MDe_GB,XF=fixed,ne=NE)
-      })
-      
-      digits <- 3
-      VarComp = Vcomp.BGGE(model = fit_MDe_GB, env = Y$env, 
-                           gid = Y$gid, digits = digits)
-      
-      
-      fit_MDe_GB_Out = list(yHat = fit_MDe_GB$yHat, varE = fit_MDe_GB$varE, random = fit_MDe_GB$K, 
-                            BGGE = fit_MDe_GB, VarComp = VarComp)
-      
-      
-      corMM_LOT_CV <- cor(fit_MM_GB$yHat,DT_2A[,"value"])
-      corMDs_LOT_CV <- cor(fit_MDs_GB$yHat,DT_2A[,"value"])
-      corMDe_LOT_CV <- cor(fit_MDe_GB_Out$yHat,DT_2A[,"value"])
-      
-      varMM_LOT_CV <- fit_MM_GB$VarComp
-      varMDs_LOT_CV <- fit_MDs_GB$VarComp
-      varMDe_LOT_CV <- fit_MDe_GB_Out$VarComp
-          
-   
-      fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MM_GB$yHat)
-      fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MDs_GB$yHat)
-      fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MDe_GB_Out$yHat)
-   
-      colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-   
-    
-    }
-	if(method=="GK"){
-      ## Creating kernel models with EnvRtype::get_kernel
-      
-      system.time({
-        MM_GK = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MM",method="GK",dimension_KE=NULL)
-      })
-      
-      system.time({
-        MDs_GK = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDs",method="GK",dimension_KE=NULL)
-      })
-      
-      ### Fit heterogeneous variance using BGGE    
-      system.time({
-        MDe_GK <- get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDe",method="GK",dimension_KE=NULL)
-        
-      })
-      
-####      
-      
-      fixed=model.matrix(~0+env,DT_2B)
-      
-      system.time({
-        fit_MM_GK=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MM_GK, fixed=fixed)
-      })
-      
-      
-      system.time({
-        fit_MDs_GK=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=MDs_GK, fixed=fixed)
-      })
-      
-      ### MDe
-      
-      y_MDe <- DT_2B[,"value"]
-      NE <- table(DT_2B$env)
-      system.time({
-        fit_MDe_GK <- BGGE::BGGE(y_MDe,K=MDe_GK,XF=fixed,ne=NE)
-      })
-      
-      digits <- 3
-      VarComp = Vcomp.BGGE(model = fit_MDe_GK, env = Y$env, 
-                           gid = Y$gid, digits = digits)
-      
-      
-      fit_MDe_GK_Out = list(yHat = fit_MDe_GK$yHat, varE = fit_MDe_GK$varE, random = fit_MDe_GK$K, 
-                            BGGE = fit_MDe_GK, VarComp = VarComp)
-      
-      ###
-      
-      corMM_LOT_CV <- cor(fit_MM_GK$yHat,DT_2A[,"value"])
-      corMDs_LOT_CV <- cor(fit_MDs_GK$yHat,DT_2A[,"value"])
-      corMDe_LOT_CV <- cor(fit_MDe_GK_Out$yHat,DT_2A[,"value"])
-      
-      varMM_LOT_CV <- fit_MM_GK$VarComp
-      varMDs_LOT_CV <- fit_MDs_GK$VarComp
-      varMDe_LOT_CV <- fit_MDe_GK_Out$VarComp
-      
-    	  
-	  fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MM_GK$yHat)
-      fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MDs_GK$yHat)
-      fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_MDe_GK_Out$yHat)
-   
-      colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-	  
-    }
-  }else if(fitEnvModels ==TRUE & !is.null(KE) & !is.null(KG) & is.null(method)){
-    
-    EMM = EnvRtype::get_kernel(K_G = KG, K_E = KE, y= y, gid = gid, env = env, data = DT_2B,model = "EMM",ne=nrow(KE))
-    
-    EMDs = EnvRtype::get_kernel(K_G = KG, K_E = KE, y=y, gid = gid, env = env, data = DT_2B,model = "EMDs")
-    
-    EMDe <- get_kernel_MDe(Y,KG,KE,intercept.random=FALSE,dimension_KE=NULL)
-    
-    fixed=model.matrix(~0+env,DT_2B)
-    
-    system.time({
-      fit_EMM =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMM, fixed=fixed)
-    })
-    
-    system.time({
-      fit_EMDs=EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMDs, fixed=fixed)
-    })
-    
-    y <- DT_2B[,"value"]
-    NE <- table(DT_2B$env)
-    
-    system.time({
-      fit_EMDe <- BGGE::BGGE(y,K=EMDe,XF=fixed,ne=NE)
-    })
-    
-    digits <-3
-    VarComp = Vcomp.BGGE(model = fit_EMDe, env = Y$env, 
-                         gid = Y$gid, digits = digits)
-    
-    fit_EMDe_Out = list(yHat = fit_EMDe$yHat, varE = fit_EMDe$varE, random = fit_EMDe$K, 
-                        BGGE = fit_EMDe, VarComp = VarComp)
-    
-    
-    corMM_LOT_CV <- cor(fit_EMM$yHat,DT_2A[,"value"])
-    corMDs_LOT_CV <- cor(fit_EMDs$yHat,DT_2A[,"value"])
-    corMDe_LOT_CV <- cor(fit_EMDe$yHat,DT_2A[,"value"])
-    
-	fit_MM_Out <- fit_EMM
-	fit_MDs_Out <- fit_EMDs
-	fit_MDe_Out <- fit_EMDe_Out
-	
-    varMM_LOT_CV <- fit_EMM$VarComp
-    varMDs_LOT_CV <- fit_EMDs$VarComp
-    varMDe_LOT_CV <- fit_EMDe_Out$VarComp
-	
-	fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMM$yHat)
-    fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDs$yHat)
-    fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDe_Out$yHat)
-   
-    colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-    colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-    colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-	  
-	
-    
-  }else if(fitEnvModels ==TRUE & !is.null(KE) & is.null(KG) & !is.null(method)){
-    
-    if(method=="GK"){
-      system.time({ 
-        EMM_GK = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MM",method="GK",dimension_KE=NULL)
-      }) 
-      system.time({ 
-        EMDs_GK = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDs",method="GK",dimension_KE=NULL)
-      })
-      system.time({ 
-        EMDe_GK <- get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDe",method="GK",dimension_KE=NULL)
-      })
-      
-      fixed= model.matrix(~0+env,DT_2B)
-      
-      system.time({
-        fit_EMM_GK =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMM_GK, fixed=fixed)
-      })
-      
-      system.time({
-        fit_EMDs_GK =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMDs_GK, fixed=fixed)
-      })
-      
-      y <- DT_2B[,"value"]
-      NE <- table(DT_2B$env)
-      
-      system.time({
-        fit_EMDe_GK <- BGGE::BGGE(y,K=EMDe_GK,XF=fixed,ne=NE)
-      })
-      
-      digits <-3
-      VarComp = Vcomp.BGGE(model = fit_EMDe_GK, env = Y$env, 
-                           gid = Y$gid, digits = digits)
-      
-      fit_EMDe_GK_Out = list(yHat = fit_EMDe_GK$yHat, varE = fit_EMDe_GK$varE, random = fit_EMDe_GK$K, 
-                             BGGE = fit_EMDe_GK, VarComp = VarComp)
-      
-      
-      corMM_LOT_CV <- cor(fit_EMM_GK$yHat,DT_2A[,"value"])
-      corMDs_LOT_CV <- cor(fit_EMDs_GK$yHat,DT_2A[,"value"])
-      corMDe_LOT_CV <- cor(fit_EMDe_GK_Out$yHat,DT_2A[,"value"])
-      
-      varMM_LOT_CV <- fit_EMM_GK$VarComp
-      varMDs_LOT_CV <- fit_EMDs_GK$VarComp
-      varMDe_LOT_CV <- fit_EMDe_GK_Out$VarComp
-	  
-	  # fit_MM_Out <- fit_EMM_GK
-	  # fit_MDs_Out <- fit_EMDs_GK
-	  # fit_MDe_Out <- fit_EMDe_GK_Out
-	  
-	  fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMM_GK$yHat)
-      fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDs_GK$yHat)
-      fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDe_GK_Out$yHat)
-   
-      colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-	  
-      
-    } 
-	if(method=="GB"){
-      system.time({
-        EMM_GB = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MM",method="GB",dimension_KE=NULL)
-      })
-      
-      system.time({
-        EMDs_GB =get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDs",method="GB",dimension_KE=NULL)
-      })
-      
-      ### Fit heterogeneous variance using BGGE    
-      system.time({
-        EMDe_GB <- get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MDe",method="GB",dimension_KE=NULL)
-        
-      })
-      
-      
-      fixed=model.matrix(~0+env,DT_2B)
-      
-      system.time({
-        fit_EMM_GB =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMM_GB, fixed=fixed)
-      })
-      
-      system.time({
-        fit_EMDs_GB =EnvRtype::kernel_model(y=y, env=env, gid=gid, data=DT_2B, random=EMDs_GB, fixed=fixed)
-      })
-      
-      y <- DT_2B[,"value"]
-      NE <- table(DT_2B$env)
-      
-      system.time({
-        fit_EMDe_GB <- BGGE::BGGE(y,K=EMDe_GB,XF=fixed,ne=NE)
-      })
-      
-      digits <-3
-      VarComp = Vcomp.BGGE(model = fit_EMDe_GB, env = Y$env, 
-                           gid = Y$gid, digits = digits)
-      
-      fit_EMDe_GB_Out = list(yHat = fit_EMDe_GB$yHat, varE = fit_EMDe_GB$varE, random = fit_EMDe_GB$K, 
-                             BGGE = fit_EMDe_GB, VarComp = VarComp)
-      
-      
-      corMM_LOT_CV <- cor(fit_EMM_GB$yHat,DT_2A[,"value"])
-      corMDs_LOT_CV <- cor(fit_EMDs_GB$yHat,DT_2A[,"value"])
-      corMDe_LOT_CV <- cor(fit_EMDe_GB_Out$yHat,DT_2A[,"value"])
-      
-      varMM_LOT_CV <- fit_EMM_GB$VarComp
-      varMDs_LOT_CV <- fit_EMDs_GB$VarComp
-      varMDe_LOT_CV <- fit_EMDe_GB_Out$VarComp
-	  
-	  
-	  fit_MM_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMM_GB$yHat)
-      fit_MDs_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDs_GB$yHat)
-      fit_MDe_Out <- cbind.data.frame(DT_2A[,IDCols],DT_2A[,"value"],fit_EMDe_GB_Out$yHat)
-   
-      colnames(fit_MM_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDs_Out) <- c(IDColsMod,"Obs","Pred")
-      colnames(fit_MDe_Out) <- c(IDColsMod,"Obs","Pred")
-    
-   }
-  }  
-  
-  cor_LOT_CV_List <- list(corMM_LOT_CV,corMDs_LOT_CV,corMDe_LOT_CV)
-  var_LOT_CV_List <- list(varMM_LOT_CV,varMDs_LOT_CV,varMDe_LOT_CV)
-  fit_Out_LOT_CV_List <- list(fit_MM_Out,fit_MDs_Out,fit_MDe_Out)
-  
-  return(list(cor_LOT_CV_List,var_LOT_CV_List,fit_Out_LOT_CV_List))
-  
-}
-
-######
-
- #save(outputListME,TraitME,IDColsME,IDColME,fitEnvCovs,nModel,outResults_Dir,file="ModPlot_Test.RData")
-
-
- # outputListME <- gpOutputListSTME()
- # TraitME <- TraitME()
-  # IDColME <- IDColME()
-  # IDColsME <- IDColsME()
 getCombinedTab_V0 <- function(outputListME,TraitME,IDColsME,IDColME,fitEnvCov){
 
  if(fitEnvCov==FALSE){
@@ -6191,8 +3944,7 @@ getCombinedTab <- function(outputListME, TraitME, IDColsME, IDColME,envVar,fitEn
 }
 
 
-
-
+####
 getModelPredictiveAbilityPlots <- function(outputListME,TraitME,IDColsME,IDColME,fitEnvCov,nModel,outDirPath){
  
  print("PlotFnCall_In")
@@ -6245,6 +3997,7 @@ getModelPredictiveAbilityPlots <- function(outputListME,TraitME,IDColsME,IDColME
   return(p)
 	
    }
+ 
  
 # df <- FitValues_Summary_DF
 # strain_col = "Strain"
@@ -6391,101 +4144,6 @@ plot_model_eval_strains_marginal <- function(DF,
 
 
 #######
-
-# getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,factVar,K,NIter,KMethod="Linear",FitEnvModels=FALSE,fixedME=fixME,envVar=varEnv,IDColsME,IDColME,LocME=LocationME,YrME=YearME){
-
- # print("ME_CV_In")
- # nTraits <- length(traits)
- # ME_Out_CV_Trt <- list()
- 
- # UniqID <- IDColME
- 
- # for(nTrt in 1:nTraits){
- 
-  # DT_1 <- DT_1_Filt_List[[nTrt]]
-  # genoDat <- genoDat_List[[nTrt]]
-  # trait <- traits[nTrt]
- 
-	 # if(LocME == "All"){
-		# DT_1A <- DT_1
-	 # }else if(LocME != "All"){
-	    # locInd <- which(DT_1$Loc %in% LocME)
-		# DT_1A <- DT_1[locInd,]
-	 # } 
- 
-	 # if(YrME =="All"){ 
-		# DT_1B <- DT_1A
-	 # }else if(YrME != "All"){ 
-		# yrInd <- which(DT_1A$Year %in% YrME)
-		# DT_1B <- DT_1A[yrInd,] 
-	 # }
-
-  
-  # DT_2 <- DT_1B
-  # dim(DT_2)
-  # DT_2$Loc <- as.factor(DT_2$Loc) 
-  # DT_2$Location <- DT_2$Loc
-  # Loc <- levels(factor(DT_2$env))
-  
-  # nanInd <-   which(is.nan(DT_2[,trait]))
-  # if(length(nanInd)>0){DT_2 <- DT_2[-nanInd,]}
-  
-  # DT_2 <- droplevels(DT_2)
-  # EnvVar <- envVar
-  # LineID <- "Strain"
-  # Trait <- trait
-
-  
-# ### Set Env and Trait Value Columns   
-
-  # selColInd <- match(c(EnvVar,LineID,Trait,UniqID),colnames(DT_2))
-  # selIDColInd <- match(c(EnvVar,LineID,UniqID),IDColsME)
-  
-  # colnames(DT_2)[selColInd] <- c("env","gid","value","uniqID") 
-  # loc <- levels(factor(DT_2$Loc))
-  
-  # IDColsMEMod <- IDColsME
-  # IDColsMEMod[selIDColInd] <- c("env","gid","uniqID")
-  
-  # Fixed= fixedME
-  # ke <- KE
-
-	 # IDColsMEList <- list(IDColsME,IDColsMEMod)
-	 # names(IDColsMEList) <- c("IDCols","IDColsMod")
-	 
-	 # if(CVMet=="CV_LOFO"){
-	 
-	    # print(paste("Running Leave One ",factVar," Out CV",sep=""))
-		 # factorsVar <- levels(factor(DT_2[,factVar]))
-	 
-		 # if(FitEnvModels==FALSE){
-			# ME_LOFCV <-   foreach(nFact=1:length(factorsVar),.export=c("fitMEModels_LOF_CV","get_kernel_MDe","get_geno_kernel","Vcomp.BGGE"),.packages=c("BGGE","EnvRtype")) %dopar%
-			   # (fitMEModels_LOF_CV(DT_2,genoDat,strainGeno,KG=NULL,KE=NULL,factVar,factorsVar[nFact],method=KMethod,fitEnvModels=FitEnvModels,FixedTerm=Fixed,IDColsList=IDColsMEList))
-		 # }else if(FitEnvModels==TRUE){ 
-			# ME_LOFCV <- foreach(nFact=1:length(factorsVar),.export=c("fitMEModels_LOF_CV","get_kernel_MDe","get_geno_kernel","Vcomp.BGGE"),.packages=c("BGGE","EnvRtype")) %dopar% (fitMEModels_LOF_CV(DT_2,genoDat,strainGeno,KG=NULL,KE=ke,factVar,factorsVar[nFact],method=KMethod,fitEnvModels=FitEnvModels,FixedTerm=Fixed,IDColsList=IDColsMEList))
-		 # }
-		
-		 # ME_Out_CV_Trt[[nTrt]] <- ME_LOFCV
-	  
-	 # }else if(CVMet!= "CV_LOFO"){
-		 # if(FitEnvModels==FALSE){
-			# ME_CV <- fitMEModels_CV(DT_2,genoDat,strainGeno,KG=NULL,KE=NULL,CVMet,K,NIter,method=KMethod,fitEnvModels=FitEnvModels,FixedTerm=Fixed,IDColsList=IDColsMEList)
-		 # }else if(FitEnvModels==TRUE){ 
-			# ME_CV <- fitMEModels_CV(DT_2,genoDat,strainGeno,KG=NULL,KE=ke,CVMet,K,NIter,method=KMethod,fitEnvModels=FitEnvModels,FixedTerm=Fixed,IDColsList=IDColsMEList)
-		 # }
-		 # ME_Out_CV_Trt[[nTrt]] <- ME_CV
-	  # }
-  # }
-  
-  # return(ME_Out_CV_Trt)
-# }
-
-### 
-
-# resultsTab <- getOutTab_ME_CV(result,traits)
-# resultsTab3 <- getOutTab_ME_CV(result3,CVMet,traits)
- # resultsTab4 <- getOutTab_ME_CV(result4,CVMet,traits)
- # resultsTab5 <- getOutTab_ME_CV(result5,CVMet,traits)
 
 getOutTab_ME_CV <- function(ME_Out_CV_Trt,CVMet,Traits){
   
@@ -7271,7 +4929,6 @@ fitMEModels_CV <- function(DT,genoDat,strainGeno,KG=NULL,KE=NULL,CVMet,k,nIter,m
 }
 
 
-#### #foreach(nTst=1:nTsts,.packages=c("BGGE","EnvRtype")) %dopar%
 
 fitMEModels_LOF_CV <- function(DT,genoDat,strainGeno,KG=NULL,KE=NULL,factVar,factr,method,fitEnvModels=FALSE,FixedTerm=Fixed,IDColsList=IDColsMEList){ 
   
@@ -7693,204 +5350,7 @@ fitMEModels_LOF_CV <- function(DT,genoDat,strainGeno,KG=NULL,KE=NULL,factVar,fac
 }
 
 
-####### 
-### Function to get kernel matrix for EMDe 
-
-get_kernel_MDe <- function(Y,KG,KE,intercept.random=FALSE,dimension_KE=NULL){
-  
-  ne = length(unique(Y$env))
-  Zg <- stats::model.matrix(~0 + gid, Y)
-  colnames(Zg) = gsub(colnames(Zg), pattern = "gid", replacement = "")
-  ng <- length(unique(Y$gid))
-  
-  K_G = KG 
-  K_E = KE
-  
-  model_b <- "MDe"
-  
- # Kde = getK(Y = Y, setKernel = K_G, model = model_b, intercept.random = intercept.random) 
-  
-  Kde = BGGE::getK(Y = Y, X= X,kernel = "GK", model = model_b, intercept.random = intercept.random) 
-  
-  
-  names(Kde)[grep(names(Kde),pattern="^G$")] <- paste0("KG_", names(Kde)[grep("G",names(Kde))])
-  names(Kde)[grep("KG_G$",names(Kde),invert = T)] <- paste0("KGE_", names(Kde)[grep("KG_G$",names(Kde),invert = T)])
-  
-  
-  obs_GxE = paste0(Y$env, ":", Y$gid) 
-  
-  K <- Kde
-  for (j in 1:length(K)) colnames(K[[j]]$Kernel) = rownames(K[[j]]$Kernel) = obs_GxE
-  
-  if(!is.null(KE)){
-    if (is.null(dimension_KE))
-      dimension_KE <- "q"
-    
-    if (dimension_KE == "q") {
-      K_Em = list()
-      Jg = matrix(1, ncol = ng, nrow = ng)
-      colnames(Jg) = rownames(Jg) = levels(Y$gid)
-      for (q in 1:length(K_E)) K_Em[[q]] = kronecker(K_E[[q]], 
-                                                     Jg, make.dimnames = T)
-      for (q in 1:length(K_Em)) K_Em[[q]] = K_Em[[q]][rownames(K_Em[[q]]) %in% 
-                                                        obs_GxE, colnames(K_Em[[q]]) %in% obs_GxE]
-    }
-    
-    if (dimension_KE == "n") {
-      K_Em <- K_E
-      for (j in 1:length(K_Em)) colnames(K_Em[[j]]) = rownames(K_Em[[j]]) = obs_GxE
-      for (q in 1:length(K_Em)) K_Em[[q]] = K_Em[[q]][rownames(K_Em[[q]]) %in% 
-                                                        obs_GxE, colnames(K_Em[[q]]) %in% obs_GxE]
-    }
-    
-    
-    h <- length(K_E)
-    n <- length(K)
-    K_e <- c()
-    for (q in 1:h) K_e[[q]] = list(Kernel = K_Em[[q]], Type = "D")
-    names(K_e) <- paste0("KE_", names(K_E))
-    
-    K_f <- Map(c, c(K, K_e)) 
-    
-  }else {K_f <- K } 
-  
-  return(K_f)
-}
-
-
-####
-
-#MM_GB = get_geno_kernel(Y,X,KG,KE,intercept.random=FALSE,model="MM",method="GB",dimension_KE=NULL)
-
-get_geno_kernel <- function(Y,X,KG,KE,intercept.random=FALSE,model,method,dimension_KE=NULL){
-  
-  ne = length(unique(Y$env))
-  Zg <- stats::model.matrix(~0 + gid, Y)
-  colnames(Zg) = gsub(colnames(Zg), pattern = "gid", replacement = "")
-  ng <- length(unique(Y$gid))
-  
-  K_G = KG 
-  K_E = KE
-  
-  model_b <- model
-  
-  if(is.null(KG)){
-    if(method=="GB"){
-      K= BGGE:getK(Y = Y,X=X, kernel = "GB", model = model_b, intercept.random = intercept.random) 
-    }else if(method=="GK"){
-      K = BGGE::getK(Y = Y, X= X,kernel = "GK", model = model_b, intercept.random = intercept.random) 
-    }
-  }else if(!is.null(KG)){
-    
-    K= BGGE::getK(Y = Y, setKernel = K_G, model = model_b, intercept.random = intercept.random) 
-  }
-  
-  names(K)[grep(names(K),pattern="^G$")] <- paste0("KG_", names(K)[grep("^G$",names(K))])
-  names(K)[grep("KG_G$",names(K),invert = T)] <- paste0("KGE_", names(K)[grep("KG_G$",names(K),invert = T)])
-  
-  obs_GxE = paste0(Y$env, ":", Y$gid) 
-  
-  for (j in 1:length(K)) colnames(K[[j]]$Kernel) = rownames(K[[j]]$Kernel) = obs_GxE
-  
-  if(!is.null(KE)){
-    if (is.null(dimension_KE))
-      dimension_KE <- "q"
-    
-    if (dimension_KE == "q") {
-      K_Em = list()
-      Jg = matrix(1, ncol = ng, nrow = ng)
-      colnames(Jg) = rownames(Jg) = levels(Y$gid)
-      for (q in 1:length(K_E)) K_Em[[q]] = kronecker(K_E[[q]], 
-                                                     Jg, make.dimnames = T)
-      for (q in 1:length(K_Em)) K_Em[[q]] = K_Em[[q]][rownames(K_Em[[q]]) %in% 
-                                                        obs_GxE, colnames(K_Em[[q]]) %in% obs_GxE]
-    }
-    
-    if (dimension_KE == "n") {
-      K_Em <- K_E
-      for (j in 1:length(K_Em)) colnames(K_Em[[j]]) = rownames(K_Em[[j]]) = obs_GxE
-      for (q in 1:length(K_Em)) K_Em[[q]] = K_Em[[q]][rownames(K_Em[[q]]) %in% 
-                                                        obs_GxE, colnames(K_Em[[q]]) %in% obs_GxE]
-    }
-    
-    
-    h <- length(K_E)
-    n <- length(K)
-    K_e <- c()
-    for (q in 1:h) K_e[[q]] = list(Kernel = K_Em[[q]], Type = "D")
-    names(K_e) <- paste0("KE_", names(K_E))
-    
-    K_f <- Map(c, c(K, K_e)) 
-    
-  }else {K_f <- K } 
-  
-  return(K_f)
-}
-
-
 #### Function to extract variance components and estimate CI..
-
-# Vcomp.BGGE <- function(model, env, gid, digits = digits, 
-                       # alfa = 0.1){
-  # t = length(unique(gid))
-  # e = length(unique(env))
-  # n = t * e
-  # K = model$K
-  # size = length(K)
-  # comps = data.frame(matrix(NA, ncol = 3, nrow = size))
-  # VarE = data.frame(matrix(NA, ncol = 3, nrow = 1))
-  # names(comps) = names(VarE) = c("K", "Var", "SD.var")
-  # for (k in 1:size) {
-    # comps[k, 1] = names(K)[k]
-    # comps[k, 2] = round(K[[k]]$varu, digits)
-    # comps[k, 3] = round(K[[k]]$varu.sd, digits)
-  # }
-  # VarE[1, 1] = "Residual"
-  # VarE[1, 2] = round(model$varE, digits)
-  # VarE[1, 3] = round(model$varE.sd, digits)
-  # comps = rbind(comps, VarE)
-  # comps$Type <- comps$K
-  # comps$Type[grep(comps$K, pattern = "KGE_")] = "GxE"
-  # comps$Type[grep(comps$K, pattern = "KG_")] = "Genotype (G)"
-  # comps$Type[grep(comps$K, pattern = "^E$")] = "GxE"
-  # comps$Type[grep(comps$K, pattern = "KE_")] = "Environment (E)"
-  # comps$CI_upper = NA
-  # comps$CI_lower = NA
-  # ENV = which(comps$Type %in% "Environment (E)")
-  # GID = which(comps$Type %in% "Genotype (G)")
-  # GE = which(comps$Type %in% "GxE")
-  # R = which(comps$Type %in% "Residual")
-  
-  # #### Upper CI
-  # comps$CI_upper[ENV] = (n - e) * comps$Var[ENV]/qchisq((alfa/2), 
-                                                        # n - e)
-  # comps$CI_upper[GID] = (n - t) * comps$Var[GID]/qchisq((alfa/2), 
-                                                        # n - t)
-  # comps$CI_upper[GE] = (n - t - e) * comps$Var[GE]/qchisq((alfa/2), 
-                                                          # n - t - e)
-  # comps$CI_upper[R] = (n - t - e) * comps$Var[R]/qchisq((alfa/2), 
-                                                        # n - t - e)
-  
-  # #### Lower CI
-  # comps$CI_lower[ENV] = (n - e) * comps$Var[ENV]/qchisq((1 - 
-                                                           # alfa/2), n - e)
-  # comps$CI_lower[GID] = (n - t) * comps$Var[GID]/qchisq((1 - 
-                                                           # alfa/2), n - t)
-  # comps$CI_lower[GE] = (n - t - e) * comps$Var[GE]/qchisq((1 - 
-                                                             # alfa/2), n - t - e)
-  # comps$CI_lower[R] = (n - t - e) * comps$Var[R]/qchisq((1 - 
-                                                           # alfa/2), n - t - e)
-  
-  
-  # comps$CI_upper = round(comps$CI_upper, digits)
-  # comps$CI_lower = round(comps$CI_lower, digits)
-  # comps <- comps[, c(4, 1:2, 6, 5, 3)]
-  
-  # p = c("KG_", "KE_", "KGE_")
-  # for (i in 1:3) comps$K = gsub(x = comps$K, pattern = p[i], 
-                                # replacement = "")
-  # return(comps)
-# }
 
 
 
@@ -9150,198 +6610,8 @@ extract_GIS_terra <- function(covraster = NULL, Latitude = NULL, Longitude = NUL
 }
 
 
-getFreq_Alleles <- function(GenoTable){
 
-
-	nMarkers <- dim(GenoTable)[1]
-	nIndividuals <- dim(GenoTable)[2]
-	n_alleles <- 2*nIndividuals
-
-	FreqList <- lapply(1:ncol(GenoTable),function(j){ 
-		p_2_P <- length(which(GenoTable[,j]==2))
-		p_1_H <- length(which(GenoTable[,j]==1))
-		p_0_Q <- length(which(GenoTable[,j]==0))
-
-		count_1 <- ((2*p_2_P)+p_1_H )
-		count_0 <- ((2*p_0_Q)+p_1_H )
-
-		Freq_1 <- count_1/n_alleles
-		Freq_0 <- count_0/n_alleles
-		
-		return(list(Freq_1,Freq_0))
-	})
-     
-	 Freq_1_Vec <- unlist(lapply(FreqList,function(x) x[[1]]))
-     Freq_0_Vec <- unlist(lapply(FreqList,function(x) x[[2]]))
-	 Freq_Tab <- rbind.data.frame(Freq_1_Vec,Freq_0_Vec)
-	
-	return(Freq_Tab)
-
-}
-
-
-
-numMAF <- function(Geno,MAFTh){ 
-   
-   AF_Tab <- getFreq_Alleles(Geno)
-   MAFVec <-  apply(AF_Tab,2,function(x) min(as.numeric(x)))
-   numMAF_LT <- length(which(MAFVec <= MAFTh))
-   return(numMAF_LT)
-}
-
-numMissSites <- function(GenoT,missSitesTH){ 
-
-     Geno <- GenoT[,-c(1:5)]
-     nInd <- ncol(Geno)
-	 nSites <- nrow(Geno)
-	 
-	 NALen <- apply(Geno,1,function(x) length(which(is.na(x))))
-	 numMissingSites <- length(which(NALen >= (missSitesTH*nInd)))
-	 
-	 return(numMissingSites)
- 
- }
- 
- 
- 
-numMissInd <- function(Geno,missIndTH){ 
-
-  nInd <- ncol(Geno)
-  nSites <- nrow(Geno)
- 
-  NALen <- as.vector(apply(Geno,2,function(x) length(which(is.na(x)))))
-  numMissingInd <- length(which(NALen >= missIndTH*nSites))
- 
- return(numMissingInd)
- 
-} 
-
-getGenoDiff <- function(Geno1,Geno2){ 
-
-  DiffInd <- abs(ncol(Geno1)-ncol(Geno2)) 
-  DiffSites <- abs(nrow(Geno1)-nrow(Geno2))
-  
-  return(list(DiffSites,DiffInd))
-  
- }
-
-
-getGenoQCStats <- function(GenoT){ 
- 
-  Geno <- GenoT[,-c(1:5)]
-  nInd <- ncol(Geno)
-  nSites <- nrow(Geno)
-  
-  missNum <- sum(as.vector(apply(Geno,2,function(x) length(which(is.na(x))))))
-  missFrac <- round(missNum/(nInd*nSites),digits=3)
-  #missFrac <- (length(which(is.na(as.vector(Geno))))) / (length(as.vector(Geno)))
-  
-  code <- paste(names(table(apply(Geno,2,as.numeric))),sep="-",collapse="")
-  
-  genoLine <- paste("The genotype table has genotype scores for ", nInd," genotypes and ", nSites, " markers. \n",sep="")
-  genoCodingLine <- paste("The genotype scores are coded in ",code," format. \n",sep="")
-  missScoresLines <- paste(missFrac*100," % of the genotype scores in the table have missing values. \n",sep="") 
-  outMsg <- paste(genoLine,genoCodingLine,missScoresLines,sep="")
-  
-  return(outMsg)
-}
-  
- 
-    
-getGenoQCStatsFilt1 <- function(GenoT,GenoFilt1T,missSitesTH,MAFTH){ 
-
-  Geno <- GenoT[,-c(1:5)]
-  GenoFilt1 <- GenoFilt1T[,-c(1:5)]
-
-
-
-  # missSitesGTH <- numMissSites(Geno,missSitesTH)
-  # mafLTH <- numMAF(Geno,MAFTH)
-  
-  nInd <- ncol(GenoFilt1)
-  nSites <- nrow(GenoFilt1)
-  code <- paste(names(table(apply(GenoFilt1,2,as.numeric))),sep="-",collapse="")
-  
-  diffStats <- getGenoDiff(Geno,GenoFilt1)
-  
-  genoLine <- paste("The genotype table has genotype scores for ", nInd," genotypes and ", nSites, " markers. \n",sep="")
-  genoCodingLine <- paste("The genotype scores are coded in ",code, " format. \n",sep="")
-  # MAFLine <- paste(mafLTH," markers have MAF less than ",MAFTH, " threshold. \n",sep="\t")
-  # missSiteLine <- paste(missSitesGTH," markers have missing values in more than ",missSitesTH*100," % of the genotypes. \n",sep="")
-  filtLine <- paste(diffStats[[2]]," genotypes and ",diffStats[[1]]," markers have been removed in the filtered table. \n")
-  #MAFLine,missSiteLine,
-  outMsg <- paste(genoLine,genoCodingLine,filtLine,sep="")
-  
-  return(outMsg)
-}
- 
-
-
-getGenoQCStatsFilt2 <- function(GenoFilt1T,GenoFilt2T,missIndTH){ 
-
-  GenoFilt1 <- GenoFilt1T[,-c(1:5)]
-  GenoFilt2 <- GenoFilt2T[,-c(1:5)]
-  
-  nInd <- ncol(GenoFilt2)
-  nSites <- nrow(GenoFilt2)
-  diffStats <- getGenoDiff(GenoFilt1,GenoFilt2)
-  code <- paste(names(table(apply(GenoFilt2,2,as.numeric))),sep="-",collapse="")
-  
- # missIndGTH <- numMissInd(GenoFilt1,missIndTH)
-  
-  
-  genoLine <- paste("The genotype table has genotype scores for ", nInd," genotypes and ", nSites, " markers. \n",sep="")
-  genoCodingLine <- paste("The genotype scores are coded in ",code, " format. \n",sep="")
- # missIndLine <- paste(missIndGTH," genotypes had missing values in more than ",missIndTH*100," % of the markers. \n",sep="")
-  filtLine <- paste(diffStats[[2]]," genotypes and ",diffStats[[1]]," markers have been removed in the filtered table. \n")
-  #missIndLine,
-  outMsg <- paste(genoLine,genoCodingLine,filtLine,sep="")
-  
-  return(outMsg)
-}
-
-
-####
-
-getGenoImp1Stats <- function(Geno_DF,GenoImp_DF1){ 
-   
-  Geno <- Geno_DF[,-c(1:5)]
-  nInd <- ncol(Geno)
-  nSites <- nrow(Geno)
-     
-  GenoImp <- GenoImp_DF1[,-c(1:5)]
-  nInd_I <- ncol(GenoImp)
-  nSites_I <- nrow(GenoImp)
-  
-  missNum <- sum(as.vector(apply(Geno,2,function(x) length(which(is.na(x))))))
-  missFrac <- round(missNum/(nInd*nSites),digits=3)
-  code <- paste(names(table(apply(Geno,2,as.numeric))),sep="-",collapse="")
-
-  
-  
-  missNumI <- sum(as.vector(apply(GenoImp,2,function(x) length(which(is.na(x))))))
-  missFracI <- round(missNumI/(nInd_I*nSites_I),digits=3)
-  codeI <- paste(names(table(apply(GenoImp,2,as.numeric))),sep="-",collapse="")
-
-  diffStats <- getGenoDiff(Geno,GenoImp)
-  
-  breakLine0 <- "Input Genotype Table \n"
-  genoLine <- paste("The input genotype table has genotype scores for ", nInd," genotypes and ", nSites, " markers. \n",sep="")
-  genoCodingLine <- paste("The genotype scores are coded in ",code," format. \n",sep="")
-  missScoresLines <- paste(missFrac*100," % of the genotype scores in the table have missing values. \n",sep="") 
-  breakLine1 <- "\n"
-  breakLine2 <- "Imputed Genotype Table \n"
-  genoLineI <- paste("The imputed genotype table has genotype scores for ", nInd_I," genotypes and ", nSites_I, " markers. \n",sep="")
-  genoCodingLineI <- paste("The genotype scores in the imputed table are coded in ",codeI," format. \n",sep="")
-  missScoresLinesI <- paste(missFracI*100," % of the genotype scores in the table have missing values. \n",sep="") 
-  
-  filtLine <- paste(diffStats[[2]]," genotypes and ",diffStats[[1]]," markers have been removed in the imputed compared to the input table. \n")
-
-  
-  outMsg <- paste(breakLine0,genoLine,genoCodingLine,missScoresLines,breakLine1,breakLine2,genoLineI,genoCodingLineI,missScoresLinesI,filtLine,sep="")
- 
-}
-   
+### summarize CV Fits 
 
 
 summarize_ME_CV_fits <- function(
@@ -9599,8 +6869,7 @@ metrics_summary$model <- factor(level_mapping_mod[metrics_summary$model])
 }
 
 
-
-
+####
 
 summarize_ME_CV_fits_V0 <- function(
   fit_obj,          # output from fitMEModels_CV_fits()
@@ -9876,11 +7145,9 @@ metrics_summary <- if (nrow(metrics_long)) {
 }
 
 
+### fit_DTfold
 
-
-### 
-
-getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,factVar,K,NIter,KMethod="Linear",FitEnvModels=FALSE,Reaction=FALSE,dimension_KE=NULL,
+getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,factVar="Env",K,NIter,KMethod="Linear",FitEnvModels=FALSE,Reaction=FALSE,dimension_KE=NULL,
   bandwidth = 1,quantil = 0.5,fixedME,envVar,IDColsME,IDColME,LocME,YrME,b_iter = 1000,b_burnin = 200,b_thin = 10,b_tol = 1e-10,b_R2 = 0.5, b_digits = 4){
 
  print("ME_CV_In")
@@ -9910,7 +7177,7 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
  
   if(LocME == "All"){
 		DT_1A <- DT_1
-	 }else if(LocME != "All"){
+  }else if(LocME != "All"){
 	    locInd <- which(DT_1$Loc %in% LocME)
 		DT_1A <- DT_1[locInd,]
   } 
@@ -9925,7 +7192,8 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
 #### 
   
   DT_2 <- DT_1B
-  dim(DT_2)
+  #dim(DT_2)
+  
   DT_2$Loc <- as.factor(DT_2$Loc) 
   Loc <- levels(factor(DT_2$Loc))
   
@@ -9943,13 +7211,18 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
   selIDColInd0 <- match(c(EnvVar,LineID,UniqID),IDColsME)
   if(anyNA(selIDColInd0)) selIDColInd <- selIDColInd0[!is.na(selIDColInd0)] else selIDColInd <- selIDColInd0
   
+  
   colnames(DT_2)[selColInd] <- c("env","gid","value","uniqID") 
-  loc <- levels(factor(DT_2$env))
+  print(selIDColInd0)
+  
   
   IDColsMEMod <- IDColsME
   IDColsMEMod[selIDColInd] <- c("env","gid","uniqID")
+  print(IDColsMEMod)
+  print(IDColsMEMod[selIDColInd])
   
- ## Modify all modified vars
+  
+## Modify all modified vars
   
   factInd <- which(IDColsME %in% factVar)
   factVarMod <- factVar
@@ -9972,16 +7245,14 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
   ord <- order(DT_2$env, DT_2$gid)
   DT_2_ord <- DT_2[ord, , drop = FALSE]
   
-  
-  
 ### 
     
-   if(CVMet=="CV_LOFO"){
+  if(CVMet=="CV_LOFO"){
 	   print(paste("Running Leave One ",factVarMod," Out CV",sep=""))
 	   factorsVar <- levels(factor(DT_2[,factVarMod]))
-   }else if(CVMet!= "CV_LOFO"){
+  }else if(CVMet!= "CV_LOFO"){
 	   print(paste("Running ",CVMet,"cross validation",sep=""))
-   }
+  }
  
 ###
 
@@ -10006,7 +7277,7 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
   getTstIndices_CV_Data <- function(DT_2B, CVMet, nIter = 5, k = 5,cvFactVar = NULL,
                                    id_col = "gid", env_col = "env", y_col = "value",
                                    base_seed = 125L,
-                                   cv00_partial_prop = 0.2) {
+                                   cv00_partial_prop = 0.2){
 
  
    
@@ -10135,7 +7406,8 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
           # not enough rows to mask -> keep in training for all folds
           fold_assign[rows_g] <- 0L
         } else {
-          # distribute rows of this genotype over folds (disjoint)
+          
+		  # distribute rows of this genotype over folds (disjoint)
           # perm <- sample(rows_g, m)
           # base <- m %/% k; r <- m %% k
           # sizes <- rep(base, k); if (r > 0) sizes[seq_len(r)] <- sizes[seq_len(r)] + 1L
@@ -10600,9 +7872,9 @@ idx <- as.data.frame(idx)
   ))
 }
 
-
 	
 	ME_CV <- fitMEModels_CV_fits(DT_2_ord,genoDat,strainGeno,KG=KG,KE=ke,Fixed=fixedMEMod,CVMet,K,NIter,FactVar=factVarMod,method=KMethod,Reaction= Reaction,dimension_KE,bandwidth = bandwidth,quantil = quantil,trait = NULL,store_full_fits = FALSE, b_iter = b_iter,b_burnin = b_burnin,b_thin = b_thin,b_tol = b_tol,b_R2 = b_R2, b_digits = b_digits)
+	
 	ME_Out_CV_Trt[[nTrt]] <- ME_CV
    
     DT_2_List[[nTrt]] <- DT_2_ord
@@ -11037,242 +8309,6 @@ fitMEModels_LOFO_Pred <- function(DT_1_Filt_List,genoDat_List,traits,KG = NULL,K
 
 
 #############################################
-
-
- # for(sampRepNo in 1:nSampleReps){
-  
-	  # DT_2_msk <- MaskedData$DT_masked[[sampRepNo]]
-	  # #Test_Idx <- MaskedData$test_idx[[sampRepNo]]
-	  
-	  # # --- Response and keys ---
-	  # Y   <- DT_2_msk[, c("env", "gid", "value")]
-	  # y   <- "value"
-	  # gid <- "gid"
-	  # env <- "env"
-
-	  # # --- Genotype matrix: align EXACTLY to Y$gid (order & size), error if missing ---
-	  # idx <- match(Y$gid, rownames(genoDat))
-	  # if (anyNA(idx)) {
-		# missing_g <- unique(Y$gid[is.na(idx)])
-		# stop("These gids in DT_2B$gid are missing in genoDat: ",
-			 # paste(head(missing_g, 10), collapse = ", "),
-			 # if (length(missing_g) > 10) " ...")
-	  # }
-	  # X <- genoDat[idx, , drop = FALSE]
-
-	  # # If a kernel is provided, ignore KMethod inside kernel builders
-	  # KMethod2 <- if (!is.null(KG)) NULL else KMethod
-
-	  # # Helper: safe pick column if present
-	  # .pick <- function(D, nm_try, fallback = NA_character_) {
-		# for (nm in nm_try) if (nm %in% names(D)) return(D[[nm]])
-		# return(rep(fallback, nrow(D)))
-	  # }
-
-	# ne <- length(unique(Y$env))
-
-    # if (ne > 1){
-    # # --- Build kernels ---
-    # MM  <- get_kinship_kernels(
-      # Y, X, K_G = KG, K_E = KE, intercept.random = FALSE,
-      # model = "MM", method = KMethod2, dimension_KE = NULL,
-      # bandwidth = 1, quantil = 0.5, reaction = Reaction
-    # )
-    # MDs <- get_kinship_kernels(
-      # Y, X, K_G = KG, K_E = KE, intercept.random = FALSE,
-      # model = "MDs", method = KMethod2, dimension_KE = NULL,
-      # bandwidth = 1, quantil = 0.5, reaction = Reaction
-    # )
-    # MDe <- get_kinship_kernels(
-      # Y, X, K_G = KG, K_E = KE, intercept.random = FALSE,
-      # model = "MDe", method = KMethod2, dimension_KE = NULL,
-      # bandwidth = 1, quantil = 0.5, reaction = Reaction
-    # )
-
-    # # --- Fixed effects & NE aligned to design ---
-    # # model.matrix(~0+env) creates columns in the order of levels(DT_2B$env)
-    
-	# lev_env <- levels(DT_2_msk$env)
-    # print(colnames(DT_2_msk))
-	# print(paste("fixMEMOd",fixedMEMod))
-	# fixed   <- model.matrix(as.formula(paste("~ 0 + ",fixedMEMod,sep="")), DT_2_msk)
-    # NE_tab  <- table(DT_2_msk$env)
-    # NE      <- as.integer(NE_tab[lev_env])  # aligned to design
-	
-	# addCol <- factVarMod
-	# uniqid <- "uniqID"
- 
-    # # --- Fit models ---
-    # fit_MM  <- fit_kernel_models(y = y, env = env, gid = gid,uniqID=uniqid, Data = DT_2_msk, random = MM,  fixed = fixed, engine="BGGE",addCol= addCol,verbose=TRUE,iterations = b_iter, burnin = b_burnin, thining = b_thin, tol = b_tol, R2 = b_R2,digits= b_digits)
-    # fit_MDs <- fit_kernel_models(y = y, env = env, gid = gid,uniqID=uniqid, Data = DT_2_msk, random = MDs, fixed = fixed, engine="BGGE",addCol= addCol,verbose=TRUE,iterations = b_iter, burnin = b_burnin, thining = b_thin, tol = b_tol, R2 = b_R2,digits= b_digits)
-    # fit_MDe <- fit_kernel_models(y = y, env = env, gid = gid,uniqID=uniqid, Data = DT_2_msk, random = MDe, fixed = fixed, engine="BGGE",addCol= addCol,verbose=TRUE,iterations = b_iter, burnin = b_burnin, thining = b_thin, tol = b_tol, R2 = b_R2,digits= b_digits)
-       
-
-    # # Optional rounding for integer trait
-    # if (identical(trait, "Maturity.rating")) {
-      # fit_MM$yHat   <- round(fit_MM$yHat, 0)
-      # fit_MDs$yHat  <- round(fit_MDs$yHat, 0)
-      # fit_MDe$yHat  <- round(fit_MDe$yHat, 0)
-    # }
-
-   
-    # # --- Correlations ---
-
-    # DT_Out <- fit_MM$dat 	
-    # Test_Idx <- which(DT_Out$isTest == 1)
-
-	# # DT_Out_factrIndices2 <- which(as.character(DT_Out[,"addCol"]) %in% factrLev)
-    # obs_factr <- DT_Out[Test_Idx, "Obs"]
-	
-	# # --- Predictions on test rows ---
-    # pred_MM_factr  <- fit_MM$yHat[Test_Idx]
-    # pred_MDs_factr <- fit_MDs$yHat[Test_Idx]
-    # pred_MDe_factr <- fit_MDe$yHat[Test_Idx]
-
-	# # --- Variance components ---
-    # varMM_LOT_CV  <- fit_MM$VarComp
-    # varMDs_LOT_CV <- fit_MDs$VarComp
-    # varMDe_LOT_CV <- fit_MDe$VarComp
-
-    # # --- Assemble outputs (consistent column names) ---
-   
-    # fit_MM_df  <- data.frame(
-	                         # UniqID = DT_Out[Test_Idx, "uniqID"],
-							 # Strain = DT_Out[Test_Idx, "gid"],
-                             # Env    = DT_Out[Test_Idx, "env"],
-                             # Obs    = obs_factr,
-                             # Pred   = pred_MM_factr,  
-							 # row.names = NULL)
-
-    # fit_MM_df[[factrVar]] <- DT_Out[Test_Idx, "addCol"]							 
-	
-  							 
-	# fit_MDs_df <- data.frame(
-							# UniqID = DT_Out[Test_Idx, "uniqID"],
-							# Strain = DT_Out[Test_Idx, "gid"],
-							# Env    = DT_Out[Test_Idx, "env"],
-							# Obs    = obs_factr,
-							# Pred   = pred_MDs_factr,
-							# row.names = NULL
-				  # )
-					
-	# fit_MDs_df[[factrVar]] <- DT_Out[Test_Idx, "addCol"]
-							 
-							 
-    # fit_MDe_df <- data.frame(
-							 # UniqID = DT_Out[Test_Idx, "uniqID"],
-							 # Strain = DT_Out[Test_Idx, "gid"],
-                             # Env    = DT_Out[Test_Idx, "env"],
-                             # Obs    = obs_factr,
-                             # Pred   = pred_MDe_factr, row.names = NULL)
-							 
-    # fit_MDe_df[[factrVar]] <- DT_Out[Test_Idx, "addCol"]
-
-   # if(sampRepNo ==1){
-      # fit_MM_df_Out <- fit_MM_df
-	  # fit_MDs_df_Out <- fit_MDs_df
-	  # fit_MDe_df_Out <- fit_MDe_df
-	  
-   # }else if(sampRepNo>1){
-      # fit_MM_df_Out <- rbind.data.frame(fit_MM_df_Out,fit_MM_df)
-	  # fit_MDs_df_Out <- rbind.data.frame(fit_MDs_df_Out,fit_MDs_df)
-	  # fit_MDe_df_Out <- rbind.data.frame(fit_MDe_df_Out,fit_MDe_df)
-   # }
-
-  # } else {
-  
-    # # --- Single environment branch ---
-    # SM <- get_kinship_kernels(Y, X, K_G= KG, K_E=NULL, intercept.random = FALSE,
-      # model = "SM", method = KMethod2, dimension_KE = NULL, bandwidth = 1, quantil = 0.5, reaction = Reaction)
-   
-    # fixed <- model.matrix(~ 1, DT_2)
-
-    # fit_SM <- fit_kernel_models(y = y, env = env, gid = gid,uniqID=uniqid, data = DT_2, random = SM, fixed = fixed,engine="BGGE",addCol= addCol,verbose=TRUE,iterations = b_iter, burnin = b_burnin, thining = b_thin, tol = b_tol, R2 = b_R2,digits= b_digits)
-
-    # if (identical(trait, "Maturity.rating")) {
-      # fit_SM$yHat <- round(fit_SM$yHat, 0)
-    # }
-	
-	# DT_Out <- fit_SM$dat 	
-	
-	# Test_Idx <- which(as.character(DT_Out[,"addCol"]) %in% factrLev)
-    # obs_factr <- DT_Out[Test_Idx, "Obs"]
-
-    # pred_SM_factr    <- fit_SM$yHat[Test_Idx]
-    # obs_factr        <- DT_Out[Test_Idx, "Obs"]
-    # corSM_LOT_CV   <- cor(pred_SM_factr, obs_factr, use = "pairwise.complete.obs")
-    # varSM_LOT_CV   <- fit_SM$VarComp
-
-
-    					
-	# fit_SM_df  <- data.frame(Strain = DT_Out[Test_Idx, "gid"],
-                             # Env    = DT_Out[Test_Idx, "env"],
-                             # Obs    = obs_factr,
-                             # Pred   = pred_SM_factr,  
-							 # row.names = NULL)
-
-    # fit_SM_df[[factrVar]] <- DT_Out[Test_Idx, "addCol"]	
-
-    # if(sampRepNo ==1){
-      # fit_SM_df_Out <- fit_SM_df
-    # }else{ 
- 	  # fit_SM_df_Out <- rbind.data.frame(fit_SM_df_Out,fit_SM_df)
-    # }
-  # }
- # }
-  
-  # if(ne >1){
-  
-     # corMM_LOT_CV  <- cor(fit_MM_df_Out$Pred,fit_MM_df_Out$Obs, use = "pairwise.complete.obs")
-     # corMDs_LOT_CV <- cor(fit_MDs_df_Out$Pred,fit_MDs_df_Out$Obs, use = "pairwise.complete.obs")
-	 # corMDe_LOT_CV <- cor(fit_MDe_df_Out$Pred,fit_MDe_df_Out$Obs, use = "pairwise.complete.obs")
-   	   
-     # cor_LOT_CV_List  <- list(MM = corMM_LOT_CV, MDs = corMDs_LOT_CV, MDe = corMDe_LOT_CV)
-     # var_LOT_CV_List  <- list(MM = varMM_LOT_CV, MDs = varMDs_LOT_CV, MDe = varMDe_LOT_CV)
-     # fit_Out_LOT_CV_List <- list(MM = fit_MM_df_Out, MDs = fit_MDs_df_Out, MDe = fit_MDe_df_Out)
-  # }else if(ne==1){
-  
-    # cor_LOT_CV_List     <- list(SM = corSM_LOT_CV_Out)
-    # var_LOT_CV_List     <- list(SM = varSM_LOT_CV_Out)
-    # fit_Out_LOT_CV_List <- list(SM = fit_SM_df_Out)
-  # }
- # for(rep in seq_len(nSampleReps)){
-	
-	 # set.seed(base_seed + rep)
-     # k <- n_factrs
-	 # fact_lev <- unq_factrs
-     
-	 # # factrVar
-     # # per-fold results
-
-     # DT_list   <- vector("list", k)
-     # tr_list   <- vector("list", k)
-     # tst_list  <- vector("list", k)
-
-     # factr_mask <- DT_2_ord[[fact_col]] %in% maskFactrLev
-     # factrIndices <- which(factr_mask) # same rows in 2B; we only NA-out the value col 
-
-  	 # nMask <- round(length(factrIndices)*maskProp,digits=0)
-	 # maskfactrIndices <- sample(factrIndices,nMask,replace=FALSE)
-	
-	
-	# ###		
-	 # test_rows <- maskfactrIndices
-	 # train_rows <- setdiff(seq_len(N), test_rows)
-     
-	 # DT_f <- DT_2_ord
-     # DT_f[[y_col]][test_rows] <- NA
-
-
-     # DT_masked_rep[[rep]] <- DT_f
-     # train_idx_rep[[rep]] <- train_rows
-     # test_idx_rep [[rep]] <- test_rows
-  
-   # }
-###############
-
-
-####
 
 fitMEModels_KFoldCV_V5 <- function(DT,genoDat,strainGeno,KG=NULL,KE=NULL,tstVar,tst,K,NRep,KMethod,Reaction=FALSE,trait){ 
 
