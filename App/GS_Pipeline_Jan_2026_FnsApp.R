@@ -8041,20 +8041,17 @@ fitMEModels_LOFO_Pred <- function(DT_1_Filt_List,genoDat_List,traits,KG = NULL,K
   factInd <- which(IDColsME %in% factrVar)
   factVarMod <- factrVar
   factVarMod <- IDColsMEMod[factInd]
-  
-##  
-  fixInd <- which(IDColsME %in% fixedME)
-  fixedMEMod <-  IDColsMEMod[fixInd] 
-
-##  
-  ke <- KE
-  strainGeno <- rownames(genoDat)
 
 ##
+  fixInd <- which(IDColsME %in% fixedME)
+  fixedMEMod <-  IDColsMEMod[fixInd]
+
+  strainGeno <- rownames(genoDat)
+
   IDColsMEList <- list(IDColsME,IDColsMEMod)
   names(IDColsMEList) <- c("IDCols","IDColsMod")
-  
-### 
+
+###
 
   fact_col <- which(colnames(DT_2) %in% factVarMod) 
   id_col = "gid"
@@ -8086,14 +8083,9 @@ fitMEModels_LOFO_Pred <- function(DT_1_Filt_List,genoDat_List,traits,KG = NULL,K
   DT_masked_rep <- vector("list", nSampleReps)
   train_idx_rep <- vector("list", nSampleReps)
   test_idx_rep  <- vector("list", nSampleReps)
-  novel_gid_rep <- vector("list", nSampleReps)
 
-  base_seed <- 125 
-    
-  cor_LOT_CV_List_reps <- list()
-  var_LOT_CV_List_reps <- list()
-  fit_Out_LOT_CV_List_reps <- list() 
-  
+  base_seed <- 125
+
   ord <- order(DT_2$env,DT_2$gid)
   DT_2_ord <- DT_2[ord,,drop=FALSE]
   
@@ -8187,20 +8179,23 @@ fitMEModels_LOFO_Pred <- function(DT_1_Filt_List,genoDat_List,traits,KG = NULL,K
 	fit_MDe_df_Out <- NULL
 	fit_SM_df_Out  <- NULL
 
-	varMM_LOT_CV  <- varMDs_LOT_CV <- varMDe_LOT_CV <- NULL
-	corSM_LOT_CV  <- varSM_LOT_CV  <- NULL
+	# VarComp collectors — nested by rep; inner lists accumulate per-fold entries
+	varMM_by_rep  <- vector("list", nSampleReps)
+	varMDs_by_rep <- vector("list", nSampleReps)
+	varMDe_by_rep <- vector("list", nSampleReps)
+	varSM_by_rep  <- vector("list", nSampleReps)
 
 	for (sampRepNo in seq_len(nSampleReps)) {
 
 	  DT_lists  <- MaskedData$DT_masked[[sampRepNo]]
-	  tr_lists  <- MaskedData$train_idx[[sampRepNo]]
-	  tst_lists <- MaskedData$test_idx [[sampRepNo]]
+
+	  # Per-rep fold collectors
+	  varMM_folds_r  <- list(); varMDs_folds_r <- list(); varMDe_folds_r <- list()
+	  varSM_folds_r  <- list()
 
 	  for (f in seq_along(DT_lists)) {
 
-		DT_f   <- DT_lists[[f]]
-		tr_idx <- tr_lists[[f]]
-		ts_idx <- tst_lists[[f]]
+		DT_f <- DT_lists[[f]]
 
 		# Response and keys
 		y <- "value"; gid <- "gid"; env <- "env"
@@ -8275,14 +8270,15 @@ fitMEModels_LOFO_Pred <- function(DT_1_Filt_List,genoDat_List,traits,KG = NULL,K
 		  pred_MDs_factr <- fit_MDs$yHat[Test_Idx]
 		  pred_MDe_factr <- fit_MDe$yHat[Test_Idx]
 
-		  varMM_LOT_CV  <- fit_MM$VarComp
-		  varMDs_LOT_CV <- fit_MDs$VarComp
-		  varMDe_LOT_CV <- fit_MDe$VarComp
+		  varMM_folds_r [[length(varMM_folds_r)+1]]  <- fit_MM$VarComp
+		  varMDs_folds_r[[length(varMDs_folds_r)+1]] <- fit_MDs$VarComp
+		  varMDe_folds_r[[length(varMDe_folds_r)+1]] <- fit_MDe$VarComp
 
 		  mm_df <- data.frame(
 			UniqID = DT_Out[[uniqid]][Test_Idx],
 			Strain = DT_Out[[gid]][Test_Idx],
 			Env    = DT_Out[[env]][Test_Idx],
+			Rep	   = sampRepNo,
 			Obs    = obs_factr,
 			Pred   = pred_MM_factr
 		  )
@@ -8292,6 +8288,7 @@ fitMEModels_LOFO_Pred <- function(DT_1_Filt_List,genoDat_List,traits,KG = NULL,K
 			UniqID = DT_Out[[uniqid]][Test_Idx],
 			Strain = DT_Out[[gid]][Test_Idx],
 			Env    = DT_Out[[env]][Test_Idx],
+			Rep	   = sampRepNo,
 			Obs    = obs_factr,
 			Pred   = pred_MDs_factr
 		  )
@@ -8301,6 +8298,7 @@ fitMEModels_LOFO_Pred <- function(DT_1_Filt_List,genoDat_List,traits,KG = NULL,K
 			UniqID = DT_Out[[uniqid]][Test_Idx],
 			Strain = DT_Out[[gid]][Test_Idx],
 			Env    = DT_Out[[env]][Test_Idx],
+			Rep	   = sampRepNo,
 			Obs    = obs_factr,
 			Pred   = pred_MDe_factr
 		  )
@@ -8335,13 +8333,13 @@ fitMEModels_LOFO_Pred <- function(DT_1_Filt_List,genoDat_List,traits,KG = NULL,K
 		  obs_factr   <- DT_Out$Obs[Test_Idx]
 		  pred_SM     <- fit_SM$yHat[Test_Idx]
 
-		  corSM_LOT_CV <- cor(pred_SM, obs_factr, use = "pairwise.complete.obs")
-		  varSM_LOT_CV <- fit_SM$VarComp
+		  varSM_folds_r[[length(varSM_folds_r)+1]] <- fit_SM$VarComp
 
 		  sm_df <- data.frame(
 			UniqID = DT_Out[[uniqid]][Test_Idx],
 			Strain = DT_Out[[gid]][Test_Idx],
 			Env    = DT_Out[[env]][Test_Idx],
+			Rep	   = sampRepNo,
 			Obs    = obs_factr,
 			Pred   = pred_SM
 		  )
@@ -8350,20 +8348,55 @@ fitMEModels_LOFO_Pred <- function(DT_1_Filt_List,genoDat_List,traits,KG = NULL,K
 		  fit_SM_df_Out <- rbind(fit_SM_df_Out, sm_df)
 		}
 	  } # folds
+
+	  # Save this rep's fold-level VarComps
+	  varMM_by_rep [[sampRepNo]] <- varMM_folds_r
+	  varMDs_by_rep[[sampRepNo]] <- varMDs_folds_r
+	  varMDe_by_rep[[sampRepNo]] <- varMDe_folds_r
+	  varSM_by_rep [[sampRepNo]] <- varSM_folds_r
+
 	} # reps
 
-	# Aggregate correlations and pack return
+	# Average VarComp across folds (each element is a data frame with numeric cols)
+	.avg_vcomp <- function(lst) {
+	  if (length(lst) == 1L) return(lst[[1]])
+	  num_cols <- sapply(lst[[1]], is.numeric)
+	  out <- lst[[1]]
+	  for (i in seq_along(lst)[-1]) out[, num_cols] <- out[, num_cols] + lst[[i]][, num_cols]
+	  out[, num_cols] <- out[, num_cols] / length(lst)
+	  out
+	}
+
+	# Per-rep correlation (avoids n-inflation from pooling reps), then mean across reps
+	# Per-rep VarComp: fold-average within each rep, then grand-mean across reps
 	if (!is.null(fit_MM_df_Out)) {
-	  corMM_LOT_CV  <- cor(fit_MM_df_Out$Pred,  fit_MM_df_Out$Obs,  use = "pairwise.complete.obs")
-	  corMDs_LOT_CV <- cor(fit_MDs_df_Out$Pred, fit_MDs_df_Out$Obs, use = "pairwise.complete.obs")
-	  corMDe_LOT_CV <- cor(fit_MDe_df_Out$Pred, fit_MDe_df_Out$Obs, use = "pairwise.complete.obs")
+	  corMM_LOT_CV  <- mean(vapply(seq_len(nSampleReps), function(r) {
+	    rows <- fit_MM_df_Out$Rep == r
+	    cor(fit_MM_df_Out$Pred[rows],  fit_MM_df_Out$Obs[rows],  use = "pairwise.complete.obs")
+	  }, numeric(1)))
+	  corMDs_LOT_CV <- mean(vapply(seq_len(nSampleReps), function(r) {
+	    rows <- fit_MDs_df_Out$Rep == r
+	    cor(fit_MDs_df_Out$Pred[rows], fit_MDs_df_Out$Obs[rows], use = "pairwise.complete.obs")
+	  }, numeric(1)))
+	  corMDe_LOT_CV <- mean(vapply(seq_len(nSampleReps), function(r) {
+	    rows <- fit_MDe_df_Out$Rep == r
+	    cor(fit_MDe_df_Out$Pred[rows], fit_MDe_df_Out$Obs[rows], use = "pairwise.complete.obs")
+	  }, numeric(1)))
 
 	  cor_LOT_CV_List  <- list(MM  = corMM_LOT_CV, MDs = corMDs_LOT_CV, MDe = corMDe_LOT_CV)
-	  var_LOT_CV_List  <- list(MM  = varMM_LOT_CV, MDs = varMDs_LOT_CV, MDe = varMDe_LOT_CV)
+	  var_LOT_CV_List  <- list(
+	    MM  = .avg_vcomp(lapply(varMM_by_rep,  .avg_vcomp)),
+	    MDs = .avg_vcomp(lapply(varMDs_by_rep, .avg_vcomp)),
+	    MDe = .avg_vcomp(lapply(varMDe_by_rep, .avg_vcomp))
+	  )
 	  fit_Out_LOT_CV_List <- list(MM = fit_MM_df_Out, MDs = fit_MDs_df_Out, MDe = fit_MDe_df_Out)
 	} else {
+	  corSM_LOT_CV <- mean(vapply(seq_len(nSampleReps), function(r) {
+	    rows <- fit_SM_df_Out$Rep == r
+	    cor(fit_SM_df_Out$Pred[rows], fit_SM_df_Out$Obs[rows], use = "pairwise.complete.obs")
+	  }, numeric(1)))
 	  cor_LOT_CV_List  <- list(SM = corSM_LOT_CV)
-	  var_LOT_CV_List  <- list(SM = varSM_LOT_CV)
+	  var_LOT_CV_List  <- list(SM = .avg_vcomp(lapply(varSM_by_rep, .avg_vcomp)))
 	  fit_Out_LOT_CV_List <- list(SM = fit_SM_df_Out)
 	}
 
