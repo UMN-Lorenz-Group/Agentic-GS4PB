@@ -240,7 +240,7 @@ ui <- dashboardPage(skin="black",
                      # 
                      conditionalPanel(condition = "input.imputeMet == 'LDKNNI'",
                                       numericInput(inputId="l","Number of High LD Sites",value = 30,min =30,max=1000),
-                                      numericInput(inputId="k","Neighboring Samples",value =10,min =10, max=100),
+                                      numericInput(inputId="kImpute","Neighboring Samples",value =10,min =10, max=100),
 									  numericInput(inputId="maxD","Masimum Distance",value =1e7,min =10, max=1e12)
                      ),
                      
@@ -1187,8 +1187,8 @@ ui <- dashboardPage(skin="black",
 		      column(4, 
 		            box(width=12,title="Multi-environment CV Parameters",solidHeader=TRUE,status="primary",
 		                 
-						    selectInput(inputId="Package","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
-		               conditionalPanel(condition="input.Package == 'BGGE'",
+						    selectInput(inputId="Package_MECV","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
+		               conditionalPanel(condition="input.Package_MECV == 'BGGE'",
 		                selectInput(inputId="GKernelMet_MECV","Choose Genotype Kernel Method",c("Linear","Gaussian"),selected="Linear",multiple=FALSE),
 		                tags$br()
 		                ),
@@ -1230,9 +1230,9 @@ ui <- dashboardPage(skin="black",
 		                                  selectInput(inputId = "MECVFactor","Select Factor for LOFO CV",choices=NULL,selected=NULL,multiple=FALSE),
 		                                  tags$br(),  
 		                                  tags$br(),
-		                                  checkboxInput("fitEnvCovs_MECV", "Include Enviromics Kernel from Step 3", FALSE),
+		                                  checkboxInput("fitEnvCovs_MECV_lofo", "Include Enviromics Kernel from Step 3", FALSE),
 										  tags$br(),
-										  checkboxInput("reaction_MECV", "Include Reaction Norm and Enviromics Kernel ", FALSE),
+										  checkboxInput("reaction_MECV_lofo", "Include Reaction Norm and Enviromics Kernel ", FALSE),
 										  tags$br(),
 										  tags$br()
 		                ),
@@ -1579,8 +1579,8 @@ ui <- dashboardPage(skin="black",
 		    column(4,
 		         box(width=12,title="Multi-environmental GP Parameters",solidHeader=T,status="primary",
 		               
-					selectInput(inputId="Package","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
-					conditionalPanel(condition="input.Package == 'BGGE'",
+					selectInput(inputId="Package_MEGP","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
+					conditionalPanel(condition="input.Package_MEGP == 'BGGE'",
 						selectInput(inputId="GKernelMet_MEGP","Choose Genomic Kinship Kernel Method",c("Linear","Gaussian"),selected="Linear",multiple=FALSE),
 						tags$br(),
 						checkboxInput("fitEnvCov_MEGP", "Include Enviromics Kernel from Step 3", FALSE),
@@ -1635,12 +1635,7 @@ ui <- dashboardPage(skin="black",
 					  tags$br()
 		          ),
 		          box(width=12,title="View Output Table",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
-		               conditionalPanel(condition="input.fitEnvCov_MEGP == false",
-		                                selectInput(inputId="MEModelEnvR","Choose ME Model ",c("Main Effect (G+E)","Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)"),selected = "Main Effect (G+E)",multiple = FALSE)
-		               ),
-		               conditionalPanel(condition="input.fitEnvCov_MEGP == true",
-		                                selectInput(inputId="MEModelEnvR","Choose ME Model ",c("Main Effect (G+E+W)","Homogeneous Variance (G+E+GxE+W)","Heterogeneous Variance (G+E+GxEi+W)"),selected = "Main Effect (G+E+W)",multiple = FALSE)
-		               ),
+		               selectInput(inputId="MEModelEnvR","Choose ME Model ",c("Main Effect (G+E)","Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)"),selected = "Main Effect (G+E)",multiple = FALSE),
 		             tags$br(),
 		             downloadButton("ExportOutME", "Export Predictions Table")
 		          )
@@ -2201,8 +2196,8 @@ output$messageGenoFilt1 <- renderText({
   })
   
   l<- reactive(input$l)
-  k <- reactive(input$k)
-  
+  k <- reactive(input$kImpute)
+
   nN <- reactive(input$nN)
   Dist <- reactive(input$Dist)
   impMethod <- reactive(input$imputeMet)
@@ -4587,8 +4582,8 @@ output$messageMergedGenoME <- renderText({
 
   LocationMECV <- reactiveVal(NULL)
   YearMECV <- reactiveVal(NULL)
-  fix_MECV <- reactiveVal(NULL)
-  varEnv_MECV <- reactiveVal(NULL)
+  fix_MECV <- reactive({ v <- input$fixed_MECV; if (isTruthy(v)) v else EnvVarME() })
+  varEnv_MECV <- reactive({ v <- input$EnvVarID_MECV; if (isTruthy(v)) v else EnvVarME() })
   
 ###  
   processComplete6 <- reactiveVal(FALSE)
@@ -4617,13 +4612,9 @@ output$messageMergedGenoME <- renderText({
     if(CVMet()!= "CV_LOFO"){
       LocationMECV("All")
       YearMECV("All")
-      fix_MECV(input$fixed_MECV)
-      varEnv_MECV(input$EnvVarID_MECV)
     }else if(CVMet() == "CV_LOFO"){
-      YearMECV(input$YearMECV)
-      LocationMECV(input$LocationMECV)
-      fix_MECV(input$fixed_MECV)
-      varEnv_MECV(input$EnvVarID_MECV)
+      YearMECV(if (!is.null(input$YearMECV)     && nchar(input$YearMECV)     > 0) input$YearMECV     else YearMECV())
+      LocationMECV(if (!is.null(input$LocationMECV) && nchar(input$LocationMECV) > 0) input$LocationMECV else LocationMECV())
     }
     
      CV_run_Tab(CV_run_Tab()+1)
@@ -4730,8 +4721,12 @@ output$messageMergedGenoME <- renderText({
  
  ### Model params  
   
- reaction_MECV <- reactive(input$reaction_MECV)
- fitEnvCovs_MECV <- reactive(input$fitEnvCovs_MECV)
+ reaction_MECV <- reactive({
+   if (isTruthy(CVMet()) && CVMet() == "CV_LOFO") input$reaction_MECV_lofo else input$reaction_MECV
+ })
+ fitEnvCovs_MECV <- reactive({
+   if (isTruthy(CVMet()) && CVMet() == "CV_LOFO") input$fitEnvCovs_MECV_lofo else input$fitEnvCovs_MECV
+ })
  
  GenK_CV <- reactiveVal(NULL) 
   
@@ -5493,6 +5488,19 @@ output$emCVRME <- renderTable({
  ## 
  
  GPModel_MEGP <- reactive(input$MEModelEnvR)
+
+ observeEvent(input$fitEnvCov_MEGP, {
+   if (isTRUE(input$fitEnvCov_MEGP)) {
+     updateSelectInput(session, "MEModelEnvR",
+       choices  = c("Main Effect (G+E+W)","Homogeneous Variance (G+E+GxE+W)","Heterogeneous Variance (G+E+GxEi+W)"),
+       selected = "Main Effect (G+E+W)")
+   } else {
+     updateSelectInput(session, "MEModelEnvR",
+       choices  = c("Main Effect (G+E)","Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)"),
+       selected = "Main Effect (G+E)")
+   }
+ }, ignoreNULL = TRUE, ignoreInit = FALSE)
+
  GenK_GP <- reactiveVal(NULL) 
   
  KGMethod_MEGP <- reactive({
