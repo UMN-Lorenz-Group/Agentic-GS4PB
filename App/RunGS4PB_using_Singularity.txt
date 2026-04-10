@@ -1,0 +1,25 @@
+
+### This worked: adding --writable-tmpfs to the previous command made it work 
+
+singularity pull docker://ivanvishnu/gs4pb:updated
+
+mkdir GS4PBDockerTst
+mkdir -p "$HOME/GS4PBDockerTst/r-home" "$HOME/GS4PBDockerTst/r-tmp"
+chmod 700 "$HOME/GS4PBDockerTst/r-home"
+chmod 1777 "$HOME/GS4PBDockerTst/r-tmp"
+
+APP="/srv/shiny-server/App"
+LIB="/srv/shiny-server/App/renv/library/linux-ubuntu-jammy/R-4.4/x86_64-pc-linux-gnu"
+
+APPTAINERENV_HOME="/r-home" \
+APPTAINERENV_TMPDIR="/r-tmp" \
+APPTAINERENV_PATH="/usr/local/lib/R/bin:/usr/local/bin:/usr/bin:/bin" \
+APPTAINERENV_LD_LIBRARY_PATH="/usr/local/lib/R/lib:/usr/lib/R/lib" \
+APPTAINERENV_R_LIBS_USER="$LIB" \
+APPTAINERENV_R_LIBS="$LIB" \
+singularity exec --no-home --cleanenv --writable-tmpfs\
+  --bind "$HOME/GS4PBDockerTst/r-home:/r-home" \
+  --bind "$HOME/GS4PBDockerTst/r-tmp:/r-tmp" \
+  --bind "$HOME/GS4PBDockerTst/:/root/Results" \
+  gs4pb_updated.sif \
+  Rscript --vanilla -e "shiny::runApp('$APP', port=3838, host='0.0.0.0')"

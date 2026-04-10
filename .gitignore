@@ -1,0 +1,23 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+
+# Docker runtime secrets — never commit
+.env
+*.env
+!.env.example
+
+# Archived old pipeline versions
+App/ArXiv/
+
+# Run/test data files
+App/RunData_Files/
+
+# Claude Code and tooling
+.claude/
+App/.claude/
+.playwright-mcp/
+
+# Debug scripts
+debug_mecv.R
