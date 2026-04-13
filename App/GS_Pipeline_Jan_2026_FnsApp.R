@@ -2829,7 +2829,7 @@ getFixedData_List <- function(Processed_Data_Table_Num_Split_Filt,trait,fixedCoV
 
 ####
 
-stdizePhVarNames <- function(PhenoME,IDColsME,StrainME,EnvVarME,LocMEColVar,YrMEColVar){
+stdizePhVarNames <- function(PhenoME,IDColsME,StrainME,EnvVarME,LocMEColVar,YrMEColVar,IDColME=NULL){
 
     print(IDColsME)
 
@@ -2874,8 +2874,15 @@ stdizePhVarNames <- function(PhenoME,IDColsME,StrainME,EnvVarME,LocMEColVar,YrME
 	}
 	colnames(PhenoME) <- cNamesPhME ## FIX bug2: moved outside if-block so colnames are always written back
 
-	EnvVarMEMod <- "Env" 
-	outList <- list(PhenoME,IDColsME,EnvVarMEMod)
+	EnvVarMEMod <- "Env"
+
+	if (!is.null(IDColME)) {
+		IDColME[which(IDColME %in% StrainME)] <- "Strain"
+		IDColME[which(IDColME %in% EnvVarME)] <- "Env"
+		IDColME <- gsub("LocNew", "Loc", IDColME)
+	}
+
+	outList <- list(PhenoME,IDColsME,EnvVarMEMod,IDColME)
     print(IDColsME)
 
 	return(outList)
@@ -6758,9 +6765,12 @@ summarize_ME_CV_fits <- function(
 
   if(cvMet != "CV_LOFO"){
     met_data_list <- list()
-    for(m in names(item$models)){
+    model_names_nF <- unique(unlist(lapply(met_dat_list_nF, names)))
+    for(m in model_names_nF){
 
-		   met_data <- do.call(rbind.data.frame,lapply(met_dat_list_nF, function(x) x[[m]]))
+		   fold_dat <- Filter(Negate(is.null), lapply(met_dat_list_nF, function(x) x[[m]]))
+		   if (!length(fold_dat)) next
+		   met_data <- do.call(rbind.data.frame, fold_dat)
 		   met_data_list[[m]] <- met_data
 
 		   # Per-env PA across all folds combined
@@ -6806,16 +6816,18 @@ summarize_ME_CV_fits <- function(
 			 fits_all[[length(fits_all)+1L]] <- tab
 		   }
 	}
-	
-   }else if(cvMet == "CV_LOFO"){ 
-   
+
+   }else if(cvMet == "CV_LOFO"){
+
     met_data_list <- list()
-	
-    for(m in names(item$models)){ 
-		 
-		 met_data <- lapply(met_dat_list_nF, function(x) x[[m]])
+    model_names_nF <- unique(unlist(lapply(met_dat_list_nF, names)))
+
+    for(m in model_names_nF){
+
+		 met_data <- Filter(Negate(is.null), lapply(met_dat_list_nF, function(x) x[[m]]))
+		 if (!length(met_data)) next
 		 met_data_list[[m]] <- met_data
-		 		   
+
 	     met_list <- list()
 		 for(nLev in seq_along(met_data)){	
 		 
@@ -7300,15 +7312,15 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
   fixInd <- which(IDColsME %in% fixedME)
   fixedMEMod <-  IDColsMEMod[fixInd] 
 
-##  
-  ke <- KE
+##
+  ke <- if (FitEnvModels) KE else NULL
   strainGeno <- rownames(genoDat)
 
 ##
   IDColsMEList <- list(IDColsME,IDColsMEMod)
   names(IDColsMEList) <- c("IDCols","IDColsMod")
   
-### 
+###
   DT_2$Obs <- DT_2$value
   ord <- order(DT_2$env, DT_2$gid)
   DT_2_ord <- DT_2[ord, , drop = FALSE]
@@ -7758,18 +7770,21 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
 	addCol <- cvFactVar
 	
     if(ne>1){
+		cat("[fit_DTfold] ne=",ne," nrow(Y)=",nrow(Y)," nrow(X)=",nrow(X)," ncol(X)=",ncol(X),"\n")
 
         # --- Build kernels ---
 	
 		MM <- get_kinship_kernels(Y,X,K_G = KG, K_E = KE,intercept.random=intcpt.rand,model="MM",method=KMethod,dimension_KE=dimension_KE,bandwidth = bandwidth,quantil = quantil,reaction=Reaction)
 		MDs <- get_kinship_kernels(Y,X,K_G = KG,K_E = KE,intercept.random=intcpt.rand,model="MDs",method=KMethod,dimension_KE=dimension_KE,bandwidth = bandwidth,quantil = quantil,reaction=Reaction)
 		MDe <- get_kinship_kernels(Y,X,K_G = KG,K_E= KE,intercept.random=intcpt.rand,model="MDe",method=KMethod,dimension_KE=dimension_KE,bandwidth = bandwidth,quantil = quantil,reaction=Reaction)
+		cat("[fit_DTfold] kernels built OK\n")
 		
        	### Set fixed effect matrix         
         lev_env <- levels(DT_fold$env)
         #fixed = model.matrix(as.formula(paste(" ~ 0+", fixedCovar,sep="")),DT_fold)
 		
 		fixed = model.matrix(as.formula(paste("~ 0 +", paste(fixedCovar, collapse = " + "))), DT_fold)
+		cat("[fit_DTfold] fixed matrix:",nrow(fixed),"x",ncol(fixed),"\n")
 
         NE_tab  <- table(DT_fold$env)
         NE <- as.integer(NE_tab[lev_env])  # aligned to design
@@ -7892,10 +7907,11 @@ idx <- as.data.frame(idx)
       raw    = ofit$raw,
       tst_idx = as.integer(tst_idx)
     )
-  }, silent = TRUE)
+  }, silent = FALSE)
 
   # normalize output
   if (inherits(res, "try-error")) {
+    cat(sprintf("[FOLD ERROR] irep=%d fold=%d: %s\n", irep, fold, as.character(res)))
     out <- list(
       status = "error",
       error  = as.character(res),

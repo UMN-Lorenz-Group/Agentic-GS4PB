@@ -1,84 +1,53 @@
-##FROM cyversevice/shiny-verse:latest 
+FROM rocker/shiny:4.5.2
 
-FROM rocker/shiny:latest
-
-# Load the JVM library
-### changed default-jdk to openjdk-17-jdk 
-
+# --- Java ---
 RUN apt-get update && apt-get install -y \
     openjdk-11-jdk \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-
-# Set the LD_LIBRARY_PATH environment variable
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 ENV LD_LIBRARY_PATH="/usr/lib/R/lib:/usr/lib/x86_64-linux-gnu:/usr/lib/jvm/java-11-openjdk-amd64/lib/server/"
 ENV JAVA_HOME="/usr/lib/jvm/java-11-openjdk-amd64/"
-ENV PATH="$JAVA_HOME\bin:$PATH" 
-
+ENV PATH="$JAVA_HOME/bin:$PATH"
 ENV HOME=/root
 
 RUN R -e "dyn.load('/usr/lib/jvm/java-11-openjdk-amd64/lib/server/libjvm.so')"
 RUN R -e "options(java.parameters = '-Xmx30g')"
 RUN R -e "install.packages('shiny')"
 RUN R -e "install.packages('renv')"
+RUN R -e "library(shiny); library(renv)"
 
-####
-RUN R -e "library(shiny)"
-RUN R -e "library(renv)" 
+# --- System libraries (all in one layer) ---
+RUN apt-get update && apt-get install -y \
+    gdal-bin libgdal-dev \
+    libharfbuzz-dev libfribidi-dev \
+    libbz2-dev \
+    gfortran \
+    libnlopt-dev \
+    cmake \
+    libsodium-dev \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# --- App files ---
+COPY App/ /srv/shiny-server/
 
-COPY App/* /srv/shiny-server/ 
+WORKDIR /srv/shiny-server
 
-### Docker doesn't read this absolute path
-##COPY /c/Users/ivanv/Desktop/UMN_GIT/GPSoy/SoyGen2AppDock/App/ /srv/shiny-server/ 
+# --- R packages from renv.lock ---
+# Exclude: rlang (lockfile=1.1.4 but ggrepel needs >=1.1.6), ggrepel, AGHmatrix, ASRgenomics (empty Hash),
+#          EnvRtype, rTASSEL (GitHub-only — installed explicitly below)
+RUN R -e "lf <- renv::lockfile_read(); pkgs <- setdiff(names(lf\$Packages), c('rlang','ggrepel','AGHmatrix','ASRgenomics','EnvRtype','rTASSEL')); renv::activate(); renv::restore(packages = pkgs)"
 
-WORKDIR /srv/shiny-server/App
+# --- Install version-conflicted and hash-missing packages from CRAN ---
+RUN R -e "install.packages(c('rlang', 'ggrepel', 'AGHmatrix', 'ASRgenomics'), repos='https://cloud.r-project.org')"
 
-## Install libraries for terra
+# --- Install GitHub-only packages ---
+RUN R -e "install.packages('remotes', repos='https://cloud.r-project.org'); remotes::install_github('allogamous/EnvRtype'); remotes::install_github('maize-genetics/rTASSEL')"
 
-RUN apt-get update
-RUN apt-get install gdal-bin libgdal-dev
-
-
-
-### Install libraries for devtools
-
-RUN apt-get install libharfbuzz-dev libfribidi-dev  
-
-### Install libraries for rJava
-
-RUN apt-get install libbz2-dev
-
-RUN apt-get install gfortran
-
-RUN apt-get install libgfortran3
-
-### RUN cd ./App works for single commands 
-
-RUN fallocate -l 1.5G /swapfile
-RUN chmod 600 /swapfile
-RUN mkswap /swapfile
-RUN swapon /swapfile
-
-RUN apt-get install -y software-properties-common
-RUN add-apt-repository ppa:ubuntu-toolchain-r/test
-RUN apt-get update
-RUN apt-get install -y gcc-11 g++-11
-
-
-RUN R -e "renv::activate();renv::status()"
-
-RUN R -e "renv::install(c('ellmer', 'posit-dev/shinychat', 'plumber', 'callr', 'jsonlite'))"
-
-####
-#COPY ./Data/* /srv/shiny-server/InData
-
-# Pass API key at runtime: docker run -e ANTHROPIC_API_KEY=sk-ant-... -p 8080:8080 -p 8081:8081 gs4pb-ai
-CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server/App\", host = \"0.0.0.0\", port = 8080)"]
+# --- AI/async packages (not in renv.lock) ---
+RUN R -e "install.packages(c('ellmer', 'shinychat', 'plumber', 'callr', 'jsonlite'), repos='https://cloud.r-project.org')"
 
 EXPOSE 8080
 EXPOSE 8081
 
-
+# Pass API key at runtime: docker run -e ANTHROPIC_API_KEY=sk-ant-... -p 8080:8080 gs4pb-ai
+CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server\", host = \"0.0.0.0\", port = 8080)"]

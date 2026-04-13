@@ -209,16 +209,23 @@ ui <- dashboardPage(skin="black",
     tags$script(src = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml-full.js",
                 async = NA),
 
-    # Re-typeset MathJax whenever new content appears in either chat widget
+    # Re-typeset MathJax whenever new content appears in either chat widget.
+    # Debounced 250 ms so MathJax runs AFTER shinychat finishes inserting the
+    # full message (markdown→HTML render + text node fill can be two mutations).
+    # characterData:true catches text-node updates in addition to element inserts.
     tags$script(HTML("
       function gs4pb_mathjax_observe(selector) {
         var el = document.querySelector(selector);
         if (!el) return false;
+        var timer = null;
         new MutationObserver(function() {
-          if (window.MathJax && MathJax.typesetPromise) {
-            MathJax.typesetPromise([el]).catch(function(e) {});
-          }
-        }).observe(el, { childList: true, subtree: true });
+          clearTimeout(timer);
+          timer = setTimeout(function() {
+            if (window.MathJax && MathJax.typesetPromise) {
+              MathJax.typesetPromise([el]).catch(function(e) {});
+            }
+          }, 250);
+        }).observe(el, { childList: true, subtree: true, characterData: true });
         return true;
       }
       // Poll until both chat containers exist (they may be lazy-rendered)
@@ -226,6 +233,32 @@ ui <- dashboardPage(skin="black",
         var a = gs4pb_mathjax_observe('#ai_chat_mod-chat');
         var b = gs4pb_mathjax_observe('#ai_float_mod-chat');
         if (a && b) clearInterval(gs4pb_mjx_init);
+      }, 800);
+    ")),
+
+    # Force external links inside chat widgets to open in a new tab.
+    # Without this, clicking a URL navigates the Shiny session away (app "crash").
+    tags$script(HTML("
+      function gs4pb_newTab_observe(selector) {
+        var el = document.querySelector(selector);
+        if (!el) return false;
+        function fixLinks(root) {
+          root.querySelectorAll('a[href]').forEach(function(a) {
+            if (!a.href.startsWith(window.location.origin) && a.target !== '_blank') {
+              a.setAttribute('target', '_blank');
+              a.setAttribute('rel', 'noopener noreferrer');
+            }
+          });
+        }
+        new MutationObserver(function() { fixLinks(el); })
+          .observe(el, { childList: true, subtree: true });
+        fixLinks(el);
+        return true;
+      }
+      var gs4pb_nt_init = setInterval(function() {
+        var a = gs4pb_newTab_observe('#ai_chat_mod-chat');
+        var b = gs4pb_newTab_observe('#ai_float_mod-chat');
+        if (a && b) clearInterval(gs4pb_nt_init);
       }, 800);
     ")),
 
@@ -403,7 +436,7 @@ ui <- dashboardPage(skin="black",
                      # 
                      conditionalPanel(condition = "input.imputeMet == 'LDKNNI'",
                                       numericInput(inputId="l","Number of High LD Sites",value = 30,min =30,max=1000),
-                                      numericInput(inputId="k","Neighboring Samples",value =10,min =10, max=100),
+                                      numericInput(inputId="kImpute","Neighboring Samples",value =10,min =10, max=100),
 									  numericInput(inputId="maxD","Masimum Distance",value =1e7,min =10, max=1e12)
                      ),
                      
@@ -1341,8 +1374,13 @@ ui <- dashboardPage(skin="black",
 		     column(8,
 		            box(width=12,title="Cross Validation of Multitrait GP Models",solidHeader=TRUE,status="primary",
 		                fluidRow(
-		                  column(width=10, tags$h4("Perform a k-fold cross validation with training dataset to identify the model with the best prediction accuracy.
-                                 For multi-trait models, 'Multitrait' and 'mmer' functions implemented in BGLR and Sommer packages are used for cross validations."))),
+		                  column(width=10,
+		                    tags$h4("Perform k-fold cross-validation to compare predictive models and identify the best performer on your training data. For multi-trait analyses (via BGLR's Multitrait function), two cross-validation schemes are available:"),
+		                    tags$ul(
+		                      tags$li(tags$strong("CV1"), " — All trait values for target population individuals are unknown; predictions rely solely on the training set."),
+		                      tags$li(tags$strong("CV2"), " — Incorporates secondary trait information from the target population to improve prediction of primary trait(s) of interest.")
+		                    )
+		                  )),
 		                tags$br(),
 		                fluidRow(
 		                  column(1),column(width=8,tags$h5(tags$strong(textOutput("cvrHeaderMT"))))),
@@ -1388,26 +1426,24 @@ ui <- dashboardPage(skin="black",
 		                  box(width=10,title="",solidHeader=T,status="info",collapsible=T,
 		                        verbatimTextOutput("messageMT5")
 		                  )
-		                )
-		            ),   
+		                ),
 		                tags$br(),
-		                
 		                tabBox(
 		                  title = "Multitrait CV ",
 		                  side = "left",
-		                  width = 12,  # Adjust as needed
+		                  width = 12,
 		                  tabPanel(
 		                    "Table View",
 		                    div(
 		                      tags$h5(tableOutput("emCVRMT")),
-		                      style = "overflow-x: auto; width: 100%;"  # Prevents horizontal scrolling issues
+		                      style = "overflow-x: auto; width: 100%;"
 		                    )
 		                  )
-		                 )
-		            
-		     )
+		                )
+		            )
 		    )
-		 ),
+		 )
+		),
 		 
 ## ME-CV
 	   
@@ -1417,8 +1453,8 @@ ui <- dashboardPage(skin="black",
 		      column(4, 
 		            box(width=12,title="Multi-environment CV Parameters",solidHeader=TRUE,status="primary",
 		                 
-						    selectInput(inputId="Package","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
-		               conditionalPanel(condition="input.Package == 'BGGE'",
+						    selectInput(inputId="Package_MECV","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
+		               conditionalPanel(condition="input.Package_MECV == 'BGGE'",
 		                selectInput(inputId="GKernelMet_MECV","Choose Genotype Kernel Method",c("Linear","Gaussian"),selected="Linear",multiple=FALSE),
 		                tags$br()
 		                ),
@@ -1460,9 +1496,9 @@ ui <- dashboardPage(skin="black",
 		                                  selectInput(inputId = "MECVFactor","Select Factor for LOFO CV",choices=NULL,selected=NULL,multiple=FALSE),
 		                                  tags$br(),  
 		                                  tags$br(),
-		                                  checkboxInput("fitEnvCovs_MECV", "Include Enviromics Kernel from Step 3", FALSE),
+		                                  checkboxInput("fitEnvCovs_MECV_lofo", "Include Enviromics Kernel from Step 3", FALSE),
 										  tags$br(),
-										  checkboxInput("reaction_MECV", "Include Reaction Norm and Enviromics Kernel ", FALSE),
+										  checkboxInput("reaction_MECV_lofo", "Include Reaction Norm and Enviromics Kernel ", FALSE),
 										  tags$br(),
 										  tags$br()
 		                )
@@ -1806,8 +1842,8 @@ ui <- dashboardPage(skin="black",
 		    column(4,
 		         box(width=12,title="Multi-environmental GP Parameters",solidHeader=T,status="primary",
 		               
-					selectInput(inputId="Package","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
-					conditionalPanel(condition="input.Package == 'BGGE'",
+					selectInput(inputId="Package_MEGP","Choose Package for MultiEnvironment GP Modeling ",c("BGGE")),
+					conditionalPanel(condition="input.Package_MEGP == 'BGGE'",
 						selectInput(inputId="GKernelMet_MEGP","Choose Genomic Kinship Kernel Method",c("Linear","Gaussian"),selected="Linear",multiple=FALSE),
 						tags$br(),
 						checkboxInput("fitEnvCov_MEGP", "Include Enviromics Kernel from Step 3", FALSE),
@@ -1862,12 +1898,7 @@ ui <- dashboardPage(skin="black",
 					  tags$br()
 		          ),
 		          box(width=12,title="View Output Table",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,
-		               conditionalPanel(condition="input.fitEnvCov_MEGP == false",
-		                                selectInput(inputId="MEModelEnvR","Choose ME Model ",c("Main Effect (G+E)","Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)"),selected = "Main Effect (G+E)",multiple = FALSE)
-		               ),
-		               conditionalPanel(condition="input.fitEnvCov_MEGP == true",
-		                                selectInput(inputId="MEModelEnvR","Choose ME Model ",c("Main Effect (G+E+W)","Homogeneous Variance (G+E+GxE+W)","Heterogeneous Variance (G+E+GxEi+W)"),selected = "Main Effect (G+E+W)",multiple = FALSE)
-		               ),
+		               selectInput(inputId="MEModelEnvR","Choose ME Model ",c("Main Effect (G+E)","Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)"),selected = "Main Effect (G+E)",multiple = FALSE),
 		             tags$br(),
 		             downloadButton("ExportOutME", "Export Predictions Table")
 		          )
@@ -3461,21 +3492,20 @@ output$messageGenoFilt1 <- renderText({
   
        if(!is.null(PhenoME()) & !is.null(IDColsME()) & !is.null(EnvVarME()) & !is.null(StrainME())){
 	         
-		  stdizePhVarNames(PhenoME(),IDColsME(),StrainME(),EnvVarME(),LocMEColVar(),YrMEColVar())
+		  stdizePhVarNames(PhenoME(),IDColsME(),StrainME(),EnvVarME(),LocMEColVar(),YrMEColVar(),IDColME=IDColME())
 			 
 	   }else{NULL} 
 		
 	})
 
 ###  
-  IDColsModME <- reactive({ 
+  IDColsModME <- reactive({
     if(!is.null(stdVarPhData())){
-	  
+
        stdVarPhData()[[2]]
 	}
   })
 
-  
   PhenoMEMod <- reactive({ 
     if(!is.null(stdVarPhData())){
          stdVarPhData()[[1]]
@@ -4868,7 +4898,6 @@ output$messageMergedGenoME <- renderText({
     req(EnvVarME())
 	req(IDColsME())
 	updateSelectInput(inputId ="fixed_MECV",choices = IDColsME(),selected=EnvVarME())
-	fix_MECV(EnvVarME())
   })
 
 
@@ -4876,7 +4905,6 @@ output$messageMergedGenoME <- renderText({
     req(EnvVarME())
 	req(IDColsME())
     updateSelectInput(inputId ="EnvVarID_MECV",choices = IDColsME(),selected=(EnvVarME()))
-    varEnv_MECV(EnvVarME())
   })
   
   kCV <- reactive(input$kME)
@@ -4884,8 +4912,8 @@ output$messageMergedGenoME <- renderText({
 
   LocationMECV <- reactiveVal(NULL)
   YearMECV <- reactiveVal(NULL)
-  fix_MECV <- reactiveVal(NULL)
-  varEnv_MECV <- reactiveVal(NULL)
+  fix_MECV   <- reactive({ v <- input$fixed_MECV;    if (isTruthy(v)) v else EnvVarME() })
+  varEnv_MECV <- reactive({ v <- input$EnvVarID_MECV; if (isTruthy(v)) v else EnvVarME() })
   
 ###  
   processComplete6 <- reactiveVal(FALSE)
@@ -4914,13 +4942,9 @@ output$messageMergedGenoME <- renderText({
     if(CVMet()!= "CV_LOFO"){
       LocationMECV("All")
       YearMECV("All")
-      fix_MECV(if (!is.null(input$fixed_MECV)    && nchar(input$fixed_MECV)    > 0) input$fixed_MECV    else fix_MECV())
-      varEnv_MECV(if (!is.null(input$EnvVarID_MECV) && nchar(input$EnvVarID_MECV) > 0) input$EnvVarID_MECV else varEnv_MECV())
     }else if(CVMet() == "CV_LOFO"){
       YearMECV(if (!is.null(input$YearMECV)     && nchar(input$YearMECV)     > 0) input$YearMECV     else YearMECV())
       LocationMECV(if (!is.null(input$LocationMECV) && nchar(input$LocationMECV) > 0) input$LocationMECV else LocationMECV())
-      fix_MECV(if (!is.null(input$fixed_MECV)    && nchar(input$fixed_MECV)    > 0) input$fixed_MECV    else fix_MECV())
-      varEnv_MECV(if (!is.null(input$EnvVarID_MECV) && nchar(input$EnvVarID_MECV) > 0) input$EnvVarID_MECV else varEnv_MECV())
     }
     
      CV_run_Tab(CV_run_Tab()+1)
@@ -5027,8 +5051,12 @@ output$messageMergedGenoME <- renderText({
  
  ### Model params  
   
- reaction_MECV <- reactive(input$reaction_MECV)
- fitEnvCovs_MECV <- reactive(input$fitEnvCovs_MECV)
+ reaction_MECV <- reactive({
+   if (isTruthy(CVMet()) && CVMet() == "CV_LOFO") input$reaction_MECV_lofo else input$reaction_MECV
+ })
+ fitEnvCovs_MECV <- reactive({
+   if (isTruthy(CVMet()) && CVMet() == "CV_LOFO") input$fitEnvCovs_MECV_lofo else input$fitEnvCovs_MECV
+ })
  
  GenK_CV <- reactiveVal(NULL) 
   
@@ -5117,7 +5145,7 @@ output$messageMergedGenoME <- renderText({
       fixedME= fix_MECV_Mod(),
       envVar= varEnv_MECV_Mod(),
       IDColsME= IDColsModME(),
-      IDColME= IDColME(),
+      IDColME= if(!is.null(stdVarPhData())) stdVarPhData()[[4]] else IDColME(),
       LocME= LocationMECV(),
       YrME= YearMECV(), 
 	  b_Iter= b_Iter_MECV(), 
@@ -5162,10 +5190,11 @@ output$messageMergedGenoME <- renderText({
       if (file.exists(temp_file6())) {
         lines <- readLines(temp_file6(), warn = FALSE)
         txt <- paste(lines, collapse = "\n")
-        processComplete6(TRUE)
-        MECV_Out(rProcess6()$get_result())
-        # CV_out_Tab(CV_out_Tab()+1)
-        MECVMssg(paste(txt, "Cross Validation Completed", collapse = "\n"))
+        if (!processComplete6()) {
+          processComplete6(TRUE)
+          MECV_Out(rProcess6()$get_result())
+          MECVMssg(paste(txt, "Cross Validation Completed", collapse = "\n"))
+        }
         return(paste(txt, "Cross Validation Completed", collapse = "\n"))
       } else {
         return("Waiting for output...")
@@ -5303,31 +5332,24 @@ cvrOutputListME <- reactive({
 })
   
  
- dummyOut <- reactive({ 
-   if(!is.null(cvrOutputListME())){
-      b <- MECV_Out_List()
-	    d <- MECV_Out_List()
-		v <- MECV_Out_List()
-      cvmetVar <- CVMet()
-      cvmetVarInd <- which(names(b) %in% cvmetVar)
-      b[[cvmetVarInd]] <-  cvrOutputListME()$metrics_summary
-	  d[[cvmetVarInd]] <- cvrOutputListME()$metrics_long
-	  v[[cvmetVarInd]] <- cvrOutputListME()$var_long
-	  
-      MECV_Out_List(b) 
-	  
-	  if(!is.null(outResults_Dir()) & outResults_Dir()!=" " & outResults_Dir()!=""){
-        write.csv(as.data.frame(b[[cvmetVarInd]]),paste(outResults_Dir(),"/","ME_",cvmetVar,"_OutTable.csv",sep=""),quote=FALSE)
-	    write.csv(as.data.frame(d[[cvmetVarInd]]),paste(outResults_Dir(),"/","ME_",cvmetVar,"_OutTable_LongFmt.csv",sep=""),quote=FALSE)
-		 write.csv(as.data.frame(v[[cvmetVarInd]]),paste(outResults_Dir(),"/","ME_",cvmetVar,"_Variance_OutTable_LongFmt.csv",sep=""),quote=FALSE)
-	  }else{print("Set output dir in app home page")}
+ observeEvent(cvrOutputListME(), {
+   summ <- cvrOutputListME()
+   if (is.null(summ)) return()
+   b <- MECV_Out_List()
+   if (is.null(b)) b <- MECV_Out_List_Init()
+   cvmetVar <- CVMet()
+   cvmetVarInd <- which(names(b) %in% cvmetVar)
+   if (!length(cvmetVarInd)) return()
+   b[[cvmetVarInd]] <- summ$metrics_summary
+   MECV_Out_List(b)
+   if (!is.null(outResults_Dir()) && nzchar(trimws(outResults_Dir()))) {
+     write.csv(as.data.frame(summ$metrics_summary), paste0(outResults_Dir(), "/ME_", cvmetVar, "_OutTable.csv"), quote=FALSE)
+     if (!is.null(summ$metrics_long))
+       write.csv(as.data.frame(summ$metrics_long), paste0(outResults_Dir(), "/ME_", cvmetVar, "_OutTable_LongFmt.csv"), quote=FALSE)
+     if (!is.null(summ$var_long))
+       write.csv(as.data.frame(summ$var_long), paste0(outResults_Dir(), "/ME_", cvmetVar, "_Variance_OutTable_LongFmt.csv"), quote=FALSE)
    }
  })
- 
-observe({
-  MECV_Out_List()
-  dummyOut()
-})
 
 
 ####
@@ -5336,17 +5358,11 @@ output$emCVRME <- renderTable({
     
     current_cvmet <- CVMet()
     mec_list <- MECV_Out_List()
-    print(paste("MECList",mec_list))
-    print(current_cvmet)
     current_cvmet_ind <- which(c("CV1","CV2","CV0","CV00","CV_LOFO") %in% current_cvmet)
-    
-    if(isPhenoME() & !is.null(mec_list[[current_cvmet_ind]]) & length(mec_list[[current_cvmet_ind]]) > 1){
-      print("CVMEcheckin")
-      PATable <- mec_list[[current_cvmet_ind]]
-      print.data.frame(as.data.frame(PATable))
-      
-    }
-   
+    req(isPhenoME(), !is.null(mec_list), length(current_cvmet_ind) > 0)
+    tbl <- mec_list[[current_cvmet_ind]]
+    req(!is.null(tbl), is.data.frame(tbl), nrow(tbl) > 0)
+    as.data.frame(tbl)
   },colnames=TRUE,rownames=TRUE)
   
 ###  
@@ -5806,7 +5822,20 @@ output$emCVRME <- renderTable({
  ## 
  
  GPModel_MEGP <- reactive(input$MEModelEnvR)
- GenK_GP <- reactiveVal(NULL) 
+
+ observeEvent(input$fitEnvCov_MEGP, {
+   if (isTRUE(input$fitEnvCov_MEGP)) {
+     updateSelectInput(session, "MEModelEnvR",
+       choices  = c("Main Effect (G+E+W)","Homogeneous Variance (G+E+GxE+W)","Heterogeneous Variance (G+E+GxEi+W)"),
+       selected = "Main Effect (G+E+W)")
+   } else {
+     updateSelectInput(session, "MEModelEnvR",
+       choices  = c("Main Effect (G+E)","Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)"),
+       selected = "Main Effect (G+E)")
+   }
+ }, ignoreNULL = TRUE, ignoreInit = FALSE)
+
+ GenK_GP <- reactiveVal(NULL)
   
  KGMethod_MEGP <- reactive({
     if(input$GKernelMet_MEGP =="Linear"){"GB"}else if(input$GKernelMet_MEGP =="Gaussian"){"GK"}
@@ -5900,7 +5929,7 @@ output$emCVRME <- renderTable({
         fixME = fixMEGP_Mod(), 
         varEnv= varEnv_MEGP_Mod(),
         IDColsME= IDColsModME(),
-		IDColME = IDColME(),
+		IDColME = if(!is.null(stdVarPhData())) stdVarPhData()[[4]] else IDColME(),
         LocationME= LocationMEGP(),
         YearME= YearMEGP(),
 		dimension_KE = dim_KE_MEGP(),
