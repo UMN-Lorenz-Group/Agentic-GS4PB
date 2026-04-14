@@ -1,0 +1,20 @@
+# Git history — never needed in the image
+.git
+
+# renv library — Windows binaries, unusable on Linux; renv::restore() rebuilds
+App/renv/library
+App/renv/staging
+App/renv/python
+
+# Large runtime data directories
+App/RunData_Files/
+App/ArXiv/
+
+# RStudio project files
+App/.Rproj.user
+App/.Rhistory
+App/.RData
+
+# Claude tooling
+.claude/
+App/.claude/

@@ -27,24 +27,56 @@ RUN apt-get update && apt-get install -y \
     libsodium-dev \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# --- R 4.5.x C API compatibility shim ---
+# R 4.5.x removed Calloc(n,t), Realloc(p,n,t), Free(p) macros from R_ext/RS.h.
+# Guard with __has_include so the header is a no-op in sub-package configure tests
+# (e.g. fs/libuv) that don't have R's include path.
+RUN mkdir -p /root/.R && \
+    printf '#ifndef R_COMPAT_MACROS_H\n#define R_COMPAT_MACROS_H\n#ifdef __has_include\n#if __has_include(<R_ext/RS.h>)\n#include <R_ext/RS.h>\n#ifndef Calloc\n#define Calloc(n, t)       R_Calloc(n, t)\n#endif\n#ifndef Realloc\n#define Realloc(p, n, t)   R_Realloc(p, n, t)\n#endif\n#ifndef Free\n#define Free(p)            R_Free(p)\n#endif\n#endif\n#endif\n#endif\n' > /root/.R/rcompat.h && \
+    printf 'CPPFLAGS = -include /root/.R/rcompat.h\nCXXFLAGS = -g -O2 -include /root/.R/rcompat.h\n' > /root/.R/Makevars
+
 # --- App files ---
 COPY App/ /srv/shiny-server/
 
 WORKDIR /srv/shiny-server
 
-# --- R packages from renv.lock ---
-# Exclude: rlang (lockfile=1.1.4 but ggrepel needs >=1.1.6), ggrepel, AGHmatrix, ASRgenomics (empty Hash),
-#          EnvRtype, rTASSEL (GitHub-only — installed explicitly below)
-RUN R -e "lf <- renv::lockfile_read(); pkgs <- setdiff(names(lf\$Packages), c('rlang','ggrepel','AGHmatrix','ASRgenomics','EnvRtype','rTASSEL')); renv::activate(); renv::restore(packages = pkgs)"
+# --- Install R packages ---
+# Strategy: renv.lock tells us WHAT packages to install but not WHICH version.
+# We install all CRAN packages at their latest versions (R 4.5.x-compatible)
+# rather than pinned lockfile versions that were built for R 4.4.x.
+# Bioconductor and GitHub packages are handled separately.
 
-# --- Install version-conflicted and hash-missing packages from CRAN ---
-RUN R -e "install.packages(c('rlang', 'ggrepel', 'AGHmatrix', 'ASRgenomics'), repos='https://cloud.r-project.org')"
+# Step 1: Install all CRAN packages from the lockfile at latest CRAN versions.
+# Exclude:
+#   BiocManager — installed explicitly in Step 2
+#   bWGR        — heavy RcppArmadillo; transient download/OOM issues; installed separately in Step 3
+#   EnvRtype    — GitHub-only
+#   rTASSEL     — GitHub-only
+RUN R -e " \
+  lf <- renv::lockfile_read(); \
+  all_pkgs <- lf\$Packages; \
+  cran_pkgs <- names(Filter(function(p) isTRUE(p\$Source %in% c('Repository','CRAN')), all_pkgs)); \
+  excl <- c('BiocManager','bWGR','EnvRtype','rTASSEL'); \
+  cran_pkgs <- setdiff(cran_pkgs, excl); \
+  install.packages(cran_pkgs, repos='https://cloud.r-project.org', Ncpus=2)"
 
-# --- Install GitHub-only packages ---
-RUN R -e "install.packages('remotes', repos='https://cloud.r-project.org'); remotes::install_github('allogamous/EnvRtype'); remotes::install_github('maize-genetics/rTASSEL')"
+# Step 2: Install Bioconductor packages (R 4.5.x-compatible versions)
+RUN R -e "install.packages('BiocManager', repos='https://cloud.r-project.org'); \
+  BiocManager::install(c('Biobase','BiocGenerics','BiocVersion','DelayedArray','GenomeInfoDb', \
+                          'GenomeInfoDbData','GenomicRanges','IRanges','MatrixGenerics','S4Arrays', \
+                          'S4Vectors','SparseArray','SummarizedExperiment','UCSC.utils','XVector','zlibbioc'), \
+                       ask=FALSE, update=FALSE)"
 
-# --- AI/async packages (not in renv.lock) ---
-RUN R -e "install.packages(c('ellmer', 'shinychat', 'plumber', 'callr', 'jsonlite'), repos='https://cloud.r-project.org')"
+# Step 3: Install bWGR from local tarball (CRAN install hangs; local v2.2.9 used instead)
+RUN R -e "install.packages('/srv/shiny-server/bWGR_2.2.9.tar.gz', repos=NULL, type='source')"
+
+# Step 4: Install GitHub-only packages
+RUN R -e "install.packages('remotes', repos='https://cloud.r-project.org'); \
+  remotes::install_github('allogamous/EnvRtype'); \
+  remotes::install_github('maize-genetics/rTASSEL')"
+
+# Step 5: AI/async packages (not in renv.lock)
+RUN R -e "install.packages(c('ellmer','shinychat','plumber','callr','jsonlite'), repos='https://cloud.r-project.org')"
 
 EXPOSE 8080
 EXPOSE 8081
