@@ -35,48 +35,81 @@ RUN mkdir -p /root/.R && \
     printf '#ifndef R_COMPAT_MACROS_H\n#define R_COMPAT_MACROS_H\n#ifdef __has_include\n#if __has_include(<R_ext/RS.h>)\n#include <R_ext/RS.h>\n#ifndef Calloc\n#define Calloc(n, t)       R_Calloc(n, t)\n#endif\n#ifndef Realloc\n#define Realloc(p, n, t)   R_Realloc(p, n, t)\n#endif\n#ifndef Free\n#define Free(p)            R_Free(p)\n#endif\n#endif\n#endif\n#endif\n' > /root/.R/rcompat.h && \
     printf 'CPPFLAGS = -include /root/.R/rcompat.h\nCXXFLAGS = -g -O2 -include /root/.R/rcompat.h\n' > /root/.R/Makevars
 
-# --- App files ---
+# --- App files (excludes bWGR tarball — copied separately after package installs) ---
 COPY App/ /srv/shiny-server/
 
 WORKDIR /srv/shiny-server
 
 # --- Install R packages ---
-# Strategy: renv.lock tells us WHAT packages to install but not WHICH version.
-# We install all CRAN packages at their latest versions (R 4.5.x-compatible)
-# rather than pinned lockfile versions that were built for R 4.4.x.
-# Bioconductor and GitHub packages are handled separately.
+# Strategy: deactivate renv in ALL install steps so install.packages() goes to CRAN
+# at latest R 4.5.x-compatible versions rather than renv-intercepted lockfile versions.
+# bWGR excluded — heavy RcppEigen compile (>8GB RAM); install separately from HPC binary.
 
 # Step 1: Install all CRAN packages from the lockfile at latest CRAN versions.
-# Exclude:
-#   BiocManager — installed explicitly in Step 2
-#   bWGR        — heavy RcppArmadillo; transient download/OOM issues; installed separately in Step 3
-#   EnvRtype    — GitHub-only
-#   rTASSEL     — GitHub-only
+# renv::deactivate() prevents renv intercepting install.packages with old lockfile versions.
+# Exclude: BiocManager (Step 2), bWGR (HPC binary), EnvRtype/rTASSEL (GitHub-only).
 RUN R -e " \
   lf <- renv::lockfile_read(); \
   all_pkgs <- lf\$Packages; \
   cran_pkgs <- names(Filter(function(p) isTRUE(p\$Source %in% c('Repository','CRAN')), all_pkgs)); \
   excl <- c('BiocManager','bWGR','EnvRtype','rTASSEL'); \
   cran_pkgs <- setdiff(cran_pkgs, excl); \
-  install.packages(cran_pkgs, repos='https://cloud.r-project.org', Ncpus=2)"
+  renv::deactivate(); \
+  utils::install.packages(cran_pkgs, repos='https://cloud.r-project.org', Ncpus=2)"
 
 # Step 2: Install Bioconductor packages (R 4.5.x-compatible versions)
-RUN R -e "install.packages('BiocManager', repos='https://cloud.r-project.org'); \
+RUN R -e "renv::deactivate(); \
+  utils::install.packages('BiocManager', repos='https://cloud.r-project.org'); \
   BiocManager::install(c('Biobase','BiocGenerics','BiocVersion','DelayedArray','GenomeInfoDb', \
                           'GenomeInfoDbData','GenomicRanges','IRanges','MatrixGenerics','S4Arrays', \
                           'S4Vectors','SparseArray','SummarizedExperiment','UCSC.utils','XVector','zlibbioc'), \
                        ask=FALSE, update=FALSE)"
 
-# Step 3: Install bWGR from local tarball (CRAN install hangs; local v2.2.9 used instead)
-RUN R -e "install.packages('/srv/shiny-server/bWGR_2.2.9.tar.gz', repos=NULL, type='source')"
-
-# Step 4: Install GitHub-only packages
-RUN R -e "install.packages('remotes', repos='https://cloud.r-project.org'); \
+# Step 3: Install GitHub-only packages
+RUN R -e "renv::deactivate(); \
+  utils::install.packages('remotes', repos='https://cloud.r-project.org'); \
   remotes::install_github('allogamous/EnvRtype'); \
   remotes::install_github('maize-genetics/rTASSEL')"
 
-# Step 5: AI/async packages (not in renv.lock)
-RUN R -e "install.packages(c('ellmer','shinychat','plumber','callr','jsonlite'), repos='https://cloud.r-project.org')"
+# Step 3b: Download TASSEL JARs for rTASSEL 0.12.0+
+# rTASSEL >= 0.12.0 no longer bundles JARs — must call setupTASSEL() once to fetch from Maven Central.
+# Cached at /root/.cache/R/rTASSEL/java/ and auto-loaded on library(rTASSEL).
+RUN R -e "rTASSEL::setupTASSEL()"
+
+# Step 4: AI/async packages (not in renv.lock)
+RUN R -e "renv::deactivate(); \
+  utils::install.packages(c('ellmer','shinychat','plumber','callr','jsonlite'), repos='https://cloud.r-project.org')"
+
+# Step 5: Install bWGR from HPC-compiled binary — copied separately to preserve cache above.
+# Changing bWGR_compiled.tar.gz will NOT invalidate Steps 1-4.
+COPY bWGR_compiled.tar.gz /tmp/bWGR_compiled.tar.gz
+RUN tar -xzf /tmp/bWGR_compiled.tar.gz -C /usr/local/lib/R/site-library/ && \
+    rm /tmp/bWGR_compiled.tar.gz
+
+# Step 6: Install ps/processx/callr from HPC-compiled binaries (CPU_ALLOC C23 issue on local build)
+COPY missing_pkgs.tar.gz /tmp/missing_pkgs.tar.gz
+RUN tar -xzf /tmp/missing_pkgs.tar.gz -C /usr/local/lib/R/site-library/ && \
+    rm /tmp/missing_pkgs.tar.gz
+
+# Step 7: Install pure-R packages that failed silently in Step 1 (no compilation issues)
+RUN R -e "utils::install.packages(c('future','future.apply','doFuture','sommer','RSpectra','testthat'), repos='https://cloud.r-project.org')"
+
+# Step 8: Python 3.12 for reticulate/AlphaPlantImpute2
+# deadsnakes PPA provides Python built with --enable-shared (required by reticulate).
+# Virtualenv path must match app.R: renv/python/virtualenvs/renv-python-3.12
+RUN apt-get update && apt-get install -y software-properties-common && \
+    add-apt-repository ppa:deadsnakes/ppa && \
+    apt-get update && apt-get install -y python3.12 python3.12-dev python3.12-venv && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+RUN python3.12 -m venv /srv/shiny-server/renv/python/virtualenvs/renv-python-3.12 && \
+    /srv/shiny-server/renv/python/virtualenvs/renv-python-3.12/bin/pip install --upgrade pip && \
+    /srv/shiny-server/renv/python/virtualenvs/renv-python-3.12/bin/pip install \
+      llvmlite numba numpy setuptools wheel \
+      /srv/shiny-server/alphaplantimpute2-1.5.3-py3-none-any.whl
+
+# Remove renv activation — not needed at runtime in Docker.
+# renv's .Rprofile sandboxes the library path and hides packages installed to site-library.
+RUN rm -f /srv/shiny-server/.Rprofile
 
 EXPOSE 8080
 EXPOSE 8081
