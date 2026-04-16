@@ -9,6 +9,9 @@ ENV LD_LIBRARY_PATH="/usr/lib/R/lib:/usr/lib/x86_64-linux-gnu:/usr/lib/jvm/java-
 ENV JAVA_HOME="/usr/lib/jvm/java-11-openjdk-amd64/"
 ENV PATH="$JAVA_HOME/bin:$PATH"
 ENV HOME=/root
+# XDG_CACHE_HOME: pin rappdirs cache to /root/.cache so rTASSEL JARs are found
+# even when Singularity/Apptainer overrides HOME (e.g. APPTAINERENV_HOME=/r-home).
+ENV XDG_CACHE_HOME=/root/.cache
 
 RUN R -e "dyn.load('/usr/lib/jvm/java-11-openjdk-amd64/lib/server/libjvm.so')"
 RUN R -e "options(java.parameters = '-Xmx30g')"
