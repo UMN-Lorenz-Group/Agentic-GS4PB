@@ -4062,6 +4062,7 @@ processWthDat <- reactive(input$processWth)
       od  <- KW[upper.tri(KW)]
       env_nms <- rownames(KW)
       lbl <- if (!is.null(env_nms)) env_nms else seq_len(n)
+      mat_lines <- capture.output(print(round(KW, 4)))
       ps$envk_results <- paste(c(
         paste0("Kernel type: ", if (gaussVar()) "Gaussian" else "Linear (default)"),
         paste0("Weather processing: ", if (processWthDat())
@@ -4070,7 +4071,10 @@ processWthDat <- reactive(input$processWth)
         paste0("Diagonal — mean: ", round(mean(dg),3),
                ", range: [", round(min(dg),3), ", ", round(max(dg),3), "]"),
         paste0("Off-diagonal — mean: ", round(mean(od),3),
-               ", range: [", round(min(od),3), ", ", round(max(od),3), "]")
+               ", range: [", round(min(od),3), ", ", round(max(od),3), "]"),
+        "",
+        "KE matrix (values rounded to 4 decimal places):",
+        mat_lines
       ), collapse="\n")
     }, error = function(e) NULL)
  })
