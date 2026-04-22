@@ -172,14 +172,14 @@ When **Process Raw Weather Data** is checked, 8 additional derived variables are
 
 ### Interpreting the Environmental Kinship Matrix (KE)
 
-KE is an $n_{env} \times n_{env}$ matrix where entry $k_{ij}$ quantifies the similarity between environments $i$ and $j$ based on their climate profiles. 
+KE is an $n_{env} \\times n_{env}$ matrix where entry $k_{ij}$ quantifies the similarity between environments $i$ and $j$ based on their climate profiles.
 It is analogous to the genomic G matrix but for environments using ECs as markers.
 
 **Diagonal values** ($k_{ii}$): represent each environment\'s self-similarity. In a properly scaled KE:
 - Values near **1.0** indicate a normally scaled matrix (typical for the linear kernel)
 - Gaussian kernel diagonals may deviate from 1.0 depending on the bandwidth
 
-**Off-diagonal values** ($k_{ij}$, $i \neq j$): reflect **climatic similarity** between environments (not a direct measure of GxE).
+**Off-diagonal values** ($k_{ij}$, $i \\neq j$): reflect **climatic similarity** between environments (not a direct measure of GxE).
 - **> 0.80**: climatically very similar — environments share a comparable weather profile during the growing season
 - **0.50 – 0.80**: moderate climatic similarity
 - **< 0.30**: climatically dissimilar — distinct weather profiles
@@ -187,8 +187,8 @@ It is analogous to the genomic G matrix but for environments using ECs as marker
 > **Important caveat**: KE is based on weather data only and does not capture soil type, texture, pH, nutrient availability, irrigation or management practices, or biotic stress (pests, pathogens). GxE driven by these non-climatic factors will not be reflected in KE. Spatial resolution also varies by data source: temperature, humidity, and wind come from MERRA-2 at ~55 × 70 km; solar radiation from CERES SYN1deg at ~111 km; precipitation (GPM IMERG) at a finer ~10 km grid.
 
 **Kernel type guidance**:
-- **Linear kernel** (default): $k_{ij} = \mathbf{w}_i^T \mathbf{w}_j / p$ where $\mathbf{w}$ is the standardised W matrix. Interpretable and fast; recommended starting point.
-- **Gaussian kernel**: $k_{ij} = \exp(-||\mathbf{w}_i - \mathbf{w}_j||^2 / h)$ with bandwidth $h$. Captures non-linear environmental similarity; less directly interpretable.
+- **Linear kernel** (default): $k_{ij} = \\mathbf{w}_i^T \\mathbf{w}_j / p$ where $\\mathbf{w}$ is the standardised W matrix. Interpretable and fast; recommended starting point.
+- **Gaussian kernel**: $k_{ij} = \\exp(-||\\mathbf{w}_i - \\mathbf{w}_j||^2 / h)$ with bandwidth $h$. Captures non-linear environmental similarity; less directly interpretable.
 
 **What to look for**:
 1. **Clusters of similar environments**: block structure in KE reveals groups of locations with similar climate — potential mega-environments.
