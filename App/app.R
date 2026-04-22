@@ -3985,13 +3985,21 @@ observeEvent(input$getEnvData,{
   temp_file4(tempfile())
   if(!is.null(LocCoords())){
     sink(temp_file4())
-    
-     withProgress(message = 'Collecting Weather Data', value = 0, {
-        envDat <- getEnvData(LocCoords(),startDate(),endDate())
-     })
-   
-    sink()
-    
+    envDat <- tryCatch({
+      withProgress(message = 'Collecting Weather Data', value = 0, {
+        getEnvData(LocCoords(), startDate(), endDate())
+      })
+    }, error = function(e) {
+      showNotification(
+        paste0("Weather data error: ", conditionMessage(e)),
+        type = "error", duration = 15
+      )
+      NULL
+    }, finally = {
+      sink()
+    })
+
+    if (is.null(envDat)) return()
     envData(envDat)
     tryCatch({
       ec      <- envDat
