@@ -1125,6 +1125,9 @@ ui <- dashboardPage(skin="black",
 		            actionButton(inputId="getEnvK","Get Env K"),
 		            tags$br(),
 		            tags$br(),
+		            downloadButton("DownloadEnvK", "Export Env K Matrix"),
+		            tags$br(),
+		            tags$br(),
 		            tags$h5(tags$strong(" Match Env Relationship and Pheno Data")),
 		            checkboxInput("OtherLoc","Use Other Location Name",value=FALSE)
 		           )
@@ -3990,6 +3993,26 @@ observeEvent(input$getEnvData,{
     sink()
     
     envData(envDat)
+    tryCatch({
+      ec      <- envDat
+      envs    <- unique(as.character(ec[["env"]]))
+      meta_c  <- c("env","loc","LON","LAT","ALT","YYYYMMDD","Date","date","year",
+                   "country","state","continent","plant.date","harv.date","daysFromStart")
+      wx_vars <- setdiff(names(ec), meta_c)
+      date_col <- intersect(names(ec), c("YYYYMMDD","Date","date"))
+      date_rng <- if (length(date_col) > 0) {
+        d <- sort(unique(ec[[date_col[1]]]))
+        paste0(head(d,1), " to ", tail(d,1))
+      } else "N/A"
+      obs_env  <- table(ec[["env"]])
+      ps$ec_data_summary <- paste(c(
+        paste0("Environments: ", length(envs), " — ", paste(envs, collapse=", ")),
+        paste0("Date range: ", date_rng),
+        paste0("Observations per environment: ",
+               paste(paste0(names(obs_env), "=", as.integer(obs_env)), collapse=", ")),
+        paste0("Climate variables (", length(wx_vars), "): ", paste(wx_vars, collapse=", "))
+      ), collapse="\n")
+    }, error = function(e) NULL)
   }
 })
 
@@ -4030,9 +4053,26 @@ processWthDat <- reactive(input$processWth)
  observeEvent(input$getEnvK,{
    #browser()
     withProgress(message='Estimating Environmental Relationships',value=0,{
-      EnvK(getEnvKernel(envData(),processWthDat(),gaussVar())) 
-      
+      EnvK(getEnvKernel(envData(),processWthDat(),gaussVar()))
     })
+    tryCatch({
+      KW  <- EnvK()[["W"]]
+      n   <- nrow(KW)
+      dg  <- diag(KW)
+      od  <- KW[upper.tri(KW)]
+      env_nms <- rownames(KW)
+      lbl <- if (!is.null(env_nms)) env_nms else seq_len(n)
+      ps$envk_results <- paste(c(
+        paste0("Kernel type: ", if (gaussVar()) "Gaussian" else "Linear (default)"),
+        paste0("Weather processing: ", if (processWthDat())
+          "Processed (17 derived variables)" else "Raw (9 NASA POWER variables)"),
+        paste0("Environments (", n, "): ", paste(lbl, collapse=", ")),
+        paste0("Diagonal — mean: ", round(mean(dg),3),
+               ", range: [", round(min(dg),3), ", ", round(max(dg),3), "]"),
+        paste0("Off-diagonal — mean: ", round(mean(od),3),
+               ", range: [", round(min(od),3), ", ", round(max(od),3), "]")
+      ), collapse="\n")
+    }, error = function(e) NULL)
  })
 
 
@@ -6632,6 +6672,11 @@ output$emCVRME <- renderTable({
   
   
   
+  output$DownloadEnvK <- downloadHandler(
+    filename = function() paste0("EnvK_", Sys.Date(), ".csv"),
+    content  = function(file) write.csv(EnvK()$W, file)
+  )
+
   output$ExportEnvData <- downloadHandler(
     filename = function() {
       "EnviromicsData.csv"

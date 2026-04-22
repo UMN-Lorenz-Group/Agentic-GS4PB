@@ -32,6 +32,12 @@ buildPipelineContext <- function(ps) {
   if (!is.null(ps$gmat_tune_results) && nchar(ps$gmat_tune_results) > 0) {
     lines <- c(lines, "--- [Optional] G Matrix Fine-tuning Results ---", ps$gmat_tune_results, "")
   }
+  if (!is.null(ps$ec_data_summary) && nchar(ps$ec_data_summary) > 0) {
+    lines <- c(lines, "--- [Optional] Enviromics — EC Data Summary (NASA POWER) ---", ps$ec_data_summary, "")
+  }
+  if (!is.null(ps$envk_results) && nchar(ps$envk_results) > 0) {
+    lines <- c(lines, "--- [Optional] Enviromics — Environmental Kinship Matrix (KE) ---", ps$envk_results, "")
+  }
 
   # Single-environment workflow
   if (!is.null(ps$se_merge_stats) && nchar(ps$se_merge_stats) > 0) {

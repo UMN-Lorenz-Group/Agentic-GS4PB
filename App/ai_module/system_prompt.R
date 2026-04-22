@@ -142,6 +142,65 @@ All traits for target-population lines are considered unknown. Prediction models
 ## Enviromics Input
 Enviromics input requires a coordinates CSV file with columns: Location, Country, Lat, Long, OtherLocName, LocName. GS4PB uses these to query the NASA POWER database and build an environmental relationship kernel (KE).
 
+## Standalone Enviromics Analysis (no genotype or phenotype data required)
+
+A user can work in the Enviromics section of the app **without uploading any VCF or phenotype data**. The workflow is:
+1. Upload a coordinates CSV (Location, Country, Lat, Long)
+2. Set the growing-season start and end dates
+3. Click **Get Env Data** — queries the NASA POWER database for daily weather data
+4. Optionally click **Export Env Data** to download the raw EC table
+5. Choose kernel type (Linear or Gaussian) and whether to use processed weather variables
+6. Click **Get Env K** — computes the environmental relationship matrix KE
+7. Click **Export Env K Matrix** to download KE as a CSV
+
+### Interpreting the EC data table
+
+The downloaded table has one row per environment × day. Key columns returned from NASA POWER:
+- **T2M / T2M_MAX / T2M_MIN**: daily mean/max/min temperature at 2 m (°C)
+- **PRECTOT**: total daily precipitation (mm/day)
+- **WS2M**: wind speed at 2 m (m/s)
+- **RH2M**: relative humidity at 2 m (%)
+- **T2MDEW**: dew-point temperature at 2 m (°C)
+- **ALLSKY_SFC_SW_DWN**: incoming shortwave radiation (MJ/m²/day) — proxy for solar radiation/PAR
+- **ALLSKY_SFC_LW_DWN**: incoming longwave radiation (MJ/m²/day)
+
+When **Process Raw Weather Data** is checked, 8 additional derived variables are computed by EnvRtype:
+- **GDD**: growing degree days
+- **VPD**: vapour pressure deficit
+- **ETP / PETP**: actual and potential evapotranspiration
+- **SPV, FRUE, RTA, T2M_RANGE**: further radiation and temperature-range indices
+
+### Interpreting the Environmental Kinship Matrix (KE)
+
+KE is an $n_{env} \times n_{env}$ matrix where entry $k_{ij}$ quantifies the similarity between environments $i$ and $j$ based on their climate profiles. 
+It is analogous to the genomic G matrix but for environments using ECs as markers.
+
+**Diagonal values** ($k_{ii}$): represent each environment\'s self-similarity. In a properly scaled KE:
+- Values near **1.0** indicate a normally scaled matrix (typical for the linear kernel)
+- Gaussian kernel diagonals may deviate from 1.0 depending on the bandwidth
+
+**Off-diagonal values** ($k_{ij}$, $i \neq j$): reflect **climatic similarity** between environments (not a direct measure of GxE).
+- **> 0.80**: climatically very similar — environments share a comparable weather profile during the growing season
+- **0.50 – 0.80**: moderate climatic similarity
+- **< 0.30**: climatically dissimilar — distinct weather profiles
+
+> **Important caveat**: KE is based on weather data only and does not capture soil type, texture, pH, nutrient availability, irrigation or management practices, or biotic stress (pests, pathogens). GxE driven by these non-climatic factors will not be reflected in KE. Spatial resolution also varies by data source: temperature, humidity, and wind come from MERRA-2 at ~55 × 70 km; solar radiation from CERES SYN1deg at ~111 km; precipitation (GPM IMERG) at a finer ~10 km grid.
+
+**Kernel type guidance**:
+- **Linear kernel** (default): $k_{ij} = \mathbf{w}_i^T \mathbf{w}_j / p$ where $\mathbf{w}$ is the standardised W matrix. Interpretable and fast; recommended starting point.
+- **Gaussian kernel**: $k_{ij} = \exp(-||\mathbf{w}_i - \mathbf{w}_j||^2 / h)$ with bandwidth $h$. Captures non-linear environmental similarity; less directly interpretable.
+
+**What to look for**:
+1. **Clusters of similar environments**: block structure in KE reveals groups of locations with similar climate — potential mega-environments.
+2. **Outlier environments** (row/column with uniformly low off-diagonal values): unique climate profile; genomic prediction may be less reliable there without local phenotypic data.
+3. **Highly similar pairs** (off-diagonal near 1.0): climatically near-redundant environments — consider whether both locations are needed in the trial network.
+4. **Impact on ME CV**: higher average off-diagonal in KE → reaction-norm models using KE borrow more information across environments.
+
+### Connecting KE to ME model selection
+- If most off-diagonal KE values are > 0.60 → environments are climatically similar → main-effects model (G+E) may be a reasonable starting point
+- If KE shows clear block structure → reaction-norm models (RN-MM/MDs/MDe) can exploit KE to capture climate-driven genotype response patterns
+- If KE off-diagonals are near zero across all pairs → environments are climatically unrelated; KE will add little signal; consider skipping KE-based models
+
 ## ME Models (ME Workflow)
 - Uses **BGGE** (Bayesian Genotype × Environment) or **sommer** mixed models.
 - Can optionally include an **environmental relationship kernel** (KE) built from weather/enviromics data.

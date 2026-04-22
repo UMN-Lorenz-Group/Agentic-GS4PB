@@ -13,6 +13,9 @@ makePipelineState <- function() {
     pc_results       = NULL,   # summary string from PC Analysis
     gmat_results     = NULL,   # summary string from Genomic Kinship G matrix
     gmat_tune_results = NULL,  # summary string from G matrix fine-tuning (blend/bend)
+    # Enviromics Analysis (optional / standalone)
+    ec_data_summary  = NULL,   # summary string from downloaded NASA POWER EC data table
+    envk_results     = NULL,   # summary string from environmental kinship matrix (KE)
     # Single-environment workflow
     se_merge_stats   = NULL,
     se_cv_results    = NULL,
@@ -57,6 +60,8 @@ writePipelineStateJSON <- function(ps, path) {
     pc_results        = fmt_vec(ps$pc_results),
     gmat_results      = fmt_vec(ps$gmat_results),
     gmat_tune_results = fmt_vec(ps$gmat_tune_results),
+    ec_data_summary   = fmt_vec(ps$ec_data_summary),
+    envk_results      = fmt_vec(ps$envk_results),
     se_merge_stats   = ps$se_merge_stats,
     me_merge_stats   = ps$me_merge_stats,
     maf_threshold    = ps$maf_threshold,
