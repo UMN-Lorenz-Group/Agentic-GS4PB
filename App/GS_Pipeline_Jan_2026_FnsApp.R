@@ -3263,18 +3263,34 @@ getEnvKernel <- function(Env.Data, varSelect = "raw", Gaussian = FALSE) {
   meta_cols <- c("env","LON","LAT","DOY","YYYYMMDD","daysFromStart",
                  "YEAR","MM","DD","loc","ALT","country","state",
                  "continent","plant.date","harv.date")
-  var_raw  <- c("T2M","T2M_MAX","T2M_MIN","T2MDEW","RH2M","QV2M","WS2M",
-                "PRECTOT","EVPTRNS","GWETROOT","GWETTOP","FROST_DAYS",
-                "ALLSKY_SFC_SW_DWN","ALLSKY_SFC_SW_DNI","ALLSKY_SFC_LW_DWN",
-                "ALLSKY_SFC_PAR_TOT","ALLSKY_SFC_UVA","ALLSKY_SFC_UVB")
-  var_proc <- c("P_ETP","VPD","N","RTA","n","TH1","TH2","PAR_TEMP")
+  var_raw <- c("T2M","T2M_MAX","T2M_MIN","T2MDEW","RH2M","QV2M","WS2M",
+               "PRECTOT","EVPTRNS","GWETROOT","GWETTOP","FROST_DAYS",
+               "ALLSKY_SFC_SW_DWN","ALLSKY_SFC_SW_DNI","ALLSKY_SFC_LW_DWN",
+               "ALLSKY_SFC_PAR_TOT","ALLSKY_SFC_UVA","ALLSKY_SFC_UVB")
+
+  all_cols <- setdiff(names(Env.Data), meta_cols)
+  derived  <- setdiff(all_cols, var_raw)  # whatever processWTH added
 
   vars <- switch(varSelect,
     raw       = var_raw,
-    processed = var_proc,
-    both      = setdiff(names(Env.Data), meta_cols)
+    processed = derived,
+    both      = all_cols
   )
   vars <- intersect(vars, names(Env.Data))
+
+  if (length(vars) == 0)
+    stop("No EC variables found for the selected option. ",
+         "For 'Processed' or 'Both', ensure weather data has been retrieved first.")
+
+  # Remove constant/missing columns — W_matrix fails on zero-variance inputs
+  vars <- vars[sapply(vars, function(v) {
+    x <- Env.Data[[v]]
+    x <- x[!is.na(x) & !is.nan(x) & is.finite(x)]
+    length(x) > 0 && var(x) > 0
+  })]
+
+  if (length(vars) == 0)
+    stop("All selected EC variables are constant or missing across environments.")
 
   EC.Dat <- EnvRtype::W_matrix(env.data = Env.Data, env.id = "env", var.id = vars)
   bad    <- which(apply(EC.Dat, 2, function(x) any(is.nan(x) | is.na(x))))
@@ -6334,9 +6350,41 @@ fit_kernel_models <- function(
 
 
  
-#### 
- 
-get_weather_terra <- function (env.id = NULL, lat = NULL, lon = NULL, start.day = NULL, 
+####
+
+# Helper functions for inline derivation of EC variables (mirrors EnvRtype::get_weather)
+.teten    <- function(Temp) 0.61078 * exp((17.27 * Temp) / (Temp + 237.3))
+.Ra_fun   <- function(J, lat) {
+  rlat <- lat * pi / 180
+  fi   <- 0.409 * sin((2 * pi / 365) * J - 1.39)
+  dr   <- 1 + 0.033 * cos((2 * pi / 365) * J)
+  ws   <- acos(pmax(-1, pmin(1, -tan(rlat) * tan(fi))))
+  Ra   <- (1440 / pi) * 0.0820 * dr * (ws * sin(rlat) * sin(fi) + cos(rlat) * cos(fi) * sin(ws))
+  P    <- asin(0.39795 * cos(0.2163108 + 2 * atan(0.9671396 * tan(0.00860 * (J - 186)))))
+  P    <- (sin(0.8333 * pi / 180) + sin(lat * pi / 180) * sin(P)) / (cos(lat * pi / 180) * cos(P))
+  P    <- pmin(pmax(P, -1), 1)
+  DL   <- 24 - (24 / pi) * acos(P)
+  data.frame(Ra = Ra, N = DL)
+}
+.derive_EC <- function(df) {
+  df$VPD     <- ((.teten(df$T2M_MIN) + .teten(df$T2M_MAX)) / 2) - .teten(df$T2MDEW)
+  dl         <- .Ra_fun(J = df$DOY, lat = df$LAT)
+  df$RTA     <- round(dl$Ra, 3)
+  df$N       <- round(dl$N,  3)
+  if (!is.null(df$ALLSKY_SFC_SW_DNI))
+    df$n     <- round(abs(df$N * (df$ALLSKY_SFC_SW_DNI / df$RTA)), 3)
+  df$TH1     <- (1.8 * df$T2M + 32) - (0.55 - 0.0055 * df$RH2M) * (1.8 * df$T2M - 26)
+  df$TH2     <- df$T2M + 0.36 * df$T2MDEW + 41.2
+  if (!is.null(df$ALLSKY_SFC_PAR_TOT))
+    df$PAR_TEMP <- df$ALLSKY_SFC_PAR_TOT / df$T2M
+  if (!is.null(df$EVPTRNS))
+    df$P_ETP <- df$PRECTOT - df$EVPTRNS
+  df
+}
+
+####
+
+get_weather_terra <- function (env.id = NULL, lat = NULL, lon = NULL, start.day = NULL,
     end.day = NULL, variables.names = NULL, dir.path = NULL, 
     save = FALSE, temporal.scale = "daily", country = NULL, parallel = TRUE, 
     workers = NULL, chunk_size = 29, sleep = 60) 
@@ -6503,8 +6551,10 @@ get_weather_terra <- function (env.id = NULL, lat = NULL, lon = NULL, start.day 
         cat(paste0("matched as ", end.day, "\n"))
     }
     if (is.null(variables.names)) {
-        variables.names = c("T2M", "T2M_MAX", "T2M_MIN", "PRECTOTCORR", 
-            "WS2M", "RH2M", "T2MDEW", "ALLSKY_SFC_LW_DWN", "ALLSKY_SFC_SW_DWN")
+        variables.names = c("T2M","T2M_MAX","T2M_MIN","T2MDEW","RH2M","QV2M","WS2M",
+                            "PRECTOTCORR","EVPTRNS","GWETROOT","GWETTOP","FROST_DAYS",
+                            "ALLSKY_SFC_SW_DWN","ALLSKY_SFC_SW_DNI","ALLSKY_SFC_LW_DWN",
+                            "ALLSKY_SFC_PAR_TOT","ALLSKY_SFC_UVA","ALLSKY_SFC_UVB")
     }
     variables.names[grepl(variables.names, pattern = "PRECTOT")] = "PRECTOTCORR"
     env.id = as.factor(env.id)
@@ -6581,6 +6631,7 @@ get_weather_terra <- function (env.id = NULL, lat = NULL, lon = NULL, start.day 
         variables.names[grepl(variables.names, pattern = "PRECTOTCORR")] = "PRECTOT"
         ids = which(names(df) %in% variables.names)
         df[, ids][df[, ids] == -999] = NA
+        df <- tryCatch(.derive_EC(df), error = function(e) df)
         return(df)
     }
     if (!is.null(country)) {
@@ -6621,6 +6672,7 @@ get_weather_terra <- function (env.id = NULL, lat = NULL, lon = NULL, start.day 
         variables.names[grepl(variables.names, pattern = "PRECTOTCORR")] = "PRECTOT"
         ids = which(names(df) %in% variables.names)
         df[, ids][df[, ids] == -999] = NA
+        df <- tryCatch(.derive_EC(df), error = function(e) df)
         return(df)
     }
 }

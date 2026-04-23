@@ -4079,10 +4079,17 @@ processWthDat <- reactive(input$processWth)
  EnvK <- reactiveVal(NULL)
  observeEvent(input$getEnvK,{
    #browser()
-    withProgress(message='Estimating Environmental Relationships',value=0,{
-      EnvK(getEnvKernel(envData(), varSelect = processWthDat(), Gaussian = gaussVar()))
-    })
-    tryCatch({
+   ok <- tryCatch({
+     withProgress(message='Estimating Environmental Relationships',value=0,{
+       EnvK(getEnvKernel(envData(), varSelect = processWthDat(), Gaussian = gaussVar()))
+     })
+     TRUE
+   }, error = function(e) {
+     showNotification(paste0("EnvK error: ", conditionMessage(e)), type="error", duration=15)
+     FALSE
+   })
+   if (!ok) return()
+   tryCatch({
       KW  <- EnvK()[["W"]]
       n   <- nrow(KW)
       dg  <- diag(KW)
