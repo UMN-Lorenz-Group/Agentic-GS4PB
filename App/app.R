@@ -1124,21 +1124,6 @@ ui <- dashboardPage(skin="black",
 		                          "Processed variables only" = "processed",
 		                          "Raw and processed"        = "both"),
 		              selected = "raw"),
-		            helpText(
-		              tags$b("Raw variables (18):"),
-		              "Temperature (T2M, T2M_MAX, T2M_MIN, T2MDEW),",
-		              "humidity (RH2M, QV2M), wind speed (WS2M),",
-		              "precipitation (PRECTOT), evapotranspiration (EVPTRNS),",
-		              "soil wetness (GWETROOT, GWETTOP), frost days (FROST_DAYS),",
-		              "shortwave (ALLSKY_SFC_SW_DWN, ALLSKY_SFC_SW_DNI),",
-		              "longwave (ALLSKY_SFC_LW_DWN),",
-		              "PAR (ALLSKY_SFC_PAR_TOT), UV-A (ALLSKY_SFC_UVA), UV-B (ALLSKY_SFC_UVB).",
-		              tags$br(),
-		              tags$b("Derived variables (8):"),
-		              "Vapour pressure deficit (VPD), precipitation-to-ET ratio (P_ETP),",
-		              "day length (N), sunshine duration (n), extraterrestrial radiation (RTA),",
-		              "cardinal temperature indices (TH1, TH2), PAR×temperature index (PAR_TEMP)."
-		            ),
 		            checkboxInput("GaussKE","Use Gaussian Kernel",value=FALSE),
 		            tags$br(),
 		            actionButton(inputId="getEnvK","Get Env K"),
@@ -1152,12 +1137,26 @@ ui <- dashboardPage(skin="black",
 		           )
 		      ),
 		      
-		      column(8, 
+		      column(8,
 		            box(width=12,title="Estimate Environmental Relationship",solidHeader=TRUE,status="primary",
-		                
-		               tags$h4("Using the extracted weather data from NASA POWER database, estimate environmental relationship matrix using the kernel 
-                                            method. The user needs to select the weather covariates and decide whether to use processed weather variables or not. The user also needs to set the kernel 
-                                            for estimating environmental relationship.") 
+
+		               tags$h4("Using the extracted weather data from NASA POWER database, estimate environmental relationship matrix using the kernel
+                                            method. Select the EC variable set and kernel type in the panel on the left, then click 'Get Env K'."),
+		               tags$hr(),
+		               tags$h5(tags$strong("EC Variable Descriptions")),
+		               tags$p(
+		                 tags$b("Raw variables (18): "),
+		                 "Temperature (T2M, T2M_MAX, T2M_MIN, T2MDEW), humidity (RH2M, QV2M), wind speed (WS2M),",
+		                 "precipitation (PRECTOT), evapotranspiration (EVPTRNS), soil wetness (GWETROOT, GWETTOP),",
+		                 "frost days (FROST_DAYS), shortwave irradiance (ALLSKY_SFC_SW_DWN, ALLSKY_SFC_SW_DNI),",
+		                 "longwave irradiance (ALLSKY_SFC_LW_DWN), PAR (ALLSKY_SFC_PAR_TOT), UV-A (ALLSKY_SFC_UVA), UV-B (ALLSKY_SFC_UVB)."
+		               ),
+		               tags$p(
+		                 tags$b("Derived variables (8): "),
+		                 "Vapour pressure deficit (VPD), precipitation-to-ET ratio (P_ETP),",
+		                 "day length (N), sunshine duration (n), extraterrestrial radiation (RTA),",
+		                 "cardinal temperature indices (TH1, TH2), PAR×temperature index (PAR_TEMP)."
+		               )
 		              ),
 		                
 		                tags$br(),
