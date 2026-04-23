@@ -3259,30 +3259,29 @@ getEnvData <- function(Coord_Data_Tab,startDate,endDate){
 
 ###
 
-getEnvKernel <- function(Env.Data,process=FALSE,Gaussian=FALSE){
-   
-    env.Dat <- Env.Data
-	
-	
-	if(process==FALSE){
-	   
-		var3 <- c("T2M","T2M_MAX","T2M_MIN","PRECTOT","WS2M","RH2M","T2MDEW","ALLSKY_SFC_LW_DWN","ALLSKY_SFC_SW_DWN")
-		EC.Dat = EnvRtype::W_matrix(env.data = env.Dat,env.id="env", var.id = var3) 
-		KE <- list(W = EnvRtype::env_kernel(env.data = EC.Dat,gaussian=Gaussian)[[2]])
-    }else if(process==TRUE){
-	
-		prData <- processWTH(env.data = env.Dat)
-		var4 <- c("T2M","T2M_MAX","T2M_MIN","PRECTOT","WS2M","RH2M","T2MDEW","ALLSKY_SFC_LW_DWN","ALLSKY_SFC_SW_DWN","RTA","VPD","SPV","ETP","PETP","GDD","FRUE","T2M_RANGE")
-			
-		EC.Dat.Pr = EnvRtype::W_matrix(env.data = prData,env.id="env", var.id = var4) 
-		rmECVar <- which(apply(EC.Dat.Pr,2,function(x) length(which(x %in% NaN)))!=0)
-		EC.Dat.Pr.Filt <- EC.Dat.Pr[,-rmECVar]
+getEnvKernel <- function(Env.Data, varSelect = "raw", Gaussian = FALSE) {
+  meta_cols <- c("env","LON","LAT","DOY","YYYYMMDD","daysFromStart",
+                 "YEAR","MM","DD","loc","ALT","country","state",
+                 "continent","plant.date","harv.date")
+  var_raw  <- c("T2M","T2M_MAX","T2M_MIN","T2MDEW","RH2M","QV2M","WS2M",
+                "PRECTOT","EVPTRNS","GWETROOT","GWETTOP","FROST_DAYS",
+                "ALLSKY_SFC_SW_DWN","ALLSKY_SFC_SW_DNI","ALLSKY_SFC_LW_DWN",
+                "ALLSKY_SFC_PAR_TOT","ALLSKY_SFC_UVA","ALLSKY_SFC_UVB")
+  var_proc <- c("P_ETP","VPD","N","RTA","n","TH1","TH2","PAR_TEMP")
 
-		KE = list(W = env_kernel(env.data = EC.Dat.Pr.Filt,gaussian=Gaussian)[[2]])
-	}
-	
-	return(KE)
-   }
+  vars <- switch(varSelect,
+    raw       = var_raw,
+    processed = var_proc,
+    both      = setdiff(names(Env.Data), meta_cols)
+  )
+  vars <- intersect(vars, names(Env.Data))
+
+  EC.Dat <- EnvRtype::W_matrix(env.data = Env.Data, env.id = "env", var.id = vars)
+  bad    <- which(apply(EC.Dat, 2, function(x) any(is.nan(x) | is.na(x))))
+  if (length(bad) > 0) EC.Dat <- EC.Dat[, -bad]
+  KE <- list(W = EnvRtype::env_kernel(env.data = EC.Dat, gaussian = Gaussian)[[2]])
+  return(KE)
+}
 
 ###
 

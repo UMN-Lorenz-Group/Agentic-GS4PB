@@ -1119,7 +1119,26 @@ ui <- dashboardPage(skin="black",
 		      column(4, 
 		          box(width=12,title = "Enviromental Relationship", solidHeader = TRUE, status = "primary",
 		            tags$h5(tags$strong("Parameters for Environmental Relationship")),
-		            checkboxInput("processWth","Process Raw Weather Data",value=FALSE),
+		            selectInput("processWth", "EC Variable Selection",
+		              choices = c("Raw variables only"       = "raw",
+		                          "Processed variables only" = "processed",
+		                          "Raw and processed"        = "both"),
+		              selected = "raw"),
+		            helpText(
+		              tags$b("Raw variables (18):"),
+		              "Temperature (T2M, T2M_MAX, T2M_MIN, T2MDEW),",
+		              "humidity (RH2M, QV2M), wind speed (WS2M),",
+		              "precipitation (PRECTOT), evapotranspiration (EVPTRNS),",
+		              "soil wetness (GWETROOT, GWETTOP), frost days (FROST_DAYS),",
+		              "shortwave (ALLSKY_SFC_SW_DWN, ALLSKY_SFC_SW_DNI),",
+		              "longwave (ALLSKY_SFC_LW_DWN),",
+		              "PAR (ALLSKY_SFC_PAR_TOT), UV-A (ALLSKY_SFC_UVA), UV-B (ALLSKY_SFC_UVB).",
+		              tags$br(),
+		              tags$b("Derived variables (8):"),
+		              "Vapour pressure deficit (VPD), precipitation-to-ET ratio (P_ETP),",
+		              "day length (N), sunshine duration (n), extraterrestrial radiation (RTA),",
+		              "cardinal temperature indices (TH1, TH2), PAR×temperature index (PAR_TEMP)."
+		            ),
 		            checkboxInput("GaussKE","Use Gaussian Kernel",value=FALSE),
 		            tags$br(),
 		            actionButton(inputId="getEnvK","Get Env K"),
@@ -4061,7 +4080,7 @@ processWthDat <- reactive(input$processWth)
  observeEvent(input$getEnvK,{
    #browser()
     withProgress(message='Estimating Environmental Relationships',value=0,{
-      EnvK(getEnvKernel(envData(),processWthDat(),gaussVar()))
+      EnvK(getEnvKernel(envData(), varSelect = processWthDat(), Gaussian = gaussVar()))
     })
     tryCatch({
       KW  <- EnvK()[["W"]]
@@ -4073,8 +4092,14 @@ processWthDat <- reactive(input$processWth)
       mat_lines <- capture.output(print(round(KW, 4)))
       ps$envk_results <- paste(c(
         paste0("Kernel type: ", if (gaussVar()) "Gaussian" else "Linear (default)"),
-        paste0("Weather processing: ", if (processWthDat())
-          "Processed (17 derived variables)" else "Raw (9 NASA POWER variables)"),
+        paste0("EC variables: ", switch(processWthDat(),
+          raw       = "Raw only (18 NASA POWER variables)",
+          processed = "Processed only (8 derived variables)",
+          both      = paste0("Raw and processed (",
+                             length(setdiff(names(envData()),
+                               c("env","LON","LAT","DOY","YYYYMMDD","daysFromStart",
+                                 "YEAR","MM","DD","loc","ALT","country","state",
+                                 "continent","plant.date","harv.date"))), " variables)"))),
         paste0("Environments (", n, "): ", paste(lbl, collapse=", ")),
         paste0("Diagonal — mean: ", round(mean(dg),3),
                ", range: [", round(min(dg),3), ", ", round(max(dg),3), "]"),
