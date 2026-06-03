@@ -136,14 +136,21 @@ custom_css <- tags$style(HTML("
   }
 
   /* ── Image upload for AI chat ── */
-  .gs4pb-img-upload .form-group  { margin-bottom: 0 !important; }
-  .gs4pb-img-upload label        { display: none !important; }
-  /* Keep the input-group visible; hide only the filename text box */
-  .gs4pb-img-upload .input-group { width: auto !important; }
+  /* Collapse margin only; do NOT hide any label element — Shiny wraps the   */
+  /* file button inside <label class="input-group-btn">, so hiding all labels */
+  /* hides the button too. Only hide the Shiny text-label (control-label).    */
+  .gs4pb-img-upload .form-group   { margin-bottom: 0 !important; }
+  .gs4pb-img-upload .control-label { display: none !important; }
+  /* Hide filename text box while keeping it in layout (width:0 avoids table  */
+  /* collapse in Bootstrap 3 input-group / display:table).                    */
   .gs4pb-img-upload .form-control[readonly] {
-    display: none !important;
+    width: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    min-width: 0 !important;
+    overflow: hidden !important;
   }
-  /* Style the Browse/Attach button */
+  /* Style the Attach button */
   .gs4pb-img-upload .btn-file {
     padding: 3px 9px !important;
     font-size: 12px !important;
