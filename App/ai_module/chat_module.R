@@ -68,16 +68,19 @@ mime_from_ext <- function(path) {
 # Both chatModuleServer and floatingChatServer read/write these.
 
 initSharedChat <- function(ps) {
-  ps$chat_client <- tryCatch(
+  ps$chat_client <- tryCatch({
+    # Check for API key eagerly — ellmer only validates lazily (at first call),
+    # so without this the error surfaces inside chat_async() outside any tryCatch.
+    if (!nzchar(Sys.getenv("ANTHROPIC_API_KEY")))
+      stop("ANTHROPIC_API_KEY environment variable is not set.")
     ellmer::chat_anthropic(
       system_prompt = gs4pb_system_prompt(),
       model         = "claude-sonnet-4-6"
-    ),
-    error = function(e) {
-      message("AI Assistant unavailable: ", conditionMessage(e))
-      NULL
-    }
-  )
+    )
+  }, error = function(e) {
+    message("AI Assistant unavailable: ", conditionMessage(e))
+    NULL
+  })
   ps$chat_history  <- reactiveVal(list())
   ps$welcome_sent  <- FALSE          # shared flag — only ONE module sends the welcome
 }
