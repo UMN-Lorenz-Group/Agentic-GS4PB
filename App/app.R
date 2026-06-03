@@ -29,6 +29,7 @@ plan(multisession, workers = 4)
 
 # AI module and MCP
 library(jsonlite)
+library(base64enc)
 source("ai_module/pipeline_state.R")
 source("ai_module/system_prompt.R")
 source("ai_module/context_builder.R")
@@ -132,6 +133,68 @@ custom_css <- tags$style(HTML("
     padding: 5px 8px !important;
     border-top: 1px solid #eee !important;
     background: #fafafa !important;
+  }
+
+  /* ── Image upload for AI chat ── */
+  /* Hide default shiny fileInput label and compress to icon button */
+  .gs4pb-img-upload .form-group { margin-bottom: 0 !important; }
+  .gs4pb-img-upload label       { display: none !important; }
+  .gs4pb-img-upload .btn        {
+    padding: 3px 8px !important;
+    font-size: 13px !important;
+    background: #f0f0f0 !important;
+    border: 1px solid #ccc !important;
+    border-radius: 4px !important;
+    color: #333 !important;
+    cursor: pointer !important;
+  }
+  .gs4pb-img-upload .btn:hover  { background: #e0e0e0 !important; }
+  /* Hide the filename text next to the button */
+  .gs4pb-img-upload .form-control[readonly] { display: none !important; }
+
+  /* Staged image preview strip */
+  .gs4pb-img-preview {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    background: #f8f9fa;
+    border: 1px solid #dee2e6;
+    border-radius: 5px;
+    margin-top: 4px;
+  }
+  .gs4pb-img-preview img {
+    max-height: 52px;
+    max-width: 80px;
+    border-radius: 3px;
+    object-fit: cover;
+  }
+  .gs4pb-img-preview .gs4pb-img-fname {
+    font-size: 11px;
+    color: #555;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .gs4pb-img-preview .gs4pb-img-clear {
+    background: none !important;
+    border: none !important;
+    color: #999 !important;
+    font-size: 16px !important;
+    line-height: 1 !important;
+    padding: 0 2px !important;
+    cursor: pointer !important;
+  }
+  .gs4pb-img-preview .gs4pb-img-clear:hover { color: #c00 !important; }
+
+  /* Inline image in chat bubble */
+  .gs4pb-chat-img {
+    display: block;
+    max-width: 100%;
+    max-height: 220px;
+    border-radius: 6px;
+    margin-bottom: 6px;
   }
 
 "))
