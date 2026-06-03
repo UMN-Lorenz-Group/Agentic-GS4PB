@@ -125,7 +125,7 @@ chatModuleUI <- function(id) {
               fileInput(ns("chat_img_upload"), label = NULL,
                         accept      = c("image/png","image/jpeg","image/gif","image/webp"),
                         buttonLabel = tagList(icon("image"), " Attach image"),
-                        placeholder = NULL)
+                        placeholder = "No file selected")
             ),
             uiOutput(ns("chat_img_preview"))
           ),
@@ -614,7 +614,7 @@ floatingChatUI <- function(id) {
           fileInput(ns("float_img_upload"), label = NULL,
                     accept      = c("image/png","image/jpeg","image/gif","image/webp"),
                     buttonLabel = tagList(icon("image"), " Image"),
-                    placeholder = NULL)
+                    placeholder = "No file selected")
         ),
         uiOutput(ns("float_img_preview"))
       )

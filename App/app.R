@@ -136,21 +136,25 @@ custom_css <- tags$style(HTML("
   }
 
   /* ── Image upload for AI chat ── */
-  /* Hide default shiny fileInput label and compress to icon button */
-  .gs4pb-img-upload .form-group { margin-bottom: 0 !important; }
-  .gs4pb-img-upload label       { display: none !important; }
-  .gs4pb-img-upload .btn        {
-    padding: 3px 8px !important;
-    font-size: 13px !important;
-    background: #f0f0f0 !important;
+  .gs4pb-img-upload .form-group  { margin-bottom: 0 !important; }
+  .gs4pb-img-upload label        { display: none !important; }
+  /* Keep the input-group visible; hide only the filename text box */
+  .gs4pb-img-upload .input-group { width: auto !important; }
+  .gs4pb-img-upload .form-control[readonly] {
+    display: none !important;
+  }
+  /* Style the Browse/Attach button */
+  .gs4pb-img-upload .btn-file {
+    padding: 3px 9px !important;
+    font-size: 12px !important;
+    background-color: #f0f0f0 !important;
     border: 1px solid #ccc !important;
     border-radius: 4px !important;
     color: #333 !important;
     cursor: pointer !important;
+    white-space: nowrap !important;
   }
-  .gs4pb-img-upload .btn:hover  { background: #e0e0e0 !important; }
-  /* Hide the filename text next to the button */
-  .gs4pb-img-upload .form-control[readonly] { display: none !important; }
+  .gs4pb-img-upload .btn-file:hover { background-color: #e0e0e0 !important; }
 
   /* Staged image preview strip */
   .gs4pb-img-preview {
