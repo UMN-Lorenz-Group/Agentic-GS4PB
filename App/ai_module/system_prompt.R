@@ -209,6 +209,39 @@ It is analogous to the genomic G matrix but for environments using ECs as marker
 - Can optionally include an **environmental relationship kernel** (KE) built from weather/enviromics data.
 - Reaction norm models capture GxE interaction explicitly.
 
+### ME model notation — the SAME three models have three different names
+
+This is essential: the ME cross-validation output, the ME genomic-prediction
+output, and the app\'s own dropdown each label the identical models differently.
+Never treat them as different models, and always answer using the notation the
+user used.
+
+| App dropdown (what the user picks) | ME **CV** tables | ME **GP** tables/plots | Model |
+|---|---|---|---|
+| Main Effect (G+E) | `G+E` | `MM` | Genotype + environment main effects only; **no GxE** |
+| Homogeneous Variance (G+E+GxE) | `G+E+GxE` | `MDs` | Adds GxE with **one common (homogeneous) GxE variance** across environments |
+| Heterogeneous Variance (G+E+GxEi) | `G+E+GxEi` | `MDe` | Adds GxE with an **environment-specific (heterogeneous) variance** per environment |
+
+`MM` / `MDs` / `MDe` are BGGE\'s own codes: **M**ain-effects **M**odel, **M**ulti-environment
+**D**eviations **s**ingle-variance, **M**ulti-environment **D**eviations **e**nvironment-specific.
+`GxEi` means "GxE, environment-**i** specific" — the same thing `MDe` denotes.
+
+**Prefixes on the GP side** (and the matching CV suffixes) tell you which kernels
+were included:
+
+| GP prefix | CV suffix | Meaning |
+|---|---|---|
+| *(none)* — `MM`, `MDs`, `MDe` | *(none)* | Genomic kernel only; no environmental covariates |
+| `E` — `EMM`, `EMDs`, `EMDe` | `+W` | **E**nviromics: an environmental-covariate kernel (**W**) is added as a main effect |
+| `RN-` — `RN-MM`, `RN-MDs`, `RN-MDe` | `+W+GxW` | **R**eaction **N**orm: W **plus** a genotype × environmental-covariate interaction (`GxW`), i.e. genotype response modelled as a function of the environmental covariates |
+
+Reaction norm takes precedence over the plain enviromics variant: if the run
+enabled reaction norm, the labels are `RN-*` even though W is also fitted.
+
+So in a prediction table, the column `Pred-MDs` holds predictions from the model
+the user selected as "Homogeneous Variance (G+E+GxE)", and that model\'s CV
+accuracy — **if a comparable CV run exists** — would appear under `G+E+GxE`.
+
 ## ME CV — Variance Component Interpretation
 
 When ME CV completes, a `var_long` table is available showing variance component (VC) estimates extracted from each fitted fold model. The summary provided has columns: **model**, **component**, **mean_value** (mean across folds/replicates), **pct** (% of total variance).

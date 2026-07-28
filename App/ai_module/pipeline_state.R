@@ -24,7 +24,15 @@ makePipelineState <- function() {
     me_merge_stats   = NULL,
     me_cv_results    = NULL,
     me_cv_var_long   = NULL,   # variance component summary from var_long
-    me_gebv_results  = NULL,
+    me_gebv_results  = NULL,   # COMPLETE combined prediction table (all models)
+    # ME genomic prediction run context. ME CV and ME GP have separate input
+    # sets (*_MECV vs *_MEGP), so a GP run is NOT necessarily described by the
+    # CV results on screen. These record what actually produced the predictions.
+    me_gp_scenario   = NULL,   # the *_MEGP parameters used for this prediction run
+    me_gp_models     = NULL,   # model labels for this run (MM/MDs/MDe, E*, or RN-*)
+    me_gp_table_path = NULL,   # combined prediction table written to the results folder
+    me_gp_plot_dir   = NULL,   # per-run subfolder holding this run's plots
+    me_gp_plots      = NULL,   # one predictive-ability PNG per model
     # Multi-trait workflow (single-environment)
     mt_cv_results      = NULL,
     mt_cv_scheme       = NULL,

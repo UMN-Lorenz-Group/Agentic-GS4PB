@@ -7199,13 +7199,87 @@ output$emCVRME <- renderTable({
     ps$last_updated  <- Sys.time()
   })
 
-  # ME GP done
+  # ME GP done — persist the prediction outputs and record what produced them.
+  #
+  # Previously this stored gpOutputListSTME()$preds[[1]][[1]] truncated to 20
+  # rows: a single model's predictions, with no record of the settings used.
+  # The AI then saw those rows next to the ME CV results and had no way to tell
+  # that CV and GP can be run with different parameters (*_MECV vs *_MEGP), so
+  # it attributed the CV accuracy to the prediction run.
   observe({
     req(gpOutputListSTME())
+
+    fec <- isTRUE(fitEnvCovs_MEGP())
+    rxn <- isTRUE(reaction_MEGP())
+    # Same labelling rule as getCombinedTab()/getModelPredictiveAbilityPlots():
+    # reaction-norm overrides the environmental-covariate variant.
+    mdl_labels <- if (rxn) c("RN-MM", "RN-MDs", "RN-MDe")
+                  else if (fec) c("EMM", "EMDs", "EMDe")
+                  else c("MM", "MDs", "MDe")
+    ps$me_gp_models <- mdl_labels
+
+    # ---- Complete prediction table (all models side by side) ----------------
+    # outputListMETab() is the exact table rendered to the user: getCombinedTab()
+    # merges every model's Obs/Pred columns on UniqID. Store it whole.
+    me_tab <- tryCatch(outputListMETab(), error = function(e) NULL)
     ps$me_gebv_results <- tryCatch({
-      df <- gpOutputListSTME()$preds[[1]][[1]]
-      capture.output(print(head(df, 20)))
+      if (is.null(me_tab)) "(ME prediction table unavailable)"
+      else capture.output(print(as.data.frame(me_tab)))
     }, error = function(e) "(ME GEBV results could not be formatted)")
+
+    # ---- Persist the table: ME was the only workflow not writing its GP -----
+    # output (SE:ST and SE:MT both call writeGPOutTable), so ME predictions were
+    # lost when the session ended.
+    ps$me_gp_table_path <- tryCatch({
+      if (is.null(me_tab) || is.null(outResults_Dir())) NULL else {
+        fp <- file.path(outResults_Dir(), "ME_GP_Combined_PredTable.csv")
+        write.csv(as.data.frame(me_tab), fp, row.names = FALSE, quote = FALSE)
+        fp
+      }
+    }, error = function(e) NULL)
+
+    # ---- One predictive-ability plot per model, in a per-run subfolder ------
+    # The UI renders only the model the user selected, so the other models'
+    # PNGs would never exist. Generate all of them. A timestamped subfolder
+    # keeps each run's plots separate, so a previous run's files can never be
+    # mistaken for this one's.
+    res <- tryCatch({
+      if (is.null(outResults_Dir())) NULL else {
+        pdir <- file.path(outResults_Dir(),
+                          paste0("ME_GP_Plots_", format(Sys.time(), "%Y%m%d_%H%M%S")))
+        dir.create(pdir, showWarnings = FALSE, recursive = TRUE)
+        for (ii in seq_along(mdl_labels)) {
+          try(getModelPredictiveAbilityPlots(gpOutputListSTME(), TraitME(),
+                                             IDColsME(), IDColME(),
+                                             fec, ii, pdir), silent = TRUE)
+        }
+        list(dir = pdir,
+             files = list.files(pdir, pattern = "\\.png$", full.names = TRUE))
+      }
+    }, error = function(e) NULL)
+    ps$me_gp_plot_dir <- if (!is.null(res)) res$dir   else NULL
+    ps$me_gp_plots    <- if (!is.null(res)) res$files else NULL
+
+    # ---- The settings that actually produced these predictions -------------
+    ps$me_gp_scenario <- tryCatch(c(
+      paste0("Model displayed in the app: ", GPModel_MEGP()),
+      paste0("Models fitted this run: ", paste(mdl_labels, collapse = ", ")),
+      paste0("Genomic kinship kernel method: ", KGMethod_MEGP()),
+      paste0("Environmental covariates fitted: ", fec),
+      paste0("Reaction-norm model: ", rxn),
+      paste0("Environmental factor: ", paste(varEnv_MEGP(), collapse = ", ")),
+      paste0("Fixed effect: ", paste(fixMEGP_Mod(), collapse = ", ")),
+      paste0("Locations predicted: ", paste(LocationMEGP(), collapse = ", ")),
+      paste0("Years predicted: ", paste(YearMEGP(), collapse = ", ")),
+      paste0("KE dimension: ", paste(dim_KE_MEGP(), collapse = ", ")),
+      paste0("Gaussian kernel bandwidth: ", bandWdth_MEGP()),
+      paste0("Percentile/quantile: ", prQntile_MEGP()),
+      paste0("Masking factor: ", paste(mskFactorVar_Mod(), collapse = ", ")),
+      paste0("Masked level(s): ", paste(mskFactorLevelME(), collapse = ", ")),
+      paste0("Masking proportion: ", mskFactorProp()),
+      paste0("Sampling replicates: ", mskNsampleReps())
+    ), error = function(e) "(ME GP scenario could not be captured)")
+
     ps$current_stage <- "me_gebv_done"
     ps$last_updated  <- Sys.time()
   })
