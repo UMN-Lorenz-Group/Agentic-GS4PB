@@ -8,16 +8,35 @@ source("ai_module/context_builder.R", local = TRUE)
 # Both chatModuleServer and floatingChatServer read/write these.
 
 initSharedChat <- function(ps) {
-  ps$chat_client <- tryCatch(
-    ellmer::chat_anthropic(
-      system_prompt = gs4pb_system_prompt(),
-      model         = "claude-sonnet-4-6"
-    ),
-    error = function(e) {
-      message("AI Assistant unavailable: ", conditionMessage(e))
-      NULL
-    }
-  )
+  # ellmer resolves credentials lazily inside chat_async, so a missing key
+  # would otherwise reach base_request → key_get → cli_abort and crash the
+  # observer synchronously (past the %...!% promise handler). Check up front.
+  api_key <- Sys.getenv("ANTHROPIC_API_KEY")
+  if (!nzchar(api_key)) {
+    reason <- paste0(
+      "ANTHROPIC_API_KEY is not set. Add it to .Renviron at the project root ",
+      "(or .env for Docker), then restart R or run readRenviron('.Renviron') ",
+      "and reload the app."
+    )
+    ps$chat_client             <- NULL
+    ps$chat_unavailable_reason <- reason
+    message("AI Assistant unavailable: ", reason)
+  } else {
+    ps$chat_client <- tryCatch(
+      ellmer::chat_anthropic(
+        system_prompt = gs4pb_system_prompt(),
+        # Model is runtime-configurable via GS4PB_CHAT_MODEL (.Renviron / -e in Docker).
+        # Default: claude-opus-4-8. Swap without a code change or rebuild.
+        model         = Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8")
+      ),
+      error = function(e) {
+        reason <- paste("AI Assistant init failed:", conditionMessage(e))
+        ps$chat_unavailable_reason <- reason
+        message(reason)
+        NULL
+      }
+    )
+  }
   ps$chat_history  <- reactiveVal(list())
   ps$welcome_sent  <- FALSE          # shared flag — only ONE module sends the welcome
 }
@@ -225,14 +244,43 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
     # IMPORTANT: fill_placeholder MUST be called in both success and error paths —
     # shinychat keeps the input disabled until the spinner placeholder is resolved.
     send_message <- function(user_text) {
-      if (is.null(ps$chat_client)) return(invisible(NULL))
       ctx       <- buildPipelineContext(ps)
       full      <- paste0(ctx, "\n\nUser question: ", user_text)
       user_turn <- list(role = "user", content = user_text)
       new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
       ps$chat_history(new_h)
       last_shown(length(new_h))             # skip user turn in sync observer for THIS widget
-      ps$chat_client$chat_async(full) %...>% (function(response) {
+
+      # Failsafe: resolves the spinner placeholder so input is re-enabled.
+      emit_error <- function(reason) {
+        showNotification(reason, type = "error", duration = 10)
+        err_turn <- list(role = "assistant",
+                         content = paste0("**AI Assistant unavailable.** ", reason))
+        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
+        ps$chat_history(new_h_err)
+        last_shown(length(new_h_err))
+        append_msg(err_turn)
+      }
+
+      if (is.null(ps$chat_client)) {
+        reason <- ps$chat_unavailable_reason
+        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
+        emit_error(reason)
+        return(invisible(NULL))
+      }
+
+      # Credential checks fire synchronously inside chat_async (before the
+      # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
+      fut <- tryCatch(
+        ps$chat_client$chat_async(full),
+        error = function(e) {
+          emit_error(paste0("Could not start request: ", conditionMessage(e)))
+          NULL
+        }
+      )
+      if (is.null(fut)) return(invisible(NULL))
+
+      fut %...>% (function(response) {
         resp_turn <- list(role = "assistant", content = response)
         new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
         ps$chat_history(new_h2)
@@ -253,12 +301,21 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
     tab_welcome_done <- FALSE
     do_tab_open <- function() {
       do_full_replay()
-      if (!tab_welcome_done &&
-          !shiny::isolate(ps$welcome_sent) &&
-          !is.null(shiny::isolate(ps$chat_client))) {
-        tab_welcome_done <<- TRUE
-        ps$welcome_sent  <- TRUE
+      if (tab_welcome_done || shiny::isolate(ps$welcome_sent)) return()
+      tab_welcome_done <<- TRUE
+      ps$welcome_sent  <- TRUE
+      if (!is.null(shiny::isolate(ps$chat_client))) {
         shinychat::update_chat_user_input("chat", value = "Hi", submit = TRUE)
+      } else {
+        # Failsafe welcome: chat client missing, show the reason proactively.
+        reason <- shiny::isolate(ps$chat_unavailable_reason)
+        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
+        welcome <- list(role = "assistant",
+                        content = paste0("**AI Assistant unavailable.** ", reason))
+        new_h <- c(shiny::isolate(ps$chat_history()), list(welcome))
+        ps$chat_history(new_h)
+        last_shown(length(new_h))
+        append_msg(welcome)
       }
     }
 
@@ -548,14 +605,40 @@ floatingChatServer <- function(id, ps) {
 
     # ── send_message ─────────────────────────────────────────────────────────
     send_message <- function(user_text) {
-      if (is.null(ps$chat_client)) return(invisible(NULL))
       ctx       <- buildPipelineContext(ps)
       full      <- paste0(ctx, "\n\nUser question: ", user_text)
       user_turn <- list(role = "user", content = user_text)
       new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
       ps$chat_history(new_h)
       last_shown(length(new_h))             # skip user turn in sync observer for THIS widget
-      ps$chat_client$chat_async(full) %...>% (function(response) {
+
+      emit_error <- function(reason) {
+        showNotification(reason, type = "error", duration = 10)
+        err_turn <- list(role = "assistant",
+                         content = paste0("**AI Assistant unavailable.** ", reason))
+        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
+        ps$chat_history(new_h_err)
+        last_shown(length(new_h_err))
+        append_msg(err_turn)
+      }
+
+      if (is.null(ps$chat_client)) {
+        reason <- ps$chat_unavailable_reason
+        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
+        emit_error(reason)
+        return(invisible(NULL))
+      }
+
+      fut <- tryCatch(
+        ps$chat_client$chat_async(full),
+        error = function(e) {
+          emit_error(paste0("Could not start request: ", conditionMessage(e)))
+          NULL
+        }
+      )
+      if (is.null(fut)) return(invisible(NULL))
+
+      fut %...>% (function(response) {
         resp_turn <- list(role = "assistant", content = response)
         new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
         ps$chat_history(new_h2)
@@ -576,12 +659,20 @@ floatingChatServer <- function(id, ps) {
     float_welcome_done <- FALSE
     observeEvent(input$opened, {
       do_full_replay()
-      if (!float_welcome_done &&
-          !shiny::isolate(ps$welcome_sent) &&
-          !is.null(shiny::isolate(ps$chat_client))) {
-        float_welcome_done <<- TRUE
-        ps$welcome_sent  <- TRUE
+      if (float_welcome_done || shiny::isolate(ps$welcome_sent)) return()
+      float_welcome_done <<- TRUE
+      ps$welcome_sent  <- TRUE
+      if (!is.null(shiny::isolate(ps$chat_client))) {
         shinychat::update_chat_user_input("chat", value = "Hi", submit = TRUE)
+      } else {
+        reason <- shiny::isolate(ps$chat_unavailable_reason)
+        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
+        welcome <- list(role = "assistant",
+                        content = paste0("**AI Assistant unavailable.** ", reason))
+        new_h <- c(shiny::isolate(ps$chat_history()), list(welcome))
+        ps$chat_history(new_h)
+        last_shown(length(new_h))
+        append_msg(welcome)
       }
     }, ignoreInit = TRUE)
 
