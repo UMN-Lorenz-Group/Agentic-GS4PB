@@ -29,6 +29,7 @@ plan(multisession, workers = 4)
 
 # AI module and MCP
 library(jsonlite)
+library(base64enc)
 source("ai_module/pipeline_state.R")
 source("ai_module/system_prompt.R")
 source("ai_module/context_builder.R")
@@ -132,6 +133,79 @@ custom_css <- tags$style(HTML("
     padding: 5px 8px !important;
     border-top: 1px solid #eee !important;
     background: #fafafa !important;
+  }
+
+  /* ── Image upload for AI chat ── */
+  /* Collapse margin only; do NOT hide all label elements -- Shiny wraps the  */
+  /* file button inside a label.input-group-btn, so hiding all labels hides   */
+  /* the button too. Only hide the Shiny text-label (.control-label).         */
+  .gs4pb-img-upload .form-group   { margin-bottom: 0 !important; }
+  .gs4pb-img-upload .control-label { display: none !important; }
+  /* Hide filename text box while keeping it in layout (width:0 avoids table  */
+  /* collapse in Bootstrap 3 input-group / display:table).                    */
+  .gs4pb-img-upload .form-control[readonly] {
+    width: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    min-width: 0 !important;
+    overflow: hidden !important;
+  }
+  /* Style the Attach button */
+  .gs4pb-img-upload .btn-file {
+    padding: 3px 9px !important;
+    font-size: 12px !important;
+    background-color: #f0f0f0 !important;
+    border: 1px solid #ccc !important;
+    border-radius: 4px !important;
+    color: #333 !important;
+    cursor: pointer !important;
+    white-space: nowrap !important;
+  }
+  .gs4pb-img-upload .btn-file:hover { background-color: #e0e0e0 !important; }
+
+  /* Staged image preview strip */
+  .gs4pb-img-preview {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    background: #f8f9fa;
+    border: 1px solid #dee2e6;
+    border-radius: 5px;
+    margin-top: 4px;
+  }
+  .gs4pb-img-preview img {
+    max-height: 52px;
+    max-width: 80px;
+    border-radius: 3px;
+    object-fit: cover;
+  }
+  .gs4pb-img-preview .gs4pb-img-fname {
+    font-size: 11px;
+    color: #555;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .gs4pb-img-preview .gs4pb-img-clear {
+    background: none !important;
+    border: none !important;
+    color: #999 !important;
+    font-size: 16px !important;
+    line-height: 1 !important;
+    padding: 0 2px !important;
+    cursor: pointer !important;
+  }
+  .gs4pb-img-preview .gs4pb-img-clear:hover { color: #c00 !important; }
+
+  /* Inline image in chat bubble */
+  .gs4pb-chat-img {
+    display: block;
+    max-width: 100%;
+    max-height: 220px;
+    border-radius: 6px;
+    margin-bottom: 6px;
   }
 
 "))

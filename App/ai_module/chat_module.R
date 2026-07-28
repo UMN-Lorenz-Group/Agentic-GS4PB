@@ -3,6 +3,69 @@
 source("ai_module/system_prompt.R",   local = TRUE)
 source("ai_module/context_builder.R", local = TRUE)
 
+# ── Multimodal helper — direct httr2 call to Claude Messages API ─────────────
+# Used when a staged image is present; bypasses ellmer (text-only).
+# Returns a promise that resolves to the assistant response string.
+call_claude_multimodal <- function(text, img) {
+  api_key <- Sys.getenv("ANTHROPIC_API_KEY")
+  if (!nzchar(api_key)) stop("ANTHROPIC_API_KEY environment variable is not set.")
+
+  body <- list(
+    # Same model as the text-only ellmer path — see initSharedChat(). Both paths
+    # must read GS4PB_CHAT_MODEL or image chats would silently run on a
+    # different model than text chats.
+    model      = Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8"),
+    max_tokens = 8096,
+    system     = gs4pb_system_prompt(),
+    messages   = list(
+      list(
+        role    = "user",
+        content = list(
+          list(
+            type   = "image",
+            source = list(
+              type       = "base64",
+              media_type = img$mime,
+              data       = img$b64
+            )
+          ),
+          list(
+            type = "text",
+            text = text
+          )
+        )
+      )
+    )
+  )
+
+  req <- httr2::request("https://api.anthropic.com/v1/messages") |>
+    httr2::req_headers(
+      "x-api-key"         = api_key,
+      "anthropic-version" = "2023-06-01",
+      "content-type"      = "application/json"
+    ) |>
+    httr2::req_body_json(body)
+
+  promises::future_promise({
+    resp <- httr2::req_perform(req)
+    parsed <- httr2::resp_body_json(resp)
+    parsed$content[[1]]$text
+  })
+}
+
+# ── MIME type helper ─────────────────────────────────────────────────────────
+mime_from_ext <- function(path) {
+  ext <- tolower(tools::file_ext(path))
+  switch(ext,
+    png  = "image/png",
+    jpg  = ,
+    jpeg = "image/jpeg",
+    gif  = "image/gif",
+    webp = "image/webp",
+    "image/png"   # fallback
+  )
+}
+
 # ── Shared chat state — call once from server() in app.R ─────────────────────
 # Creates ps$chat_client (ellmer) and ps$chat_history (reactiveVal)
 # Both chatModuleServer and floatingChatServer read/write these.
@@ -27,6 +90,8 @@ initSharedChat <- function(ps) {
         system_prompt = gs4pb_system_prompt(),
         # Model is runtime-configurable via GS4PB_CHAT_MODEL (.Renviron / -e in Docker).
         # Default: claude-opus-4-8. Swap without a code change or rebuild.
+        # NOTE: the multimodal (image) path builds its own request — keep the
+        # model there in sync with this one.
         model         = Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8")
       ),
       error = function(e) {
@@ -73,6 +138,18 @@ chatModuleUI <- function(id) {
             )
           ),
           shinychat::chat_ui(ns("chat"), height = "520px"),
+          # ── Image upload strip ──────────────────────────────────────────
+          tags$div(
+            style = "display:flex; align-items:flex-start; gap:6px; margin-top:4px;",
+            tags$div(
+              class = "gs4pb-img-upload",
+              fileInput(ns("chat_img_upload"), label = NULL,
+                        accept      = c("image/png","image/jpeg","image/gif","image/webp"),
+                        buttonLabel = tagList(icon("image"), " Attach image"),
+                        placeholder = "No file selected")
+            ),
+            uiOutput(ns("chat_img_preview"))
+          ),
           hr(),
           tags$strong("SE: Single-Trait shortcuts:"),
           fluidRow(
@@ -129,17 +206,53 @@ chatModuleUI <- function(id) {
 chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
   moduleServer(id, function(input, output, session) {
 
+    # ── Staged image reactive ────────────────────────────────────────────────
+    staged_img <- reactiveVal(NULL)   # NULL or list(mime, b64, filename)
+
+    observeEvent(input$chat_img_upload, {
+      req(input$chat_img_upload)
+      f    <- input$chat_img_upload
+      mime <- mime_from_ext(f$datapath)
+      b64  <- base64enc::base64encode(f$datapath)
+      staged_img(list(mime = mime, b64 = b64, filename = f$name))
+    })
+
+    observeEvent(input$chat_img_clear, { staged_img(NULL) })
+
+    output$chat_img_preview <- renderUI({
+      img <- staged_img()
+      req(!is.null(img))
+      tags$div(
+        class = "gs4pb-img-preview",
+        tags$img(src = paste0("data:", img$mime, ";base64,", img$b64)),
+        tags$span(img$filename, class = "gs4pb-img-fname"),
+        tags$button("×", id = session$ns("chat_img_clear"),
+                    class = "gs4pb-img-clear",
+                    onclick = paste0("Shiny.setInputValue('", session$ns("chat_img_clear"), "', Math.random());"))
+      )
+    })
+
     # ── Message helpers ──────────────────────────────────────────────────────
     # append_msg: shiny-chat-append-message (non-chunk).
     #   Creates a fresh bubble even on an empty widget.
+    #   When turn$image is set, prepends a thumbnail inside the bubble.
     #   Used by: sync observer, do_full_replay.
     append_msg <- function(turn) {
+      display_content <- if (!is.null(turn$image)) {
+        paste0(
+          '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
+          ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
+          "\n\n", turn$content
+        )
+      } else {
+        turn$content
+      }
       session$sendCustomMessage("shinyChatMessage", list(
         id      = session$ns("chat"),
         handler = "shiny-chat-append-message",
         obj     = list(
           role         = turn$role,
-          content      = turn$content,
+          content      = display_content,
           content_type = "markdown",
           html_deps    = "[]",
           chunk_type   = NULL,
@@ -236,22 +349,13 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
     })
 
     # ── send_message ─────────────────────────────────────────────────────────
-    # Always called via input$chat_user_input (direct typing OR shortcut button
-    # routing through update_chat_user_input). The browser has already added a
-    # user bubble + empty spinner placeholder via shiny-chat-input-sent.
-    # We advance last_shown past the user turn so the sync observer skips it,
-    # then fill_placeholder() fills the spinner when the response arrives.
-    # IMPORTANT: fill_placeholder MUST be called in both success and error paths —
-    # shinychat keeps the input disabled until the spinner placeholder is resolved.
+    # Branches on whether an image is staged:
+    #   • No image → existing ellmer text-only path (unchanged)
+    #   • Image    → direct httr2 multimodal call; image embedded in bubble
     send_message <- function(user_text) {
-      ctx       <- buildPipelineContext(ps)
-      full      <- paste0(ctx, "\n\nUser question: ", user_text)
-      user_turn <- list(role = "user", content = user_text)
-      new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
-      ps$chat_history(new_h)
-      last_shown(length(new_h))             # skip user turn in sync observer for THIS widget
-
-      # Failsafe: resolves the spinner placeholder so input is re-enabled.
+      # Failsafe: emit an assistant turn so the spinner placeholder resolves and
+      # the input is re-enabled. Returning silently leaves the widget spinning
+      # with no explanation.
       emit_error <- function(reason) {
         showNotification(reason, type = "error", duration = 10)
         err_turn <- list(role = "assistant",
@@ -261,32 +365,29 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
         last_shown(length(new_h_err))
         append_msg(err_turn)
       }
-
       if (is.null(ps$chat_client)) {
         reason <- ps$chat_unavailable_reason
         if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
         emit_error(reason)
         return(invisible(NULL))
       }
+      ctx       <- buildPipelineContext(ps)
+      full      <- paste0(ctx, "\n\nUser question: ", user_text)
+      img       <- shiny::isolate(staged_img())
+      user_turn <- list(role = "user", content = user_text, image = img)
+      new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
+      ps$chat_history(new_h)
+      last_shown(length(new_h))
+      staged_img(NULL)   # clear staged image after capture
 
-      # Credential checks fire synchronously inside chat_async (before the
-      # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
-      fut <- tryCatch(
-        ps$chat_client$chat_async(full),
-        error = function(e) {
-          emit_error(paste0("Could not start request: ", conditionMessage(e)))
-          NULL
-        }
-      )
-      if (is.null(fut)) return(invisible(NULL))
-
-      fut %...>% (function(response) {
+      on_response <- function(response) {
         resp_turn <- list(role = "assistant", content = response)
         new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
         ps$chat_history(new_h2)
-        last_shown(length(new_h2))          # skip response in sync observer for THIS widget
-        append_msg(resp_turn)               # non-chunk: reliably re-enables input
-      }) %...!% (function(e) {
+        last_shown(length(new_h2))
+        append_msg(resp_turn)
+      }
+      on_error <- function(e) {
         showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
         err_turn <- list(role = "assistant",
                          content = paste0("*Error communicating with Claude:* ", conditionMessage(e)))
@@ -294,28 +395,36 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
         ps$chat_history(new_h_err)
         last_shown(length(new_h_err))
         append_msg(err_turn)
-      })
+      }
+
+      if (is.null(img)) {
+        # Text-only path — use ellmer
+        # Credential checks fire synchronously inside chat_async (before the
+        # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
+        fut <- tryCatch(
+          ps$chat_client$chat_async(full),
+          error = function(e) {
+            emit_error(paste0("Could not start request: ", conditionMessage(e)))
+            NULL
+          }
+        )
+        if (!is.null(fut)) fut %...>% on_response %...!% on_error
+      } else {
+        # Multimodal path — direct httr2 call
+        call_claude_multimodal(full, img) %...>% on_response %...!% on_error
+      }
     }
 
     # ── Navigate to AI tab: replay history then trigger welcome if first time ─
     tab_welcome_done <- FALSE
     do_tab_open <- function() {
       do_full_replay()
-      if (tab_welcome_done || shiny::isolate(ps$welcome_sent)) return()
-      tab_welcome_done <<- TRUE
-      ps$welcome_sent  <- TRUE
-      if (!is.null(shiny::isolate(ps$chat_client))) {
+      if (!tab_welcome_done &&
+          !shiny::isolate(ps$welcome_sent) &&
+          !is.null(shiny::isolate(ps$chat_client))) {
+        tab_welcome_done <<- TRUE
+        ps$welcome_sent  <- TRUE
         shinychat::update_chat_user_input("chat", value = "Hi", submit = TRUE)
-      } else {
-        # Failsafe welcome: chat client missing, show the reason proactively.
-        reason <- shiny::isolate(ps$chat_unavailable_reason)
-        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
-        welcome <- list(role = "assistant",
-                        content = paste0("**AI Assistant unavailable.** ", reason))
-        new_h <- c(shiny::isolate(ps$chat_history()), list(welcome))
-        ps$chat_history(new_h)
-        last_shown(length(new_h))
-        append_msg(welcome)
       }
     }
 
@@ -543,6 +652,18 @@ floatingChatUI <- function(id) {
         actionButton(ns("ask_cv_me"),      "ME CV",             class = "btn-xs btn-warning", style = "margin:2px"),
         actionButton(ns("ask_gebv_se"),    "SE:ST GEBVs",       class = "btn-xs btn-info",    style = "margin:2px"),
         actionButton(ns("ask_gebv_me"),    "ME GEBVs",          class = "btn-xs btn-warning", style = "margin:2px")
+      ),
+      # ── Image upload strip (floating) ───────────────────────────────────
+      tags$div(
+        style = "padding:4px 8px; border-top:1px solid #eee; background:#fafafa; display:flex; align-items:flex-start; gap:6px;",
+        tags$div(
+          class = "gs4pb-img-upload",
+          fileInput(ns("float_img_upload"), label = NULL,
+                    accept      = c("image/png","image/jpeg","image/gif","image/webp"),
+                    buttonLabel = tagList(icon("image"), " Image"),
+                    placeholder = "No file selected")
+        ),
+        uiOutput(ns("float_img_preview"))
       )
     )
   )
@@ -551,14 +672,49 @@ floatingChatUI <- function(id) {
 floatingChatServer <- function(id, ps) {
   moduleServer(id, function(input, output, session) {
 
+    # ── Staged image reactive (floating) ────────────────────────────────────
+    staged_img <- reactiveVal(NULL)
+
+    observeEvent(input$float_img_upload, {
+      req(input$float_img_upload)
+      f    <- input$float_img_upload
+      mime <- mime_from_ext(f$datapath)
+      b64  <- base64enc::base64encode(f$datapath)
+      staged_img(list(mime = mime, b64 = b64, filename = f$name))
+    })
+
+    observeEvent(input$float_img_clear, { staged_img(NULL) })
+
+    output$float_img_preview <- renderUI({
+      img <- staged_img()
+      req(!is.null(img))
+      tags$div(
+        class = "gs4pb-img-preview",
+        tags$img(src = paste0("data:", img$mime, ";base64,", img$b64)),
+        tags$span(img$filename, class = "gs4pb-img-fname"),
+        tags$button("×", id = session$ns("float_img_clear"),
+                    class = "gs4pb-img-clear",
+                    onclick = paste0("Shiny.setInputValue('", session$ns("float_img_clear"), "', Math.random());"))
+      )
+    })
+
     # ── Message helpers (same pattern as chatModuleServer) ───────────────────
     append_msg <- function(turn) {
+      display_content <- if (!is.null(turn$image)) {
+        paste0(
+          '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
+          ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
+          "\n\n", turn$content
+        )
+      } else {
+        turn$content
+      }
       session$sendCustomMessage("shinyChatMessage", list(
         id      = session$ns("chat"),
         handler = "shiny-chat-append-message",
         obj     = list(
           role         = turn$role,
-          content      = turn$content,
+          content      = display_content,
           content_type = "markdown",
           html_deps    = "[]",
           chunk_type   = NULL,
@@ -605,13 +761,9 @@ floatingChatServer <- function(id, ps) {
 
     # ── send_message ─────────────────────────────────────────────────────────
     send_message <- function(user_text) {
-      ctx       <- buildPipelineContext(ps)
-      full      <- paste0(ctx, "\n\nUser question: ", user_text)
-      user_turn <- list(role = "user", content = user_text)
-      new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
-      ps$chat_history(new_h)
-      last_shown(length(new_h))             # skip user turn in sync observer for THIS widget
-
+      # Failsafe: emit an assistant turn so the spinner placeholder resolves and
+      # the input is re-enabled. Returning silently leaves the widget spinning
+      # with no explanation.
       emit_error <- function(reason) {
         showNotification(reason, type = "error", duration = 10)
         err_turn <- list(role = "assistant",
@@ -621,30 +773,29 @@ floatingChatServer <- function(id, ps) {
         last_shown(length(new_h_err))
         append_msg(err_turn)
       }
-
       if (is.null(ps$chat_client)) {
         reason <- ps$chat_unavailable_reason
         if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
         emit_error(reason)
         return(invisible(NULL))
       }
+      ctx       <- buildPipelineContext(ps)
+      full      <- paste0(ctx, "\n\nUser question: ", user_text)
+      img       <- shiny::isolate(staged_img())
+      user_turn <- list(role = "user", content = user_text, image = img)
+      new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
+      ps$chat_history(new_h)
+      last_shown(length(new_h))
+      staged_img(NULL)   # clear staged image after capture
 
-      fut <- tryCatch(
-        ps$chat_client$chat_async(full),
-        error = function(e) {
-          emit_error(paste0("Could not start request: ", conditionMessage(e)))
-          NULL
-        }
-      )
-      if (is.null(fut)) return(invisible(NULL))
-
-      fut %...>% (function(response) {
+      on_response <- function(response) {
         resp_turn <- list(role = "assistant", content = response)
         new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
         ps$chat_history(new_h2)
-        last_shown(length(new_h2))          # skip response in sync observer for THIS widget
-        append_msg(resp_turn)               # non-chunk: reliably re-enables input
-      }) %...!% (function(e) {
+        last_shown(length(new_h2))
+        append_msg(resp_turn)
+      }
+      on_error <- function(e) {
         showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
         err_turn <- list(role = "assistant",
                          content = paste0("*Error communicating with Claude:* ", conditionMessage(e)))
@@ -652,27 +803,34 @@ floatingChatServer <- function(id, ps) {
         ps$chat_history(new_h_err)
         last_shown(length(new_h_err))
         append_msg(err_turn)
-      })
+      }
+
+      if (is.null(img)) {
+        # Credential checks fire synchronously inside chat_async (before the
+        # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
+        fut <- tryCatch(
+          ps$chat_client$chat_async(full),
+          error = function(e) {
+            emit_error(paste0("Could not start request: ", conditionMessage(e)))
+            NULL
+          }
+        )
+        if (!is.null(fut)) fut %...>% on_response %...!% on_error
+      } else {
+        call_claude_multimodal(full, img) %...>% on_response %...!% on_error
+      }
     }
 
     # ── On float open: replay history then trigger welcome if first time ──────
     float_welcome_done <- FALSE
     observeEvent(input$opened, {
       do_full_replay()
-      if (float_welcome_done || shiny::isolate(ps$welcome_sent)) return()
-      float_welcome_done <<- TRUE
-      ps$welcome_sent  <- TRUE
-      if (!is.null(shiny::isolate(ps$chat_client))) {
+      if (!float_welcome_done &&
+          !shiny::isolate(ps$welcome_sent) &&
+          !is.null(shiny::isolate(ps$chat_client))) {
+        float_welcome_done <<- TRUE
+        ps$welcome_sent  <- TRUE
         shinychat::update_chat_user_input("chat", value = "Hi", submit = TRUE)
-      } else {
-        reason <- shiny::isolate(ps$chat_unavailable_reason)
-        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
-        welcome <- list(role = "assistant",
-                        content = paste0("**AI Assistant unavailable.** ", reason))
-        new_h <- c(shiny::isolate(ps$chat_history()), list(welcome))
-        ps$chat_history(new_h)
-        last_shown(length(new_h))
-        append_msg(welcome)
       }
     }, ignoreInit = TRUE)
 
