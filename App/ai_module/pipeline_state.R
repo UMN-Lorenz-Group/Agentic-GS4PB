@@ -29,10 +29,13 @@ makePipelineState <- function() {
     # sets (*_MECV vs *_MEGP), so a GP run is NOT necessarily described by the
     # CV results on screen. These record what actually produced the predictions.
     me_gp_scenario   = NULL,   # the *_MEGP parameters used for this prediction run
-    me_gp_models     = NULL,   # model labels for this run (MM/MDs/MDe, E*, or RN-*)
+    me_gp_models     = NULL,   # model labels for this run, from getMEModelLabels()
     me_gp_table_path = NULL,   # combined prediction table written to the results folder
     me_gp_plot_dir   = NULL,   # per-run subfolder holding this run's plots
-    me_gp_plots      = NULL,   # one predictive-ability PNG per model
+    me_gp_plots      = NULL,   # one predictive-ability PNG per model, in model order
+    me_gp_current_plot  = NULL, # the PNG for the model currently on screen
+    me_gp_current_model = NULL, # label of the model currently on screen
+    last_auto_plot      = NULL, # last plot auto-attached to a chat turn
     # Multi-trait workflow (single-environment)
     mt_cv_results      = NULL,
     mt_cv_scheme       = NULL,

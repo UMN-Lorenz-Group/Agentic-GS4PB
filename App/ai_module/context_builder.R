@@ -95,12 +95,54 @@ buildPipelineContext <- function(ps) {
       "")
   }
 
+  # ME genomic prediction. ME CV and ME GP are driven by separate input sets
+  # (*_MECV vs *_MEGP), so the CV block above does NOT necessarily describe the
+  # run that produced these predictions. The scenario is stated first so that
+  # relationship is unambiguous.
+  if (!is.null(ps$me_gp_scenario)) {
+    lines <- c(lines,
+      "--- [ME: GP] Prediction Scenario (settings used for THIS prediction run) ---",
+      "NOTE: ME cross-validation is a SEPARATE run with its own settings. Do not",
+      "assume the ME CV results above describe this prediction run. Compare the",
+      "scenario below with the CV scheme before quoting any CV accuracy for these",
+      "predictions, and say so plainly if the two runs are not comparable.",
+      ps$me_gp_scenario, "")
+  }
+
   if (!is.null(ps$me_gebv_results)) {
-    lines <- c(lines, "--- [ME] Top GEBV Predictions ---")
+    lines <- c(lines,
+      "--- [ME: GP] Complete Prediction Table (all models fitted this run) ---",
+      "This is the full table the user sees, with observed and predicted columns",
+      "per trait and model, named <Trait>Obs-<Model> / <Trait>Pred-<Model>. The",
+      "user's on-screen view shows one model at a time, selected from the model",
+      "dropdown; every model is included here.")
     gv_txt <- if (is.character(ps$me_gebv_results)) ps$me_gebv_results else
-      tryCatch(capture.output(print(head(as.data.frame(ps$me_gebv_results), 20))),
+      tryCatch(capture.output(print(as.data.frame(ps$me_gebv_results))),
                error = function(e) "(could not format ME GEBV results)")
     lines <- c(lines, gv_txt, "")
+  }
+
+  if (!is.null(ps$me_gp_table_path) || !is.null(ps$me_gp_plots)) {
+    lines <- c(lines, "--- [ME: GP] Saved Output ---")
+    if (!is.null(ps$me_gp_table_path)) {
+      lines <- c(lines, paste0("Combined prediction table: ", ps$me_gp_table_path))
+    }
+    if (!is.null(ps$me_gp_plots) && length(ps$me_gp_plots)) {
+      lines <- c(lines,
+        paste0("Predictive-ability plots for this run (one per model, ",
+               length(ps$me_gp_plots), " total):"),
+        paste0("  ", ps$me_gp_plots),
+        "Each plot is observed vs. predicted per line, averaged across locations,",
+        "with percentile grid lines. The model name is in the filename.")
+    }
+    if (!is.null(ps$me_gp_current_plot)) {
+      lines <- c(lines, paste0(
+        "The plot currently displayed to the user is the one for model ",
+        if (!is.null(ps$me_gp_current_model)) ps$me_gp_current_model else "(unknown)",
+        ". If an image is attached to this message, that image IS this plot -- ",
+        "read it directly rather than speculating about what it shows."))
+    }
+    lines <- c(lines, "")
   }
 
   # Parameters
@@ -123,7 +165,11 @@ buildPipelineContext <- function(ps) {
     lines <- c(lines,
       "--- Output Files ---",
       paste0("All result tables, plots, and the session log file are saved in: ", ps$output_dir),
-      "Files include: CV result tables (.csv), GP output tables (.csv), plots (.html), and the session log (.txt).",
+      paste0("Files include: CV result tables (.csv); SE:ST and SE:MT GP output tables ",
+             "(.csv); the ME combined prediction table (.csv) plus its predictive-ability ",
+             "plots (.png) in a timestamped ME_GP_Plots_* subfolder; interactive GP plots ",
+             "(.html); and the session log (.txt). Only mention a file when the state above ",
+             "shows the step that writes it has actually run."),
       ""
     )
   }

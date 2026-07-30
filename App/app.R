@@ -504,7 +504,20 @@ ui <- dashboardPage(skin="black",
           column(4, 
                  box(title = "Select Imputation Method", width = 12,solidHeader = TRUE,status="primary",
                      tags$br(),
-                     selectInput(inputId="imputeMet","Select Imputation Method",choices=c("LDKNNI","Numeric","AlphaPlantImpute"),multiple=FALSE,selected="LDKNNI"),
+                     # "Numeric" is temporarily withdrawn from the choices.
+                     # getImputedData_Num() calls rTASSEL::imputeNumeric(), which
+                     # hands a discrete GenotypeTable to TASSEL's
+                     # numericaltransform ImputationPlugin. That plugin operates
+                     # on numeric data and returns its input untouched: measured
+                     # on PYT23, 135,103 missing calls (9.59%) before and after,
+                     # identical under byMean TRUE/FALSE and 5/30 neighbours. The
+                     # missing calls then surfaced much later as
+                     # "eigen(K): infinite or missing values in 'x'" during ME CV.
+                     # An R replacement exists and passes its tests, but stays out
+                     # until it has been validated on more datasets. To re-enable,
+                     # put "Numeric" back in `choices` — the server branch, the
+                     # parameter panels and the pipeline function are all intact.
+                     selectInput(inputId="imputeMet","Select Imputation Method",choices=c("LDKNNI","AlphaPlantImpute"),multiple=FALSE,selected="LDKNNI"),
                      tags$br(),
                      
                      # 
@@ -2420,13 +2433,40 @@ server <- function(input,output,session){
   
  
   
-######## 
-  
+########
+
+  # ── Stats publishing helpers ───────────────────────────────────────────────
+  # The genotype QC stats for filter 1, filter 2 and imputation are written to a
+  # temp file *synchronously* inside the observer that the button triggers, so
+  # the file is complete by the time that observer returns and there is nothing
+  # to poll for.
+  #
+  # These used to be read by a `renderText({ invalidateLater(1000) ... })` body
+  # that also assigned the reactiveVal as a side effect. Render bodies are lazy —
+  # Shiny suspends them while their tab is hidden — so the assignment (and hence
+  # ps$filt1_stats / filt2_stats / impute_stats, and the corresponding pipeline
+  # stages) only happened if the user happened to be looking at that tab. That
+  # makes the pipeline state unusable to anything that did not drive the UI.
+  #
+  # publishStatsFile() moves the assignment into the eager observer; the output
+  # becomes a pure reader. Also drops three per-second timers per session.
+  publishStatsFile <- function(path, target) {
+    if (!is.null(path) && nzchar(path) && !identical(path, 'none') &&
+        file.exists(path)) {
+      target(paste(readLines(path, warn = FALSE), collapse = "\n"))
+    }
+  }
+
+  renderStatsText <- function(target) renderText({
+    msg <- target()
+    if (is.null(msg) || !nzchar(msg)) "Waiting for output..." else msg
+  })
+
   temp_file0b <- reactiveVal('none')
-  
-  
+
+
 # Start the process in a separate R process
-  
+
   observeEvent(input$FilterSites, {
 
     showNotification("Computing filter 1 stats …",
@@ -2438,6 +2478,7 @@ server <- function(input,output,session){
       cat(getGenoQCStatsFilt1(Geno_DF(),GenoFilt1_DF(),siteMinCnt(),MAF()))
       sink()
     }
+    publishStatsFile(temp_file0b(), mssgGenoFilt1StatsOut)
     removeNotification("filt1_stats")
     showNotification("Filter 1 stats ready.", type = "message",
                      duration = 3, session = session)
@@ -2449,17 +2490,7 @@ server <- function(input,output,session){
 
   mssgGenoFilt1StatsOut <- reactiveVal(NULL)
   
-output$messageGenoFilt1 <- renderText({
-  
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file0b())){
-    lines <- readLines(temp_file0b(), warn = FALSE)
-    mssgGenoFilt1StatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
 
   
   
@@ -2498,6 +2529,7 @@ output$messageGenoFilt1 <- renderText({
       cat(getGenoQCStatsFilt2(GenoFilt1_DF(),GenoFilt2_DF(),minNotMissing()))
       sink()
     }
+    publishStatsFile(temp_file0c(), mssgGenoFilt2StatsOut)
     removeNotification("filt2_stats")
     showNotification("Filter 2 stats ready.", type = "message",
                      duration = 3, session = session)
@@ -2509,17 +2541,7 @@ output$messageGenoFilt1 <- renderText({
   
   mssgGenoFilt2StatsOut <- reactiveVal(NULL)
   
-  output$messageGenoFilt2 <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file0c())){
-      lines <- readLines(temp_file0c(), warn = FALSE)
-      mssgGenoFilt2StatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-  })
+  output$messageGenoFilt2 <- renderStatsText(mssgGenoFilt2StatsOut)
   
   
  
@@ -2550,7 +2572,9 @@ output$messageGenoFilt1 <- renderText({
   })
   
   l<- reactive(input$l)
-  k <- reactive(input$kImpute)
+  # Named kImputeVal, not k: a later `k <- reactive(input$k)` (CV k-fold) in this
+  # same server scope would shadow it, silently feeding the fold count to LD-kNNi.
+  kImputeVal <- reactive(input$kImpute)
 
   nN <- reactive(input$nN)
   Dist <- reactive(input$Dist)
@@ -2567,7 +2591,7 @@ output$messageGenoFilt1 <- renderText({
         df<- getImputedData_Num(FiltGeno(),nN(),Dist())
         
       }else if(impMethod()=='LDKNNI'){ 
-        df <-  getImputedData_LDKNNI(FiltGeno(),l(),k())
+        df <-  getImputedData_LDKNNI(FiltGeno(),l(),kImputeVal())
         
       }
       
@@ -2606,6 +2630,7 @@ output$messageGenoFilt1 <- renderText({
       cat(getGenoImp1Stats(Geno_DF(),GenoImp_DF1()))
       sink()
     }
+    publishStatsFile(temp_file0e(), mssgImpGeno1StatsOut)
     removeNotification("imp_stats")
     showNotification("Imputation stats ready.", type = "message",
                      duration = 3, session = session)
@@ -2617,17 +2642,7 @@ output$messageGenoFilt1 <- renderText({
   
   mssgImpGeno1StatsOut <- reactiveVal(NULL) 
   
-  output$messageImpGeno1 <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file0e())){
-      lines <- readLines(temp_file0e(), warn = FALSE)
-      mssgImpGeno1StatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-  })
+  output$messageImpGeno1 <- renderStatsText(mssgImpGeno1StatsOut)
   
   
   
@@ -3978,6 +3993,7 @@ observeEvent(input$trait,{
       cat("\n")
     }
     sink()
+    publishStatsFile(temp_file3e(), mssgMergedPhenoStatsOut)
   }
 })
 
@@ -3986,17 +4002,7 @@ observeEvent(input$trait,{
 
 mssgMergedPhenoStatsOut <- reactiveVal(NULL)
 
-output$messageMergeTrtSE <- renderText({
-  
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file3e())){
-    lines <- readLines(temp_file3e(), warn = FALSE)
-    mssgMergedPhenoStatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageMergeTrtSE <- renderStatsText(mssgMergedPhenoStatsOut)
 
 ####
 
@@ -4028,23 +4034,14 @@ observeEvent(input$traitME,{
       }
     }
     sink()
+    publishStatsFile(temp_file3g(), mssgMergedPhenoStatsOut)
   }
 })
 
 ### Test output 
 # Periodically read the file and update the UI
 
-output$messageMergeTrtME <- renderText({
-  
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file3g())){
-    lines <- readLines(temp_file3g(), warn = FALSE)
-    mssgMergedPhenoStatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageMergeTrtME <- renderStatsText(mssgMergedPhenoStatsOut)
 
 
 #################################################################
@@ -4303,7 +4300,8 @@ observe({
     }
 
     sink()
-    
+    publishStatsFile(temp_file3f(), mssgMergedGenoStatsOut)
+
   }
 
 })
@@ -4316,17 +4314,7 @@ observe({
 
 mssgMergedGenoStatsOut <- reactiveVal(NULL)
 
-output$messageMergedGeno <- renderText({
-
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file3f())){
-    lines <- readLines(temp_file3f(), warn = FALSE)
-    mssgMergedGenoStatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageMergedGeno <- renderStatsText(mssgMergedGenoStatsOut)
 
 
 
@@ -4361,22 +4349,14 @@ observe({
     }else if(mergeStatus()==FALSE){
       cat(paste("Data merge failed.Examine the input files for id match. \n"))
     }
-  
+
     sink()
+    publishStatsFile(temp_file3h(), mssgMergedGenoStatsOut)
   }
 })
 
 
-output$messageMergedGenoME <- renderText({
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file3h())){
-    lines <- readLines(temp_file3h(), warn = FALSE)
-    mssgMergedGenoStatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
 
 
 #########
@@ -5980,17 +5960,33 @@ output$emCVRME <- renderTable({
  
  GPModel_MEGP <- reactive(input$MEModelEnvR)
 
- observeEvent(input$fitEnvCov_MEGP, {
-   if (isTRUE(input$fitEnvCov_MEGP)) {
-     updateSelectInput(session, "MEModelEnvR",
-       choices  = c("Main Effect (G+E+W)","Homogeneous Variance (G+E+GxE+W)","Heterogeneous Variance (G+E+GxEi+W)"),
-       selected = "Main Effect (G+E+W)")
-   } else {
-     updateSelectInput(session, "MEModelEnvR",
-       choices  = c("Main Effect (G+E)","Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)"),
-       selected = "Main Effect (G+E)")
-   }
- }, ignoreNULL = TRUE, ignoreInit = FALSE)
+ ## Dropdown labels are built from the same getMEModelLabels() the prediction
+ ## table and the plots use, so the model the user picks is named identically
+ ## everywhere. The descriptive prefix stays -- it says what the model does,
+ ## the notation says what is in it.
+ meGPModelChoices <- reactive({
+   paste0(c("Main Effect", "Homogeneous Variance", "Heterogeneous Variance"),
+          " (", getMEModelLabels(fitEnvCovs_MEGP(), reaction_MEGP()), ")")
+ })
+
+ ## Which of the three models is selected, by position rather than by matching
+ ## full label text -- so the labels can change without silently breaking the
+ ## table/plot selection. Only the descriptive prefix is matched, because that
+ ## part is the same whichever covariate variant is active.
+ meGPModelIndex <- reactive({
+   sel <- GPModel_MEGP()
+   if (is.null(sel) || !nzchar(sel)) return(1L)
+   i <- match(sub(" \\(.*$", "", sel),
+              c("Main Effect", "Homogeneous Variance", "Heterogeneous Variance"))
+   if (is.na(i)) 1L else i
+ })
+
+ observeEvent(c(input$fitEnvCov_MEGP, input$reaction_MEGP), {
+   ch <- meGPModelChoices()
+   ## Keep the user's current choice (same position) instead of resetting to
+   ## the first model every time a checkbox is toggled.
+   updateSelectInput(session, "MEModelEnvR", choices = ch, selected = ch[meGPModelIndex()])
+ }, ignoreNULL = FALSE, ignoreInit = FALSE)
 
  GenK_GP <- reactiveVal(NULL)
   
@@ -6217,15 +6213,8 @@ output$emCVRME <- renderTable({
  ## Render Table for ME
  # "Homogeneous Variance (G+E+GxE)","Heterogeneous Variance (G+E+GxEi)")
   
- output$Ranked_Lines_for_SelectionSTME <- renderTable({ 
-    if(GPModel_MEGP()=="Main Effect (G+E)" || GPModel_MEGP()=="Main Effect (G+E+W)" ){
-        (gpOutputListSTME()$preds[[1]][[1]][1:15,])
-    }else if(GPModel_MEGP()=="Homogeneous Variance (G+E+GxE)" || GPModel_MEGP()=="Homogeneous Variance (G+E+GxE+W)"){
-        (gpOutputListSTME()$preds[[1]][[2]][1:15,])
-      
-    }else if(GPModel_MEGP()=="Heterogeneous Variance (G+E+GxEi)" || GPModel_MEGP()== "Heterogeneous Variance (G+E+GxEi+W)"){
-        (gpOutputListSTME()$preds[[1]][[3]][1:15,])
-    }
+ output$Ranked_Lines_for_SelectionSTME <- renderTable({
+    gpOutputListSTME()$preds[[1]][[meGPModelIndex()]][1:15,]
   })
 
 #######
@@ -6462,15 +6451,10 @@ output$emCVRME <- renderTable({
     print("PlotCall_In")
 
     output$plotMESelected <- renderPlot({
-      ii <- if(GPModel_MEGP() == "Main Effect (G+E)" || GPModel_MEGP() == "Main Effect (G+E+W)"){
-        1
-      } else if(GPModel_MEGP() == "Homogeneous Variance (G+E+GxE)" || GPModel_MEGP() == "Homogeneous Variance (G+E+GxE+W)"){
-        2
-      } else {
-        3
-      }
+      ii <- meGPModelIndex()
       getModelPredictiveAbilityPlots(gpOutputListSTME(), TraitME(), IDColsME(), IDColME(),
-                                     fitEnvCovs_MEGP(), ii, outResults_Dir())
+                                     fitEnvCovs_MEGP(), ii, outResults_Dir(),
+                                     reaction = reaction_MEGP())
     })
   })
   
@@ -6901,7 +6885,7 @@ output$emCVRME <- renderTable({
     if(impMethod() == "LDKNNI"){ 
       
       impDocOut <-  c( 
-        paste("Imputed geno data using default method : ",impMethod()," with parameters including number of high LD sites : ", l()," and # neighboring samples : ",k(),sep=""),  
+        paste("Imputed geno data using default method : ",impMethod()," with parameters including number of high LD sites : ", l()," and # neighboring samples : ",kImputeVal(),sep=""),
         paste(mssgImpGeno1StatsOut(),"\n",sep="")
       )
     }else if (impMethod() == "Numeric"){
@@ -7051,7 +7035,7 @@ output$emCVRME <- renderTable({
   observe({
     req(mssgGenoFilt1StatsOut())
     ps$filt1_stats   <- mssgGenoFilt1StatsOut()
-    ps$maf_threshold <- tryCatch(input$MAFThresh, error = function(e) NULL)
+    ps$maf_threshold <- input$MAF
     ps$current_stage <- "filtered"
     ps$last_updated  <- Sys.time()
   })
@@ -7060,7 +7044,7 @@ output$emCVRME <- renderTable({
   observe({
     req(mssgGenoFilt2StatsOut())
     ps$filt2_stats     <- mssgGenoFilt2StatsOut()
-    ps$min_not_missing <- tryCatch(input$MinNotMissing, error = function(e) NULL)
+    ps$min_not_missing <- input$minNotMissing
     ps$current_stage   <- "filtered_2"
     ps$last_updated    <- Sys.time()
   })
@@ -7105,10 +7089,12 @@ output$emCVRME <- renderTable({
       error = function(e) "(ST CV results could not be formatted)"
     )
     ps$traits_selected <- tryCatch(unlist(Trait()), error = function(e) NULL)
-    ps$cv_k            <- tryCatch(input$kFold, error = function(e) NULL)
-    ps$cv_niter        <- tryCatch(input$nIter, error = function(e) NULL)
-    ps$gp_model        <- tryCatch(input$GPModel, error = function(e) NULL)
-    ps$se_cv_scheme    <- tryCatch(input$GPModel, error = function(e) NULL)
+    ps$cv_k            <- input$k
+    ps$cv_niter        <- input$nIter
+    # gp_model is deliberately NOT set here: SE:ST CV evaluates every bWGR model
+    # at once and no prediction model has been chosen yet. It is recorded by the
+    # GP observers below, from the model that actually produced the GEBVs.
+    # se_cv_scheme is likewise left NULL — SE:ST CV has no scheme selector.
     ps$current_stage   <- "cv_done"
     ps$last_updated    <- Sys.time()
   })
@@ -7159,6 +7145,11 @@ output$emCVRME <- renderTable({
       } else NULL
     }, error = function(e) "(ME CV variance components could not be formatted)")
     ps$me_cv_scheme  <- tryCatch(CVMet(), error = function(e) NULL)
+    # Record the folds/reps that produced THIS run — the ME workflow shares the
+    # cv_k/cv_niter fields with SE, and without these the assistant reports an
+    # ME CV whose parameters it cannot name.
+    ps$cv_k          <- input$kME
+    ps$cv_niter      <- input$nIterME
     ps$current_stage <- "me_cv_done"
     ps$last_updated  <- Sys.time()
   })
@@ -7183,6 +7174,7 @@ output$emCVRME <- renderTable({
       df  <- if (is.data.frame(res[[2]])) res[[2]] else res[[1]]
       capture.output(print(head(df, 20)))
     }, error = function(e) "(SE:ST GEBV results could not be formatted)")
+    ps$gp_model      <- input$GPModelST
     ps$current_stage <- "gebv_done"
     ps$last_updated  <- Sys.time()
   })
@@ -7195,6 +7187,7 @@ output$emCVRME <- renderTable({
       df  <- if (is.data.frame(res[[2]])) res[[2]] else res[[1]]
       capture.output(print(head(df, 20)))
     }, error = function(e) "(SE:MT GEBV results could not be formatted)")
+    ps$gp_model      <- input$GPModelMT
     ps$current_stage <- "se_mt_gebv_done"
     ps$last_updated  <- Sys.time()
   })
@@ -7211,11 +7204,10 @@ output$emCVRME <- renderTable({
 
     fec <- isTRUE(fitEnvCovs_MEGP())
     rxn <- isTRUE(reaction_MEGP())
-    # Same labelling rule as getCombinedTab()/getModelPredictiveAbilityPlots():
-    # reaction-norm overrides the environmental-covariate variant.
-    mdl_labels <- if (rxn) c("RN-MM", "RN-MDs", "RN-MDe")
-                  else if (fec) c("EMM", "EMDs", "EMDe")
-                  else c("MM", "MDs", "MDe")
+    # Canonical labels — the same helper getCombinedTab() and
+    # getModelPredictiveAbilityPlots() use, so table, plots and AI context can
+    # never disagree about what a model is called.
+    mdl_labels <- getMEModelLabels(fec, rxn)
     ps$me_gp_models <- mdl_labels
 
     # ---- Complete prediction table (all models side by side) ----------------
@@ -7251,10 +7243,14 @@ output$emCVRME <- renderTable({
         for (ii in seq_along(mdl_labels)) {
           try(getModelPredictiveAbilityPlots(gpOutputListSTME(), TraitME(),
                                              IDColsME(), IDColME(),
-                                             fec, ii, pdir), silent = TRUE)
+                                             fec, ii, pdir, reaction = rxn), silent = TRUE)
         }
-        list(dir = pdir,
-             files = list.files(pdir, pattern = "\\.png$", full.names = TRUE))
+        # Build the paths from the labels rather than list.files(), so entry i
+        # is always model i. list.files() sorts alphabetically, which would put
+        # the plots out of step with mdl_labels.
+        fp <- file.path(pdir, paste0(mdl_labels, "_Model_PredAbility_PercentileGrid.png"))
+        fp[!file.exists(fp)] <- NA_character_
+        list(dir = pdir, files = fp)
       }
     }, error = function(e) NULL)
     ps$me_gp_plot_dir <- if (!is.null(res)) res$dir   else NULL
@@ -7282,6 +7278,23 @@ output$emCVRME <- renderTable({
 
     ps$current_stage <- "me_gebv_done"
     ps$last_updated  <- Sys.time()
+  })
+
+  # Track the ME GP plot the user is actually looking at, so the chat can attach
+  # that exact image. Separate from the observer above because the user can
+  # switch models without re-running the prediction.
+  observe({
+    plots <- ps$me_gp_plots
+    if (is.null(plots) || !length(plots)) {
+      ps$me_gp_current_plot  <- NULL
+      ps$me_gp_current_model <- NULL
+      return()
+    }
+    ii <- meGPModelIndex()
+    p  <- if (ii <= length(plots)) plots[[ii]] else NA_character_
+    ps$me_gp_current_plot  <- if (!is.na(p) && file.exists(p)) p else NULL
+    ps$me_gp_current_model <- if (!is.null(ps$me_gp_models) &&
+                                  ii <= length(ps$me_gp_models)) ps$me_gp_models[[ii]] else NULL
   })
 
 }

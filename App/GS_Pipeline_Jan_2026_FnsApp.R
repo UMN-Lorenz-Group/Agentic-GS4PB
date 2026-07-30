@@ -3858,11 +3858,38 @@ getCombinedTab_V0 <- function(outputListME,TraitME,IDColsME,IDColME,fitEnvCov){
   }
 
 
+## Canonical ME model labels -- single source of truth.
+##
+## The same three models were previously named three different ways: the app
+## dropdown said "Homogeneous Variance (G+E+GxE)", ME CV tables said
+## "G+E+GxE", and ME GP tables and plots said "MDs". Users had to translate
+## between vocabularies, and the labels were defined separately in
+## getCombinedTab() and getModelPredictiveAbilityPlots(), which had already
+## drifted -- the plot function never handled the reaction-norm case, so
+## reaction-norm runs produced plots labelled EMM/EMDs/EMDe while the matching
+## table said RN-MM/RN-MDs/RN-MDe.
+##
+## Everything now uses the explicit notation that names the terms in the model,
+## which is what ME CV already reported:
+##   base            G+E            G+E+GxE            G+E+GxEi
+##   + W kernel      G+E+W          G+E+GxE+W          G+E+GxEi+W
+##   + reaction norm G+E+W+GxW      G+E+GxE+W+GxW      G+E+GxEi+W+GxW
+## where W is the environmental-covariate kernel and GxW the genotype x
+## environmental-covariate (reaction norm) term. Reaction norm implies W.
+##
+## Legacy BGGE codes, for reading older outputs: MM = G+E, MDs = G+E+GxE,
+## MDe = G+E+GxEi, with E* adding W and RN-* adding W+GxW.
+getMEModelLabels <- function(fitEnvCov = FALSE, reaction = FALSE) {
+  base <- c("G+E", "G+E+GxE", "G+E+GxEi")
+  if (isTRUE(reaction))    return(paste0(base, "+W+GxW"))
+  if (isTRUE(fitEnvCov))   return(paste0(base, "+W"))
+  base
+}
+
 getCombinedTab <- function(outputListME, TraitME, IDColsME, IDColME,envVar,fitEnvCov,reaction) {
 
   # 1) Model labels
-  if(fitEnvCov){ Models <-c("EMM","EMDs","EMDe")} else { Models <-c("MM","MDs","MDe")}
-  if(reaction){ Models <-  c("RN-MM","RN-MDs","RN-MDe")}
+  Models <- getMEModelLabels(fitEnvCov, reaction)
 
   Pred_Out <- outputListME$preds
   nTraits  <- length(TraitME)
@@ -4006,15 +4033,16 @@ getCombinedTab <- function(outputListME, TraitME, IDColsME, IDColME,envVar,fitEn
 
 
 ####
-getModelPredictiveAbilityPlots <- function(outputListME,TraitME,IDColsME,IDColME,fitEnvCov,nModel,outDirPath){
- 
+## `reaction` is added last with a default so existing positional calls keep
+## working. Without it this function had no reaction-norm branch, so a
+## reaction-norm run produced plots titled and saved as EMM/EMDs/EMDe while the
+## matching prediction table said RN-MM/RN-MDs/RN-MDe -- the same model under
+## two different names, one of them wrong.
+getModelPredictiveAbilityPlots <- function(outputListME,TraitME,IDColsME,IDColME,fitEnvCov,nModel,outDirPath,reaction=FALSE){
+
  print("PlotFnCall_In")
  library(dplyr)
- if(fitEnvCov==FALSE){
-  Models <- c("MM","MDs","MDe")
- }else if(fitEnvCov == TRUE){
-  Models <- c("EMM","EMDs","EMDe")
- }
+ Models <- getMEModelLabels(fitEnvCov, reaction)
   nTraits <- length(TraitME)
   
   #for(nTrt in 1:nTraits){
@@ -7324,10 +7352,10 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
   
   DT_2 <- DT_1B
   #dim(DT_2)
-  
+
   DT_2$Loc <- as.factor(DT_2$Loc) 
   Loc <- levels(factor(DT_2$Loc))
-  
+
   #nanInd <-   which(is.nan(DT_2[,trait]))
   nanInd <- which(is.nan(suppressWarnings(as.numeric(DT_2[[trait]])))) 
   if(length(nanInd)>0){DT_2 <- DT_2[-nanInd,]}

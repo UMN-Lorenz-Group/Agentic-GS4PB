@@ -3,54 +3,17 @@
 source("ai_module/system_prompt.R",   local = TRUE)
 source("ai_module/context_builder.R", local = TRUE)
 
-# ── Multimodal helper — direct httr2 call to Claude Messages API ─────────────
-# Used when a staged image is present; bypasses ellmer (text-only).
-# Returns a promise that resolves to the assistant response string.
-call_claude_multimodal <- function(text, img) {
-  api_key <- Sys.getenv("ANTHROPIC_API_KEY")
-  if (!nzchar(api_key)) stop("ANTHROPIC_API_KEY environment variable is not set.")
-
-  body <- list(
-    # Same model as the text-only ellmer path — see initSharedChat(). Both paths
-    # must read GS4PB_CHAT_MODEL or image chats would silently run on a
-    # different model than text chats.
-    model      = Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8"),
-    max_tokens = 8096,
-    system     = gs4pb_system_prompt(),
-    messages   = list(
-      list(
-        role    = "user",
-        content = list(
-          list(
-            type   = "image",
-            source = list(
-              type       = "base64",
-              media_type = img$mime,
-              data       = img$b64
-            )
-          ),
-          list(
-            type = "text",
-            text = text
-          )
-        )
-      )
-    )
-  )
-
-  req <- httr2::request("https://api.anthropic.com/v1/messages") |>
-    httr2::req_headers(
-      "x-api-key"         = api_key,
-      "anthropic-version" = "2023-06-01",
-      "content-type"      = "application/json"
-    ) |>
-    httr2::req_body_json(body)
-
-  promises::future_promise({
-    resp <- httr2::req_perform(req)
-    parsed <- httr2::resp_body_json(resp)
-    parsed$content[[1]]$text
-  })
+# ── Image content for a chat turn ────────────────────────────────────────────
+# Images go through ellmer, exactly like text. This used to be a separate direct
+# httr2 request to the Messages API, which sent only the system prompt and the
+# single image+question: every image turn silently dropped the conversation
+# history, and the model had to be configured in two places. ellmer's provider
+# encodes ContentImageInline as an `image` block, so one path now serves both.
+#
+# ContentImageInline (not content_image_file) because the latter always resizes
+# and so requires the magick package; the app already has the base64 in hand.
+img_content <- function(img) {
+  ellmer::ContentImageInline(type = img$mime, data = img$b64)
 }
 
 # ── MIME type helper ─────────────────────────────────────────────────────────
@@ -64,6 +27,41 @@ mime_from_ext <- function(path) {
     webp = "image/webp",
     "image/png"   # fallback
   )
+}
+
+# ── Auto-attach the ME GP plot the user is currently viewing ─────────────────
+# The ME genomic-prediction tab shows one predictive-ability plot at a time,
+# chosen from the model dropdown. Without this the assistant only ever saw the
+# file path, so "why does this plot look like that?" could not be answered from
+# the figure itself. A manually uploaded image always wins over this.
+#
+# Only the plot on screen is attached, never all of them: one 760x760 PNG is a
+# few hundred tokens, and the remaining models' plots are listed by path in the
+# context if the user wants to ask about them.
+#
+# A given plot is attached once. The conversation history is shared and
+# persistent, so re-sending the same image on every subsequent turn would pile
+# up identical copies and grow the cost of the conversation without adding
+# anything -- the model can still see the earlier one. Switching model, or
+# re-running the prediction, produces a new path and so attaches again.
+#
+# Both reads are isolated: this runs inside the chat-input observer, so taking a
+# reactive dependency on the value written below would make the observer
+# re-trigger itself.
+autoAttachPlot <- function(ps) {
+  p <- shiny::isolate(ps$me_gp_current_plot)
+  if (is.null(p) || !nzchar(p) || !file.exists(p)) return(NULL)
+  if (identical(shiny::isolate(ps$last_auto_plot), p)) return(NULL)
+  img <- tryCatch(
+    list(mime     = mime_from_ext(p),
+         b64      = base64enc::base64encode(p),
+         filename = basename(p),
+         path     = p,
+         auto     = TRUE),
+    error = function(e) NULL
+  )
+  if (!is.null(img)) ps$last_auto_plot <- p
+  img
 }
 
 # ── Shared chat state — call once from server() in app.R ─────────────────────
@@ -104,6 +102,161 @@ initSharedChat <- function(ps) {
   }
   ps$chat_history  <- reactiveVal(list())
   ps$welcome_sent  <- FALSE          # shared flag — only ONE module sends the welcome
+}
+
+
+# ── Shared chat core ─────────────────────────────────────────────────────────
+# chatModuleServer (full-page tab) and floatingChatServer (widget) render the
+# same shared conversation into two different shinychat widgets. Everything
+# below the UI is identical between them, so it lives here once.
+#
+# It was previously copy-pasted into both servers, and the copies drifted: the
+# tab was migrated to the unified ellmer image path while the float kept calling
+# call_claude_multimodal(), a helper that no longer exists anywhere in the
+# codebase. Any float-chat turn carrying an image therefore raised "could not
+# find function" synchronously inside the input observer — and because that call
+# was not wrapped in tryCatch, the widget spun forever with no error shown. That
+# needed no image upload to trigger: autoAttachPlot() attaches the ME GP plot
+# whenever one is on screen.
+#
+# Arguments are the only genuinely per-widget things: the module's own `session`
+# (for ns() and sendCustomMessage) and its local staged-image reactiveVal.
+makeChatCore <- function(session, ps, staged_img) {
+
+  # Index of the last turn this widget has rendered. Each widget tracks its own,
+  # so the sync observer below can append only what the OTHER widget added.
+  last_shown <- reactiveVal(0L)
+
+  # append_msg: shiny-chat-append-message (non-chunk).
+  #   Creates a fresh bubble even on an empty widget, and reliably re-enables the
+  #   input. When turn$image is set, prepends a thumbnail inside the bubble.
+  #
+  #   Note there is deliberately no chunk-handler counterpart: an earlier
+  #   fill_placeholder() using shiny-chat-append-message-chunk existed in both
+  #   servers but was never called from either.
+  append_msg <- function(turn) {
+    display_content <- if (!is.null(turn$image)) {
+      paste0(
+        '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
+        ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
+        # Say when the app attached the plot rather than the user, so the
+        # thumbnail is not mistaken for something they uploaded.
+        if (isTRUE(turn$image$auto))
+          paste0("\n\n*<small>Attached automatically: the ME prediction plot on screen (",
+                 turn$image$filename, ")</small>*")
+        else "",
+        "\n\n", turn$content
+      )
+    } else {
+      turn$content
+    }
+    session$sendCustomMessage("shinyChatMessage", list(
+      id      = session$ns("chat"),
+      handler = "shiny-chat-append-message",
+      obj     = list(
+        role         = turn$role,
+        content      = display_content,
+        content_type = "markdown",
+        html_deps    = "[]",
+        chunk_type   = NULL,
+        operation    = NULL
+      )
+    ))
+  }
+
+  # Push a turn onto the shared history and render it here, keeping last_shown in
+  # step so this widget's sync observer does not render it a second time.
+  push_turn <- function(turn, render = TRUE) {
+    new_h <- c(shiny::isolate(ps$chat_history()), list(turn))
+    ps$chat_history(new_h)
+    last_shown(length(new_h))
+    if (render) append_msg(turn)
+    invisible(new_h)
+  }
+
+  # ── Sync observer: appends turns added by the OTHER module ─────────────────
+  observe({
+    turns <- ps$chat_history()
+    n     <- length(turns)
+    ls    <- shiny::isolate(last_shown())
+    if (n > ls) {
+      for (turn in turns[(ls + 1):n]) append_msg(turn)
+      last_shown(n)
+    }
+  })
+
+  # Clear widget and replay all turns from shared history.
+  do_full_replay <- function() {
+    turns <- shiny::isolate(ps$chat_history())
+    n     <- length(turns)
+    last_shown(n)                           # advance first — sync observer stays idle
+    shinychat::chat_clear("chat")
+    for (turn in turns) append_msg(turn)
+  }
+
+  # Failsafe: emit an assistant turn so the spinner placeholder resolves and the
+  # input is re-enabled. Returning silently leaves the widget spinning with no
+  # explanation.
+  emit_error <- function(reason) {
+    showNotification(reason, type = "error", duration = 10)
+    push_turn(list(role    = "assistant",
+                   content = paste0("**AI Assistant unavailable.** ", reason)))
+  }
+
+  # ── send_message ───────────────────────────────────────────────────────────
+  # Every turn goes through ellmer. An image is included when one is staged by
+  # the user, or failing that when the ME GP tab has a plot on screen
+  # (autoAttachPlot); the image is also embedded in the user's bubble.
+  send_message <- function(user_text) {
+    if (is.null(ps$chat_client)) {
+      reason <- ps$chat_unavailable_reason
+      if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
+      emit_error(reason)
+      return(invisible(NULL))
+    }
+    ctx  <- buildPipelineContext(ps)
+    full <- paste0(ctx, "\n\nUser question: ", user_text)
+    img  <- shiny::isolate(staged_img())
+    # Nothing uploaded → attach the ME GP plot the user is looking at, if any,
+    # so questions about "this plot" are answered from the actual figure.
+    if (is.null(img)) img <- autoAttachPlot(ps)
+    push_turn(list(role = "user", content = user_text, image = img),
+              render = FALSE)   # browser already drew the user bubble
+    staged_img(NULL)            # clear staged image after capture
+
+    on_response <- function(response) {
+      push_turn(list(role = "assistant", content = response))
+    }
+    on_error <- function(e) {
+      showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
+      push_turn(list(role    = "assistant",
+                     content = paste0("*Error communicating with Claude:* ",
+                                      conditionMessage(e))))
+    }
+
+    # One path for text and images alike: ellmer keeps the conversation history,
+    # so an image turn no longer resets the conversation.
+    # Credential checks fire synchronously inside chat_async (before the promise
+    # is constructed), so they bypass %...!%. Wrap in tryCatch.
+    fut <- tryCatch(
+      if (is.null(img)) ps$chat_client$chat_async(full)
+      else              ps$chat_client$chat_async(img_content(img), full),
+      error = function(e) {
+        emit_error(paste0("Could not start request: ", conditionMessage(e)))
+        NULL
+      }
+    )
+    if (!is.null(fut)) fut %...>% on_response %...!% on_error
+  }
+
+  list(
+    append_msg     = append_msg,
+    push_turn      = push_turn,
+    do_full_replay = do_full_replay,
+    emit_error     = emit_error,
+    send_message   = send_message,
+    last_shown     = last_shown
+  )
 }
 
 
@@ -232,74 +385,13 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
       )
     })
 
-    # ── Message helpers ──────────────────────────────────────────────────────
-    # append_msg: shiny-chat-append-message (non-chunk).
-    #   Creates a fresh bubble even on an empty widget.
-    #   When turn$image is set, prepends a thumbnail inside the bubble.
-    #   Used by: sync observer, do_full_replay.
-    append_msg <- function(turn) {
-      display_content <- if (!is.null(turn$image)) {
-        paste0(
-          '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
-          ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
-          "\n\n", turn$content
-        )
-      } else {
-        turn$content
-      }
-      session$sendCustomMessage("shinyChatMessage", list(
-        id      = session$ns("chat"),
-        handler = "shiny-chat-append-message",
-        obj     = list(
-          role         = turn$role,
-          content      = display_content,
-          content_type = "markdown",
-          html_deps    = "[]",
-          chunk_type   = NULL,
-          operation    = NULL
-        )
-      ))
-    }
-
-    # fill_placeholder: shiny-chat-append-message-chunk (chunk handler).
-    #   Fills the empty assistant spinner placeholder that the browser creates
-    #   when the user presses Enter (shiny-chat-input-sent).
-    #   Used by: send_message async callback ONLY (placeholder always exists).
-    fill_placeholder <- function(turn) {
-      session$sendCustomMessage("shinyChatMessage", list(
-        id      = session$ns("chat"),
-        handler = "shiny-chat-append-message-chunk",
-        obj     = list(
-          role         = turn$role,
-          content      = turn$content,
-          content_type = "markdown",
-          html_deps    = "[]",
-          chunk_type   = NULL,
-          operation    = NULL
-        )
-      ))
-    }
-
-    # ── Sync observer: appends turns added by the OTHER module ───────────────
-    last_shown <- reactiveVal(0L)
-    observe({
-      turns <- ps$chat_history()
-      n     <- length(turns)
-      ls    <- shiny::isolate(last_shown())
-      if (n > ls) {
-        for (turn in turns[(ls + 1):n]) append_msg(turn)
-        last_shown(n)
-      }
-    })
-
-    # Helper: clear widget and replay all turns from shared history.
-    do_full_replay <- function() {
-      turns <- shiny::isolate(ps$chat_history())
-      n     <- length(turns)
-      last_shown(n)                           # advance first — sync observer stays idle
-      shinychat::chat_clear("chat")
-      for (turn in turns) append_msg(turn)
-    }
+    # ── Shared chat core ─────────────────────────────────────────────────────
+    # Conversation state, rendering and dispatch are identical in both chat
+    # widgets and live in makeChatCore(). Aliased locally so the observers
+    # below read the same as they did when the code was inline.
+    core           <- makeChatCore(session, ps, staged_img)
+    do_full_replay <- core$do_full_replay
+    send_message   <- core$send_message
 
     # Status card
     output$status_card <- renderUI({
@@ -347,73 +439,6 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
           tags$p(tags$strong("Output dir: "), tags$small(ps$output_dir))
       )
     })
-
-    # ── send_message ─────────────────────────────────────────────────────────
-    # Branches on whether an image is staged:
-    #   • No image → existing ellmer text-only path (unchanged)
-    #   • Image    → direct httr2 multimodal call; image embedded in bubble
-    send_message <- function(user_text) {
-      # Failsafe: emit an assistant turn so the spinner placeholder resolves and
-      # the input is re-enabled. Returning silently leaves the widget spinning
-      # with no explanation.
-      emit_error <- function(reason) {
-        showNotification(reason, type = "error", duration = 10)
-        err_turn <- list(role = "assistant",
-                         content = paste0("**AI Assistant unavailable.** ", reason))
-        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
-        ps$chat_history(new_h_err)
-        last_shown(length(new_h_err))
-        append_msg(err_turn)
-      }
-      if (is.null(ps$chat_client)) {
-        reason <- ps$chat_unavailable_reason
-        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
-        emit_error(reason)
-        return(invisible(NULL))
-      }
-      ctx       <- buildPipelineContext(ps)
-      full      <- paste0(ctx, "\n\nUser question: ", user_text)
-      img       <- shiny::isolate(staged_img())
-      user_turn <- list(role = "user", content = user_text, image = img)
-      new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
-      ps$chat_history(new_h)
-      last_shown(length(new_h))
-      staged_img(NULL)   # clear staged image after capture
-
-      on_response <- function(response) {
-        resp_turn <- list(role = "assistant", content = response)
-        new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
-        ps$chat_history(new_h2)
-        last_shown(length(new_h2))
-        append_msg(resp_turn)
-      }
-      on_error <- function(e) {
-        showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
-        err_turn <- list(role = "assistant",
-                         content = paste0("*Error communicating with Claude:* ", conditionMessage(e)))
-        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
-        ps$chat_history(new_h_err)
-        last_shown(length(new_h_err))
-        append_msg(err_turn)
-      }
-
-      if (is.null(img)) {
-        # Text-only path — use ellmer
-        # Credential checks fire synchronously inside chat_async (before the
-        # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
-        fut <- tryCatch(
-          ps$chat_client$chat_async(full),
-          error = function(e) {
-            emit_error(paste0("Could not start request: ", conditionMessage(e)))
-            NULL
-          }
-        )
-        if (!is.null(fut)) fut %...>% on_response %...!% on_error
-      } else {
-        # Multimodal path — direct httr2 call
-        call_claude_multimodal(full, img) %...>% on_response %...!% on_error
-      }
-    }
 
     # ── Navigate to AI tab: replay history then trigger welcome if first time ─
     tab_welcome_done <- FALSE
@@ -698,128 +723,13 @@ floatingChatServer <- function(id, ps) {
       )
     })
 
-    # ── Message helpers (same pattern as chatModuleServer) ───────────────────
-    append_msg <- function(turn) {
-      display_content <- if (!is.null(turn$image)) {
-        paste0(
-          '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
-          ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
-          "\n\n", turn$content
-        )
-      } else {
-        turn$content
-      }
-      session$sendCustomMessage("shinyChatMessage", list(
-        id      = session$ns("chat"),
-        handler = "shiny-chat-append-message",
-        obj     = list(
-          role         = turn$role,
-          content      = display_content,
-          content_type = "markdown",
-          html_deps    = "[]",
-          chunk_type   = NULL,
-          operation    = NULL
-        )
-      ))
-    }
-
-    fill_placeholder <- function(turn) {
-      session$sendCustomMessage("shinyChatMessage", list(
-        id      = session$ns("chat"),
-        handler = "shiny-chat-append-message-chunk",
-        obj     = list(
-          role         = turn$role,
-          content      = turn$content,
-          content_type = "markdown",
-          html_deps    = "[]",
-          chunk_type   = NULL,
-          operation    = NULL
-        )
-      ))
-    }
-
-    # ── Sync observer: appends turns added by the OTHER module ───────────────
-    last_shown <- reactiveVal(0L)
-    observe({
-      turns <- ps$chat_history()
-      n     <- length(turns)
-      ls    <- shiny::isolate(last_shown())
-      if (n > ls) {
-        for (turn in turns[(ls + 1):n]) append_msg(turn)
-        last_shown(n)
-      }
-    })
-
-    # Helper: clear widget and replay all turns from shared history.
-    do_full_replay <- function() {
-      turns <- shiny::isolate(ps$chat_history())
-      n     <- length(turns)
-      last_shown(n)
-      shinychat::chat_clear("chat")
-      for (turn in turns) append_msg(turn)
-    }
-
-    # ── send_message ─────────────────────────────────────────────────────────
-    send_message <- function(user_text) {
-      # Failsafe: emit an assistant turn so the spinner placeholder resolves and
-      # the input is re-enabled. Returning silently leaves the widget spinning
-      # with no explanation.
-      emit_error <- function(reason) {
-        showNotification(reason, type = "error", duration = 10)
-        err_turn <- list(role = "assistant",
-                         content = paste0("**AI Assistant unavailable.** ", reason))
-        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
-        ps$chat_history(new_h_err)
-        last_shown(length(new_h_err))
-        append_msg(err_turn)
-      }
-      if (is.null(ps$chat_client)) {
-        reason <- ps$chat_unavailable_reason
-        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
-        emit_error(reason)
-        return(invisible(NULL))
-      }
-      ctx       <- buildPipelineContext(ps)
-      full      <- paste0(ctx, "\n\nUser question: ", user_text)
-      img       <- shiny::isolate(staged_img())
-      user_turn <- list(role = "user", content = user_text, image = img)
-      new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
-      ps$chat_history(new_h)
-      last_shown(length(new_h))
-      staged_img(NULL)   # clear staged image after capture
-
-      on_response <- function(response) {
-        resp_turn <- list(role = "assistant", content = response)
-        new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
-        ps$chat_history(new_h2)
-        last_shown(length(new_h2))
-        append_msg(resp_turn)
-      }
-      on_error <- function(e) {
-        showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
-        err_turn <- list(role = "assistant",
-                         content = paste0("*Error communicating with Claude:* ", conditionMessage(e)))
-        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
-        ps$chat_history(new_h_err)
-        last_shown(length(new_h_err))
-        append_msg(err_turn)
-      }
-
-      if (is.null(img)) {
-        # Credential checks fire synchronously inside chat_async (before the
-        # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
-        fut <- tryCatch(
-          ps$chat_client$chat_async(full),
-          error = function(e) {
-            emit_error(paste0("Could not start request: ", conditionMessage(e)))
-            NULL
-          }
-        )
-        if (!is.null(fut)) fut %...>% on_response %...!% on_error
-      } else {
-        call_claude_multimodal(full, img) %...>% on_response %...!% on_error
-      }
-    }
+    # ── Shared chat core ─────────────────────────────────────────────────────
+    # Conversation state, rendering and dispatch are identical in both chat
+    # widgets and live in makeChatCore(). Aliased locally so the observers
+    # below read the same as they did when the code was inline.
+    core           <- makeChatCore(session, ps, staged_img)
+    do_full_replay <- core$do_full_replay
+    send_message   <- core$send_message
 
     # ── On float open: replay history then trigger welcome if first time ──────
     float_welcome_done <- FALSE

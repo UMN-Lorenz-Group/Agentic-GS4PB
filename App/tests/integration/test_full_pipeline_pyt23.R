@@ -40,7 +40,8 @@ tasObj <- tryCatch(
 if (is.null(tasObj)) stop("VCF load failed — rTASSEL JAR may be missing (run setupTASSEL())")
 
 elapsed <- round((proc.time() - t0)[3], 1)
-tasSum  <- as.data.frame(rTASSEL::summarizeGenotypeTaxa(tasObj))
+# rTASSEL 0.12.0 exports taxaSummary(); the older summarizeGenotypeTaxa() is gone.
+tasSum  <- as.data.frame(rTASSEL::taxaSummary(tasObj))
 nTaxa   <- nrow(tasSum)
 cat("  [1/6] VCF loaded:", nTaxa, "taxa in", elapsed, "s\n")
 stopifnot("VCF must contain > 100 taxa" = nTaxa > 100)
@@ -70,12 +71,18 @@ nSamples <- ncol(genoDF_raw) - 5  # subtract SNPID/Chrom/Position/REF/ALT
 cat("  [2/6] After filter:", nMarkers, "markers x", nSamples, "samples\n")
 stopifnot("Must retain > 50 markers after filter" = nMarkers > 50)
 
-# ---- Step 3: Impute (Numeric mean imputation) --------------------------------
-cat("  [3/6] Imputing (numeric mean)...\n")
+# ---- Step 3: Impute (LDKNNI — the app's default method) ---------------------
+# NOT getImputedData_Num: rTASSEL's imputeNumeric() hands a discrete
+# GenotypeTable to TASSEL's numericaltransform.ImputationPlugin, which expects
+# numeric data and returns the input untouched. On this dataset it leaves all
+# 135,103 missing calls (9.59%) in place, and those NAs only surface much later
+# as "eigen(K): infinite or missing values in 'x'". LDKNNI is what the app
+# selects by default and takes it to 0.03%.
+cat("  [3/6] Imputing (LDKNNI)...\n")
 t0 <- proc.time()
 
 imputed <- tryCatch(
-  getImputedData_Num(filtTaxa, nN = 5, Dist = 0.03),
+  getImputedData_LDKNNI(filtTaxa, l = 30, k = 10),
   error = function(e) { message("  ERROR in impute: ", conditionMessage(e)); NULL }
 )
 if (is.null(imputed)) stop("Imputation failed")
@@ -87,7 +94,44 @@ genoImp <- tryCatch(
 if (is.null(genoImp)) stop("getGenoTas_to_DF (imputed) failed")
 
 elapsed <- round((proc.time() - t0)[3], 1)
-cat("  [3/6] Imputed:", nrow(genoImp), "markers in", elapsed, "s\n")
+
+# Guard against a silently ineffective imputation. Residual NAs do not surface
+# until the genomic kernel is eigen-decomposed several steps later, as
+# "eigen(K): infinite or missing values in 'x'" — check where the cause is
+# still visible.
+mk_pre <- as.matrix(getGenoTas_to_DF(filtTaxa)[, -(1:5)])
+mk     <- as.matrix(genoImp[, -(1:5)])
+na_pre <- sum(is.na(mk_pre)); na_post <- sum(is.na(mk))
+cat("  [3/6] Imputed:", nrow(genoImp), "markers in", elapsed, "s | missing:",
+    sprintf("%.2f%% -> %.2f%%", 100 * na_pre / length(mk_pre),
+            100 * na_post / length(mk)), "\n")
+
+# The point of this assertion is to catch an imputation that does nothing at
+# all (as getImputedData_Num does here). How far LDKNNI gets varies between
+# runs — 0.03% and 1.82% residual were both observed on this dataset — so
+# require a substantial reduction rather than a specific floor.
+stopifnot("imputation must fill most of the missing calls" =
+  na_post <= 0.5 * na_pre)
+
+# BGGE/BGLR build the kernel via eigen(), which tolerates no NA at all, and no
+# pipeline step fills whatever LDKNNI leaves behind. Mean-fill the residue per
+# marker so CV gets a complete matrix; dropping the affected markers instead
+# would discard most of the panel when the residue is spread thinly.
+if (na_post > 0) {
+  gcols <- setdiff(seq_len(ncol(genoImp)), 1:5)
+  gm    <- as.matrix(genoImp[, gcols])
+  bad   <- which(rowSums(is.na(gm)) > 0)
+  for (i in bad) {
+    v <- gm[i, ]
+    v[is.na(v)] <- mean(v, na.rm = TRUE)
+    gm[i, ] <- v
+  }
+  genoImp[, gcols] <- as.data.frame(gm)
+  cat("  [3/6] Mean-filled residual missing calls in", length(bad), "markers\n")
+}
+stopifnot("marker matrix must be complete before CV" =
+  !anyNA(as.matrix(genoImp[, -(1:5)])))
+stopifnot("must retain > 50 markers" = nrow(genoImp) > 50)
 
 # ---- Step 4: Load and standardize phenotype ---------------------------------
 cat("  [4/6] Loading phenotype data...\n")
@@ -96,13 +140,19 @@ PhenoME_raw <- read.csv(pheno_path, stringsAsFactors = FALSE)
 cat("  [4/6] Pheno:", nrow(PhenoME_raw), "rows,", ncol(PhenoME_raw), "cols\n")
 
 IDColsME <- c("StrLocTst", "Strain", "Loc", "Year")
+# LocMEColVar/YrMEColVar mirror the app's "Choose Location Col" / "Choose Year
+# Col" selectInputs, which always supply a value. When both are given,
+# stdizePhVarNames duplicates the location column so the table keeps BOTH the
+# standardized "Env" and the original "Loc". Passing NULL here (which the app
+# never does) skipped that duplication, so "Loc" was consumed by the rename to
+# "Env" and getME_CV's DT_2$Loc <- as.factor(DT_2$Loc) hit a missing column.
 stdOut <- stdizePhVarNames(
   PhenoME    = PhenoME_raw,
   IDColsME   = IDColsME,
   StrainME   = "Strain",
   EnvVarME   = "Loc",
-  LocMEColVar = NULL,
-  YrMEColVar  = NULL,
+  LocMEColVar = "Loc",
+  YrMEColVar  = "Year",
   IDColME    = "StrLocTst"
 )
 
@@ -149,7 +199,11 @@ result_cv <- tryCatch(
     factVar      = envVarME,
     K            = 3L,
     NIter        = 1L,
-    KMethod      = "Linear",
+    # "GB" (linear/genomic) or "GK" (Gaussian) — these are the values the
+    # pipeline match.arg()s. The app shows "Linear"/"Gaussian" in the UI and
+    # maps them to GB/GK before calling; passing the UI label here failed with
+    # "'arg' should be one of GB, GK".
+    KMethod      = "GB",
     FitEnvModels = FALSE,
     Reaction     = FALSE,
     dimension_KE = NULL,
@@ -159,8 +213,14 @@ result_cv <- tryCatch(
     envVar       = envVarME,
     IDColsME     = IDColsME,
     IDColME      = IDColME,
-    LocME        = "Loc",
-    YrME         = "Year",
+    # LocME/YrME select which locations/years to fit: either "All" or actual
+    # level values, NOT column names. getME_CV does
+    #   which(DT_1$Loc %in% LocME)
+    # and the standardized table has no "Loc" column (it became "Env"), so
+    # LocME = "Loc" selected zero rows and CV then failed with
+    # "k cannot exceed the number of unique genotypes (CV1)".
+    LocME        = "All",
+    YrME         = "All",
     b_iter   = 100L, b_burnin = 30L, b_thin = 5L,
     b_tol    = 1e-10, b_R2 = 0.5, b_digits = 4L
   ),
