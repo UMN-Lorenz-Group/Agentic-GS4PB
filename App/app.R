@@ -31,6 +31,7 @@ plan(multisession, workers = 4)
 library(jsonlite)
 library(base64enc)
 source("ai_module/pipeline_state.R")
+source("ai_module/action_registry.R")
 source("ai_module/system_prompt.R")
 source("ai_module/context_builder.R")
 source("ai_module/chat_module.R")
@@ -2101,6 +2102,82 @@ server <- function(input,output,session){
   # Pipeline state (shared between AI chat and MCP server)
   ps <- makePipelineState()
   observe({ ps$last_updated; writePipelineStateJSON(ps, ps_json_path) })
+
+  # ── Action-registry context ────────────────────────────────────────────────
+  # The only channel between ai_module/action_registry.R and this server. The
+  # accessors close over reactives defined further down; that is fine because
+  # they are only ever called from inside a reactive context at runtime, long
+  # after the whole server body has been evaluated.
+  #
+  # Every fact is read defensively: a precondition that cannot compute its
+  # number treats it as unknown and passes rather than blocking a legitimate
+  # run on a plumbing failure.
+  .fact <- function(expr) tryCatch(expr, error = function(e) NULL)
+
+  step_ctx_obj <- step_ctx(
+    input  = function(id) input[[id]],
+    notify = function(msg, type = "message")
+      showNotification(msg, type = type, duration = 10, session = session),
+    log    = function(entry) invisible(NULL),   # run log lands in Phase 4
+    ps     = ps,
+    get    = function(name) switch(name,
+      vcf_loaded         = .fact(!is.null(genoTasObj())),
+      filt1_done         = .fact(!is.null(GenoFilt1_DF())),
+      filt2_done         = .fact(!is.null(GenoFilt2_DF())),
+      impute_done        = .fact(!is.null(GenoImp_DF1())),
+      pheno_me_loaded    = .fact(isTRUE(isPhenoME())),
+      traits_me_selected = .fact({
+        n <- nSelTraitsME(); if (is.null(n)) 0L else as.integer(n)
+      }),
+      me_data_ready      = .fact(isTRUE(checkMEData())),
+      # Rows of the ME genotype matrix are the genotypes available to CV.
+      me_n_ids           = .fact({
+        g <- genoDat_List()
+        if (is.null(g) || !length(g)) NULL else nrow(g[[1]])
+      }),
+      # Environment count: the standardised "Env" column if present, else the
+      # column the user nominated as the environmental factor.
+      me_n_envs          = .fact({
+        d <- DT_Filt_List()
+        if (is.null(d) || !length(d)) return(NULL)
+        tab <- d[[1]]
+        col <- if ("Env" %in% names(tab)) "Env" else input$EnvVarID_MECV
+        if (is.null(col) || !col %in% names(tab)) NULL
+        else length(unique(tab[[col]]))
+      }),
+      env_kernel_ready   = .fact(!is.null(EnvK())),
+      NULL
+    )
+  )
+
+  # Refuse a step out loud. Replaces the previous pattern of sink()-ing a single
+  # sentence into the status temp file, which produced no notification, no state
+  # and no reason — indistinguishable from a run that just returned nothing.
+  # Returns the check result so callers can branch on it.
+  reportStepRefusal <- function(step_id, temp_file_path = NULL,
+                                fallback = "Current data is not suitable for this step.") {
+    res <- tryCatch(check_step(step_id, step_ctx_obj),
+                    error = function(e)
+                      step_fail(step_id, "CHECK_FAILED",
+                                paste("Could not evaluate preconditions:",
+                                      conditionMessage(e))))
+    msg <- if (isTRUE(res$ok)) fallback else format(res)
+
+    showNotification(msg, type = "error", duration = 10, session = session)
+    if (!is.null(temp_file_path) && nzchar(temp_file_path) &&
+        !identical(temp_file_path, "none")) {
+      writeLines(msg, temp_file_path)
+    }
+    ps$last_step_error <- list(
+      step   = step_id,
+      code   = if (isTRUE(res$ok)) "BLOCKED_UNSPECIFIED" else res$code,
+      reason = if (isTRUE(res$ok)) fallback else res$reason,
+      fix    = if (isTRUE(res$ok)) NULL else res$fix,
+      at     = format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+    )
+    ps$last_updated <- Sys.time()
+    invisible(res)
+  }
 
   observeEvent(input$workflow_select, {
     ps$workflow_selected <- input$workflow_select
@@ -5297,12 +5374,12 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
       
        #result <- getME_CV(DT_Filt_List(),genoDat_List(),TraitME(),NULL,NULL,CVMet(),factVar_MECV(),kCV(),nIterCV(),"GK",fitEnvCovs_MECV(),reaction_MECV(),dim_KE_MECV(),bandWdth_MECV(),prQntile_MECV(),fix_MECV_Mod(),varEnv_MECV_Mod(),IDColsME(),IDColME(),LocationMECV(),YearMECV(),b_Iter_MECV(),b_Burnin_MECV(),b_Thin_MECV(),b_Tol_MECV(),b_R2_MECV(),b_Digits_MECV())
        
-    }else if(checkMEData()==FALSE){ 
-      
-       sink(temp_file6())
-       cat("Current data is not suitable for multi-environmental CV")
-       sink()
-      
+    }else if(checkMEData()==FALSE){
+
+       # Say why, and record it. See reportStepRefusal() near the top of server().
+       reportStepRefusal("me_cv", temp_file6(),
+                         fallback = "Current data is not suitable for multi-environmental CV")
+
     }
   })
 
@@ -6106,11 +6183,10 @@ output$emCVRME <- renderTable({
       
 	  
    }else if(checkMEData()==FALSE){
-      
-      sink(temp_file7c())      
-      cat("Current data is not suitable for multi-environment genomic prediction.\n")
-      sink()
-      
+
+      reportStepRefusal("me_gebv", temp_file7c(),
+                        fallback = "Current data is not suitable for multi-environment genomic prediction.")
+
     }
     
   })

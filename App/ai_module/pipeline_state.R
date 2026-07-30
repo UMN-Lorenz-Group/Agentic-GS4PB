@@ -50,6 +50,11 @@ makePipelineState <- function() {
     se_cv_scheme     = NULL,
     me_cv_scheme     = NULL,
     traits_selected  = NULL,
+    # Last refused step, from the action registry: list(step, code, reason, fix, at).
+    # Previously a blocked step wrote a sentence into a temp file and nothing else,
+    # so neither the assistant nor the MCP state could tell a refusal from a run
+    # that simply produced no output.
+    last_step_error  = NULL,
     last_updated     = Sys.time()
   )
 }
@@ -84,6 +89,7 @@ writePipelineStateJSON <- function(ps, path) {
     se_cv_scheme     = ps$se_cv_scheme,
     me_cv_scheme     = ps$me_cv_scheme,
     traits_selected  = ps$traits_selected,
+    last_step_error  = ps$last_step_error,
     se_cv_results    = fmt_vec(ps$se_cv_results),
     me_cv_results    = fmt_vec(ps$me_cv_results),
     me_cv_var_long   = fmt_vec(ps$me_cv_var_long),
