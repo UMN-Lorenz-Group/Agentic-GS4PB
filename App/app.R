@@ -2418,6 +2418,93 @@ server <- function(input,output,session){
   chatModuleServer("ai_chat_mod",    ps, reactive(input$sidebarMenu))
   floatingChatServer("ai_float_mod", ps)
 
+  # ── Agent tools ────────────────────────────────────────────────────────────
+  # The context the tools see. `policy` and `world` are functions, not values,
+  # so each tool call is judged against the level and the job state *now* —
+  # changing the autonomy level mid-conversation takes effect on the next call
+  # rather than at the next app restart.
+  agent_context <- agent_ctx(
+    step_ctx = step_ctx_obj,
+    registry = app_registry,
+    # isolate(): reached from inside the ellmer tool loop via a promise
+    # callback, so reading reactiveValues here must neither require a reactive
+    # consumer nor create a dependency.
+    policy   = function() autonomy_policy(
+      level  = shiny::isolate(ps$autonomy_level) %||% "L1",
+      budget = autonomy_budget(
+        max_concurrent_heavy = 2L,
+        max_total_minutes    = 45,
+        # Set GS4PB_SESSION_DEADLINE (ISO 8601) when running under a scheduler,
+        # so the agent will not start a job the wallclock limit will kill.
+        deadline = {
+          d <- Sys.getenv("GS4PB_SESSION_DEADLINE", unset = "")
+          if (nzchar(d)) tryCatch(as.POSIXct(d, tz = "UTC"),
+                                  error = function(e) NULL) else NULL
+        },
+        user_id = Sys.getenv("SHINYPROXY_USERNAME", unset = NA_character_)
+      )
+    ),
+    world = function() list(
+      plan_active   = FALSE,                    # Phase 5 sets this
+      running_heavy = length(jm_running(jobs)),
+      minutes_used  = shiny::isolate(ps$compute_minutes_used) %||% 0,
+      now           = Sys.time()
+    ),
+    request_navigate = function(tab)
+      ps$nav_request(list(tab = tab, at = Sys.time())),
+    request_prefill  = function(step_id, params)
+      ps$prefill_request(list(step_id = step_id, params = params, at = Sys.time())),
+    log = function(entry) {
+      ps$last_tool_decision <- entry
+      ps$last_updated       <- Sys.time()
+    }
+  )
+
+  # isolate(): this runs in the server body, which is not a reactive consumer —
+  # reactiveValues permits a write there but not a read.
+  local({
+    client <- shiny::isolate(ps$chat_client)
+    if (!is.null(client))
+      tryCatch(register_gs4pb_tools(client, agent_context),
+               error = function(e)
+                 message("Agent tools not registered: ", conditionMessage(e)))
+  })
+
+  # Apply a navigation intent. updateTabItems needs this server's session, which
+  # the chat module does not have — hence the queue.
+  observeEvent(ps$nav_request(), {
+    req(ps$nav_request())
+    updateTabItems(session, "sidebarMenu", ps$nav_request()$tab)
+  }, ignoreNULL = TRUE)
+
+  # Apply a prefill intent. The widget type follows from the registry's declared
+  # parameter type, and the target input id comes from the same spec — including
+  # the function-valued ids that swap to the *_lofo widgets under CV_LOFO.
+  observeEvent(ps$prefill_request(), {
+    r <- ps$prefill_request(); req(r)
+    step <- app_registry[[r$step_id]]
+    if (is.null(step)) return()
+    resolved <- resolve_step_params(step, step_ctx_obj, r$params)
+    for (nm in names(r$params)) {
+      spec <- step$params[[nm]]
+      if (is.null(spec)) next
+      iid <- param_input_id(spec, resolved)
+      if (is.null(iid)) next
+      v <- r$params[[nm]]
+      switch(spec$type,
+        integer = ,
+        number  = updateNumericInput(session, iid, value = v),
+        boolean = updateCheckboxInput(session, iid, value = isTRUE(v)),
+        enum    = updateSelectInput(session, iid, selected = v),
+        updateSelectInput(session, iid, selected = v)
+      )
+    }
+    showNotification(
+      paste0("Assistant filled in ", length(r$params), " parameter(s) for ",
+             step$title, "."),
+      type = "message", duration = 5, session = session)
+  }, ignoreNULL = TRUE)
+
   # Launch MCP server as background process
   mcp_proc <- tryCatch(
     callr::r_bg(

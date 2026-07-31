@@ -3,6 +3,14 @@
 source("ai_module/system_prompt.R",   local = TRUE)
 source("ai_module/context_builder.R", local = TRUE)
 
+# promises' infix operators are used in send_message. app.R happens to attach
+# promises through its mass library() sweep, but depending on that makes this
+# module silently fragile — sourced anywhere that sweep has not run (a test
+# harness, a smaller app), send_message dies with "could not find function
+# %...!%" the first time a user sends a message. Import them explicitly.
+`%...>%` <- promises::`%...>%`
+`%...!%` <- promises::`%...!%`
+
 # ── Image content for a chat turn ────────────────────────────────────────────
 # Images go through ellmer, exactly like text. This used to be a separate direct
 # httr2 request to the Messages API, which sent only the system prompt and the
@@ -112,8 +120,18 @@ initSharedChat <- function(ps) {
 
   # Autonomy governor. L1 by default: a fresh session can be navigated and
   # prefilled but cannot start anything.
-  ps$autonomy_level <- Sys.getenv("GS4PB_AUTONOMY_LEVEL", unset = "L1")
-  if (!ps$autonomy_level %in% GS4PB_AUTONOMY_LEVELS) ps$autonomy_level <- "L1"
+  # Validate before writing: reactiveValues permits a write outside a reactive
+  # context but not a read, so `if (!ps$x %in% ...)` here aborts server startup.
+  lvl <- Sys.getenv("GS4PB_AUTONOMY_LEVEL", unset = "L1")
+  if (!lvl %in% GS4PB_AUTONOMY_LEVELS) lvl <- "L1"
+  ps$autonomy_level <- lvl
+
+  # Intent queues. The agent tools never touch Shiny directly — they record what
+  # they want here and app.R applies it with its own session handle. That is
+  # what lets agent_tools.R stay Shiny-free and testable, and avoids threading a
+  # parent session down into this module just so a tool can switch tabs.
+  ps$nav_request     <- reactiveVal(NULL)   # list(tab, at)
+  ps$prefill_request <- reactiveVal(NULL)   # list(step_id, params, at)
 }
 
 # ── Model selection ──────────────────────────────────────────────────────────
@@ -145,17 +163,33 @@ gs4pb_api_reachable <- function(timeout_sec = 5) {
   if (!nzchar(Sys.getenv("ANTHROPIC_API_KEY")))
     return(list(ok = FALSE, code = "NO_KEY",
                 reason = "ANTHROPIC_API_KEY is not set."))
-  ok <- tryCatch({
-    con <- url("https://api.anthropic.com", open = "rb", blocking = TRUE)
-    on.exit(try(close(con), silent = TRUE), add = TRUE)
-    TRUE
-  }, error = function(e) FALSE, warning = function(w) FALSE)
-  if (isTRUE(ok)) list(ok = TRUE, code = "OK", reason = NULL)
-  else list(ok = FALSE, code = "UNREACHABLE",
-            reason = paste0(
-              "api.anthropic.com is not reachable from this machine. The ",
-              "pipeline works normally; the AI assistant will not. On HPC this ",
-              "usually means the compute node has no outbound internet."))
+
+  # httr2, not url(). A base::url() connection reports failure for reasons that
+  # have nothing to do with reachability and can take the R process down with
+  # it; httr2 is also what ellmer itself uses, so this tests the same path the
+  # real request will take and adds no dependency.
+  #
+  # ANY HTTP status counts as reachable — including 401. This probe is
+  # deliberately unauthenticated, so a 401 is the *correct* answer and is
+  # positive proof the endpoint answered. Only a connection-level failure
+  # (DNS, refused, timeout) means unreachable.
+  res <- tryCatch({
+    resp <- httr2::req_perform(
+      httr2::req_error(
+        httr2::req_timeout(
+          httr2::request("https://api.anthropic.com/v1/models"), timeout_sec),
+        is_error = function(x) FALSE))
+    list(reached = TRUE, status = httr2::resp_status(resp))
+  }, error = function(e) list(reached = FALSE, msg = conditionMessage(e)))
+
+  if (isTRUE(res$reached))
+    return(list(ok = TRUE, code = "OK", status = res$status, reason = NULL))
+
+  list(ok = FALSE, code = "UNREACHABLE",
+       reason = paste0(
+         "api.anthropic.com could not be reached (", res$msg, "). The pipeline ",
+         "works normally; the AI assistant will not. On HPC this usually means ",
+         "the compute node has no outbound internet."))
 }
 
 
@@ -300,7 +334,38 @@ makeChatCore <- function(session, ps, staged_img) {
         NULL
       }
     )
-    if (!is.null(fut)) fut %...>% on_response %...!% on_error
+    if (!is.null(fut)) {
+      # Timeout. There was none: a hung request left the widget spinning
+      # forever with no way back. Racing against a timer bounds it, and the
+      # loser of the race is discarded — whichever settles first wins, and
+      # `settled` makes sure only one of them writes a turn.
+      settled <- FALSE
+      once <- function(f) function(x) {
+        if (settled) return(invisible(NULL))
+        settled <<- TRUE
+        f(x)
+      }
+      secs <- suppressWarnings(as.numeric(
+        Sys.getenv("GS4PB_CHAT_TIMEOUT_SEC", unset = "180")))
+      if (is.na(secs) || secs <= 0) secs <- 180
+
+      timeout <- promises::promise(function(resolve, reject) {
+        later::later(function() reject(simpleError(paste0(
+          "no response after ", round(secs), " seconds. The request may still ",
+          "be running; try again, or check that api.anthropic.com is reachable."
+        ))), delay = secs)
+      })
+
+      # promises::then(), not the %...>% / %...!% operators: those use
+      # magrittr-style NSE, so `p %...>% once(on_response)` is rewritten to
+      # once(value, on_response) and fails with "unused argument". then() takes
+      # the handlers as plain arguments, which is what is wanted here.
+      promises::then(
+        promises::promise_race(fut, timeout),
+        onFulfilled = once(on_response),
+        onRejected  = once(on_error)
+      )
+    }
   }
 
   list(
@@ -321,6 +386,17 @@ chatModuleUI <- function(id) {
   tagList(
     fluidRow(
       column(4,
+        box(
+          width = 12, title = "Assistant Autonomy",
+          solidHeader = TRUE, status = "warning", collapsible = TRUE,
+          selectInput(
+            ns("autonomy_level"), label = NULL,
+            choices  = setNames(GS4PB_AUTONOMY_LEVELS,
+                                unname(GS4PB_AUTONOMY_LABELS[GS4PB_AUTONOMY_LEVELS])),
+            selected = "L1", width = "100%"
+          ),
+          uiOutput(ns("autonomy_note"))
+        ),
         box(
           width = 12, title = "Pipeline Status",
           solidHeader = TRUE, status = "primary",
@@ -446,6 +522,33 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
     core           <- makeChatCore(session, ps, staged_img)
     do_full_replay <- core$do_full_replay
     send_message   <- core$send_message
+
+    # ── Autonomy level ────────────────────────────────────────────────────────
+    # Announced in the transcript rather than changed silently, so the record
+    # always shows what the assistant was permitted to do at each point.
+    observeEvent(input$autonomy_level, {
+      lvl <- input$autonomy_level
+      if (!lvl %in% GS4PB_AUTONOMY_LEVELS) return()
+      if (identical(lvl, ps$autonomy_level)) return()
+      ps$autonomy_level <- lvl
+      ps$last_updated   <- Sys.time()
+      core$push_turn(list(
+        role    = "assistant",
+        content = paste0("*Autonomy set to **", GS4PB_AUTONOMY_LABELS[[lvl]],
+                         "**. ", GS4PB_AUTONOMY_DESCRIPTIONS[[lvl]], "*")
+      ))
+    }, ignoreInit = TRUE)
+
+    output$autonomy_note <- renderUI({
+      lvl <- ps$autonomy_level %||% "L1"
+      reach <- gs4pb_api_reachable()
+      tagList(
+        tags$p(tags$small(GS4PB_AUTONOMY_DESCRIPTIONS[[lvl]])),
+        if (!isTRUE(reach$ok))
+          tags$p(tags$small(class = "text-danger",
+                            tags$strong("Assistant unavailable: "), reach$reason))
+      )
+    })
 
     # Status card
     output$status_card <- renderUI({
