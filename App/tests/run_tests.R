@@ -32,24 +32,39 @@ cat("Working dir:", getwd(), "\n\n")
 # ---- Source shared setup -------------------------------------------------
 source("tests/setup.R")
 
+# Anything that must turn the run red. Collected rather than exited on
+# immediately so one failing unit test still lets the integration tests report.
+problems <- character(0)
+
 # ---- Unit tests (always run) ---------------------------------------------
 cat("--- Unit Tests ---\n")
 t_unit <- proc.time()
 
 if (!requireNamespace("testthat", quietly = TRUE)) {
-  cat("WARN: testthat not available — skipping unit tests\n")
-  cat("      Install with: install.packages('testthat')\n")
+  # Not a warning: a run that executed no tests must not report success.
+  cat("ERROR: testthat not available — unit tests could not run\n")
+  cat("       Install with: install.packages('testthat')\n")
+  problems <- c(problems, "testthat unavailable")
 } else {
+  # stop_on_failure = FALSE: test_dir() otherwise aborts the whole script on the
+  # first failing file, so the integration tests never run and the summary below
+  # never prints. Failures are collected and turned into the exit status at the
+  # end instead.
   results <- testthat::test_dir(
     "tests/testthat",
-    reporter = testthat::CompactProgressReporter$new()
+    reporter = testthat::CompactProgressReporter$new(),
+    stop_on_failure = FALSE
   )
   unit_summary <- as.data.frame(results)
-  n_pass <- sum(unit_summary$passed, na.rm = TRUE)
-  n_fail <- sum(unit_summary$failed, na.rm = TRUE)
-  n_skip <- sum(unit_summary$skipped, na.rm = TRUE)
-  cat("\nUnit tests complete:", n_pass, "passed,", n_fail, "failed,", n_skip, "skipped")
+  n_pass  <- sum(unit_summary$passed,  na.rm = TRUE)
+  n_fail  <- sum(unit_summary$failed,  na.rm = TRUE)
+  n_error <- sum(unit_summary$error,   na.rm = TRUE)
+  n_skip  <- sum(unit_summary$skipped, na.rm = TRUE)
+  cat("\nUnit tests complete:", n_pass, "passed,", n_fail, "failed,",
+      n_error, "errored,", n_skip, "skipped")
   cat(" (", round((proc.time() - t_unit)[3], 1), "s )\n")
+  if (n_fail > 0)  problems <- c(problems, paste(n_fail, "unit test failure(s)"))
+  if (n_error > 0) problems <- c(problems, paste(n_error, "unit test error(s)"))
 }
 
 # ---- Integration tests (opt-in) -----------------------------------------
@@ -67,13 +82,28 @@ if (!full_tests) {
   if (!length(int_files)) cat("WARN: no integration tests found in tests/integration/\n")
 
   for (f in int_files) {
-    tryCatch(source(f),
-             error = function(e) message("ERROR in ", basename(f), ": ", conditionMessage(e)))
+    tryCatch(source(f), error = function(e) {
+      message("ERROR in ", basename(f), ": ", conditionMessage(e))
+      # Record it: an integration test that blew up used to be downgraded to a
+      # message and the run still reported success.
+      problems <<- c(problems, paste0("integration: ", basename(f)))
+    })
   }
 
   cat("\nIntegration tests complete (", round((proc.time() - t_int)[3], 1), "s )\n")
 }
 
 cat("\n============================\n")
-cat(" Done\n")
-cat("============================\n")
+if (length(problems)) {
+  cat(" FAILED\n")
+  cat("============================\n")
+  for (p in problems) cat(" -", p, "\n")
+  # Exit non-zero so this can gate CI. Previously the failure count was printed
+  # and the script exited 0 regardless, so a red suite looked green to any
+  # caller. Guarded because quit() would kill an interactive session.
+  if (!interactive()) quit(status = 1, save = "no")
+} else {
+  cat(" PASSED\n")
+  cat("============================\n")
+  if (!interactive()) quit(status = 0, save = "no")
+}
