@@ -90,7 +90,14 @@ initSharedChat <- function(ps) {
         # Default: claude-opus-4-8. Swap without a code change or rebuild.
         # NOTE: the multimodal (image) path builds its own request — keep the
         # model there in sync with this one.
-        model         = Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8")
+        model         = gs4pb_chat_model(),
+        # Prompt caching. ellmer defaults to "5m" already, so this is explicit
+        # rather than new: the ~8k-token system prompt and the tool schemas are
+        # a stable prefix, read back at ~10% of input price on every turn after
+        # the first. "1h" is NOT a free upgrade — Anthropic bills cache writes
+        # at 125% for 5m and 200% for 1h, so the longer TTL only pays off when a
+        # session reliably has gaps longer than five minutes.
+        cache         = Sys.getenv("GS4PB_CHAT_CACHE", unset = "5m")
       ),
       error = function(e) {
         reason <- paste("AI Assistant init failed:", conditionMessage(e))
@@ -102,6 +109,53 @@ initSharedChat <- function(ps) {
   }
   ps$chat_history  <- reactiveVal(list())
   ps$welcome_sent  <- FALSE          # shared flag — only ONE module sends the welcome
+
+  # Autonomy governor. L1 by default: a fresh session can be navigated and
+  # prefilled but cannot start anything.
+  ps$autonomy_level <- Sys.getenv("GS4PB_AUTONOMY_LEVEL", unset = "L1")
+  if (!ps$autonomy_level %in% GS4PB_AUTONOMY_LEVELS) ps$autonomy_level <- "L1"
+}
+
+# ── Model selection ──────────────────────────────────────────────────────────
+# Two tiers, because the work is not uniform. Interpreting a status line or
+# summarising a results table is routine and runs fine on the cheaper model;
+# drafting a multi-step plan or reading cross-validation output is not.
+#
+# GS4PB_CHAT_MODEL still sets the primary model and remains the single knob for
+# anyone who does not want the split. GS4PB_CHAT_MODEL_ROUTINE opts in to it.
+gs4pb_chat_model <- function()
+  Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8")
+
+gs4pb_routine_model <- function() {
+  m <- Sys.getenv("GS4PB_CHAT_MODEL_ROUTINE", unset = "")
+  if (nzchar(m)) m else gs4pb_chat_model()
+}
+
+# ── API reachability ─────────────────────────────────────────────────────────
+# The pipeline runs fine offline; the assistant does not. Two failure modes are
+# worth separating because they need different messages: no key at all (caught
+# up front in initSharedChat, since ellmer resolves credentials lazily inside
+# chat_async and would otherwise abort past the promise handler), versus a key
+# that is present but the endpoint is unreachable — the HPC compute-node case.
+#
+# This only reports; it does not gate. Phase 5 uses it to refuse to *start* a
+# plan, which is the point at which an unreachable API stops being an
+# inconvenience and starts stranding half-executed work.
+gs4pb_api_reachable <- function(timeout_sec = 5) {
+  if (!nzchar(Sys.getenv("ANTHROPIC_API_KEY")))
+    return(list(ok = FALSE, code = "NO_KEY",
+                reason = "ANTHROPIC_API_KEY is not set."))
+  ok <- tryCatch({
+    con <- url("https://api.anthropic.com", open = "rb", blocking = TRUE)
+    on.exit(try(close(con), silent = TRUE), add = TRUE)
+    TRUE
+  }, error = function(e) FALSE, warning = function(w) FALSE)
+  if (isTRUE(ok)) list(ok = TRUE, code = "OK", reason = NULL)
+  else list(ok = FALSE, code = "UNREACHABLE",
+            reason = paste0(
+              "api.anthropic.com is not reachable from this machine. The ",
+              "pipeline works normally; the AI assistant will not. On HPC this ",
+              "usually means the compute node has no outbound internet."))
 }
 
 

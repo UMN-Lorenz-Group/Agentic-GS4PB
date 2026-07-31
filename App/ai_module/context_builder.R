@@ -1,5 +1,28 @@
 # context_builder.R — Formats pipeline state as text block for AI context
 
+# ── Table capping ────────────────────────────────────────────────────────────
+# This context is prepended to EVERY user turn and ellmer retains the whole
+# conversation, so each rendered table is paid for once as a cache write and
+# then carried in history for the rest of the session. An uncapped table from a
+# large run therefore costs far more than the single copy it looks like, and
+# eats the context window that the pipeline results themselves need.
+#
+# Caps are deliberately generous — they exist to bound a pathological run, not
+# to trim normal ones. When a table is truncated the reader is told how much was
+# dropped and where the complete file lives, so nothing silently disappears.
+cap_table <- function(txt, max_lines, what, full_path = NULL) {
+  if (!is.character(txt) || length(txt) <= max_lines) return(txt)
+  omitted <- length(txt) - max_lines
+  c(
+    utils::head(txt, max_lines),
+    paste0("... [", omitted, " further line(s) of ", what,
+           " omitted to bound context size",
+           if (!is.null(full_path) && nzchar(full_path))
+             paste0("; the complete table is saved at ", full_path) else "",
+           "]")
+  )
+}
+
 buildPipelineContext <- function(ps) {
   lines <- c(
     "=== GS4PB PIPELINE STATE ===",
@@ -49,7 +72,7 @@ buildPipelineContext <- function(ps) {
     cv_txt <- if (is.character(ps$se_cv_results)) ps$se_cv_results else
       tryCatch(capture.output(print(as.data.frame(ps$se_cv_results))),
                error = function(e) "(could not format SE:ST CV results)")
-    lines <- c(lines, cv_txt, "")
+    lines <- c(lines, cap_table(cv_txt, 60, "SE:ST CV results"), "")
   }
   if (!is.null(ps$mt_cv_results)) {
     mt_scheme_lbl <- if (!is.null(ps$mt_cv_scheme)) paste0(" | Scheme: ", ps$mt_cv_scheme) else ""
@@ -57,7 +80,7 @@ buildPipelineContext <- function(ps) {
     cv_txt <- if (is.character(ps$mt_cv_results)) ps$mt_cv_results else
       tryCatch(capture.output(print(as.data.frame(ps$mt_cv_results))),
                error = function(e) "(could not format SE:MT CV results)")
-    lines <- c(lines, cv_txt, "")
+    lines <- c(lines, cap_table(cv_txt, 60, "SE:MT CV results"), "")
   }
   if (!is.null(ps$se_gebv_results)) {
     lines <- c(lines, "--- [SE:ST] Top GEBV Predictions (Single-Trait GP) ---")
@@ -84,14 +107,16 @@ buildPipelineContext <- function(ps) {
     cv_txt <- if (is.character(ps$me_cv_results)) ps$me_cv_results else
       tryCatch(capture.output(print(as.data.frame(ps$me_cv_results))),
                error = function(e) "(could not format ME CV results)")
-    lines <- c(lines, cv_txt, "")
+    lines <- c(lines, cap_table(cv_txt, 60, "ME CV results"), "")
   }
   if (!is.null(ps$me_cv_var_long) && nchar(paste(ps$me_cv_var_long, collapse="")) > 0) {
     lines <- c(lines,
       "--- [ME: CV] Variance Components (mean across folds/replicates; pct = % of total variance per model) ---",
-      if (is.character(ps$me_cv_var_long)) ps$me_cv_var_long else
-        tryCatch(capture.output(print(as.data.frame(ps$me_cv_var_long))),
-                 error = function(e) "(could not format ME CV variance components)"),
+      cap_table(
+        if (is.character(ps$me_cv_var_long)) ps$me_cv_var_long else
+          tryCatch(capture.output(print(as.data.frame(ps$me_cv_var_long))),
+                   error = function(e) "(could not format ME CV variance components)"),
+        120, "ME CV variance components"),
       "")
   }
 
@@ -119,7 +144,12 @@ buildPipelineContext <- function(ps) {
     gv_txt <- if (is.character(ps$me_gebv_results)) ps$me_gebv_results else
       tryCatch(capture.output(print(as.data.frame(ps$me_gebv_results))),
                error = function(e) "(could not format ME GEBV results)")
-    lines <- c(lines, gv_txt, "")
+    # Deliberately generous: this table is uncapped by design so the assistant
+    # sees every model rather than a 20-row slice. The ceiling only stops a
+    # very large run from crowding out the rest of the state, and points at the
+    # saved file when it bites.
+    lines <- c(lines, cap_table(gv_txt, 300, "the ME prediction table",
+                                ps$me_gp_table_path), "")
   }
 
   if (!is.null(ps$me_gp_table_path) || !is.null(ps$me_gp_plots)) {
