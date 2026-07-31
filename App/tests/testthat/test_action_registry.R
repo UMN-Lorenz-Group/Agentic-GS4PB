@@ -366,6 +366,34 @@ test_that("every step id app.R refuses through the registry actually exists", {
                             paste(setdiff(unique(ids), known), collapse = ", ")))
 })
 
+test_that("app.R attaches executors to both heavy ME steps", {
+  # Without a run executor these fall back to NOT_WIRED, which would look like a
+  # silent no-op from the button. Grep-level because the executors close over
+  # server reactives and cannot be built outside a session.
+  skip_unless_registry()
+  app <- file.path(APP_ROOT, "app.R")
+  skip_if_not(file.exists(app), "app.R not found")
+  src <- paste(readLines(app, warn = FALSE), collapse = "\n")
+
+  for (id in c("me_cv", "me_gebv")) {
+    expect_true(grepl(paste0("reg$", id, "$run <- function"), src, fixed = TRUE),
+                info = paste("no executor attached for", id))
+    expect_true(grepl(paste0('run_step("', id, '"'), src, fixed = TRUE),
+                info = paste("no run_step dispatch for", id))
+  }
+})
+
+test_that("the superseded eventReactive launchers and pollers are gone", {
+  # They started the job only while their tab was rendering. Parsing rather than
+  # grepping so the explanatory comments that name them do not count.
+  skip_unless_registry()
+  app <- file.path(APP_ROOT, "app.R")
+  skip_if_not(file.exists(app), "app.R not found")
+  code <- paste(deparse(parse(app)), collapse = " ")
+  for (sym in c("rProcess6", "rProcess7c", "processStatus6", "processStatus7c"))
+    expect_false(grepl(sym, code, fixed = TRUE), info = sym)
+})
+
 test_that("heavy steps declare a cost and cheap ones do not pretend to be free", {
   skip_unless_registry()
   for (s in gs4pb_registry()) {
