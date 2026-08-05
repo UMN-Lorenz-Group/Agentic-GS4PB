@@ -29,7 +29,7 @@ buildPipelineContext <- function(ps) {
   # mode ran, where it reported pedigree-based imputation on runs that had no
   # founders file.
   if (!is.null(ps$api_lib_source) || !is.null(ps$api_impute_mode) ||
-      !is.null(ps$api_build_params)) {
+      !is.null(ps$api_build_params) || !is.null(ps$api_impute_params)) {
     lines <- c(lines, "--- AlphaPlantImpute: How This Run Was Configured ---",
       "Describe this run from the facts below. Do NOT infer the imputation mode",
       "or any parameter from general knowledge of AlphaPlantImpute -- if a value",
@@ -40,6 +40,10 @@ buildPipelineContext <- function(ps) {
       lines <- c(lines, "Library build settings:", paste0("  ", ps$api_build_params))
     if (!is.null(ps$api_impute_mode))
       lines <- c(lines, paste0("Imputation mode: ", ps$api_impute_mode))
+    # Whether -overwrite was set decides how to read any comparison of imputed
+    # against input genotypes, so it is stated rather than left to inference.
+    if (!is.null(ps$api_impute_params))
+      lines <- c(lines, "Imputation settings:", paste0("  ", ps$api_impute_params))
     lines <- c(lines, "")
   }
   # Logs carry a "RUNNING —" prefix while a step is still going, so the header

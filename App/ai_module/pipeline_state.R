@@ -16,6 +16,7 @@ makePipelineState <- function() {
     api_build_status  = NULL,  # AlphaPlantImpute2 build log
     api_lib_source    = NULL,  # library built in-app vs uploaded .phase
     api_impute_mode   = NULL,  # population-based vs pedigree-based, and why
+    api_impute_params = NULL,  # flags actually passed to -impute, incl. -overwrite
     api_impute_status = NULL,  # AlphaPlantImpute2 imputation log
     # Genetic Data Analysis (optional)
     pc_results       = NULL,   # summary string from PC Analysis
@@ -87,6 +88,7 @@ writePipelineStateJSON <- function(ps, path) {
     api_build_status  = fmt_vec(ps$api_build_status),
     api_lib_source    = ps$api_lib_source,
     api_impute_mode   = ps$api_impute_mode,
+    api_impute_params = ps$api_impute_params,
     api_impute_status = fmt_vec(ps$api_impute_status),
     ts_opt_params     = fmt_vec(ps$ts_opt_params),
     ts_opt_results    = fmt_vec(ps$ts_opt_results),
