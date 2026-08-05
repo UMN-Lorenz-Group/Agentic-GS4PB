@@ -23,6 +23,51 @@ buildPipelineContext <- function(ps) {
   if (!is.null(ps$impute_stats) && nchar(ps$impute_stats) > 0) {
     lines <- c(lines, "--- Imputation Stats ---", ps$impute_stats, "")
   }
+
+  # AlphaPlantImpute run detail. Stated explicitly because these are the facts
+  # the assistant previously had to guess at -- most damagingly which imputation
+  # mode ran, where it reported pedigree-based imputation on runs that had no
+  # founders file.
+  if (!is.null(ps$api_lib_source) || !is.null(ps$api_impute_mode) ||
+      !is.null(ps$api_build_params)) {
+    lines <- c(lines, "--- AlphaPlantImpute: How This Run Was Configured ---",
+      "Describe this run from the facts below. Do NOT infer the imputation mode",
+      "or any parameter from general knowledge of AlphaPlantImpute -- if a value",
+      "is not stated here, say it is not recorded rather than assuming it.")
+    if (!is.null(ps$api_lib_source))
+      lines <- c(lines, paste0("Haplotype library: ", ps$api_lib_source))
+    if (!is.null(ps$api_build_params))
+      lines <- c(lines, "Library build settings:", paste0("  ", ps$api_build_params))
+    if (!is.null(ps$api_impute_mode))
+      lines <- c(lines, paste0("Imputation mode: ", ps$api_impute_mode))
+    lines <- c(lines, "")
+  }
+  # Logs carry a "RUNNING —" prefix while a step is still going, so the header
+  # says so too: a partial log read as a finished one would make the assistant
+  # report a completed imputation that is still in progress.
+  if (!is.null(ps$api_build_status) && nchar(paste(ps$api_build_status, collapse = "")) > 0) {
+    running <- any(grepl("^RUNNING", ps$api_build_status))
+    lines <- c(lines,
+      paste0("--- AlphaPlantImpute: Library Build Log ",
+             if (running) "(STILL RUNNING — not finished) ---" else "(finished) ---"),
+      ps$api_build_status, "")
+  }
+  if (!is.null(ps$api_impute_status) && nchar(paste(ps$api_impute_status, collapse = "")) > 0) {
+    running <- any(grepl("^RUNNING", ps$api_impute_status))
+    lines <- c(lines,
+      paste0("--- AlphaPlantImpute: Imputation Log ",
+             if (running) "(STILL RUNNING — not finished) ---" else "(finished) ---"),
+      ps$api_impute_status, "")
+  }
+
+  # Training-population optimisation
+  if (!is.null(ps$ts_opt_results) || !is.null(ps$ts_opt_params)) {
+    lines <- c(lines, "--- [SE] Training Population Optimisation ---")
+    if (!is.null(ps$ts_opt_params))
+      lines <- c(lines, "Settings used:", paste0("  ", ps$ts_opt_params), "")
+    if (!is.null(ps$ts_opt_results))
+      lines <- c(lines, ps$ts_opt_results, "")
+  }
   if (!is.null(ps$pc_results) && nchar(ps$pc_results) > 0) {
     lines <- c(lines, "--- [Optional] PC Analysis Results ---", ps$pc_results, "")
   }

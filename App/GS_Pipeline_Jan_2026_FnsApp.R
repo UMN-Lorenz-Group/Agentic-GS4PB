@@ -581,8 +581,95 @@ getImputedData_Num <- function(FiltGeno,nN,Dist){
 }
 
 
-getGenoData_API <- function(FiltGeno){
-  
+## Paths of the intermediate files the AlphaPlantImpute step reads and writes.
+##
+## These used to be bare filenames, i.e. resolved against the R working
+## directory, which shiny::runApp() pins to the app directory for the life of
+## the session. Under Docker/Singularity that directory lives in the container's
+## writable layer: the files are invisible from the host even when a results
+## directory is bind-mounted, and they are discarded when the container is
+## removed — taking lib.phase (expensive to rebuild) and the inputs the VCF
+## export needs with them. Everything is now addressed relative to the run's
+## output directory instead.
+apiFilePaths <- function(outDir = ".") {
+  if (is.null(outDir) || !nzchar(trimws(outDir))) outDir <- "."
+  list(
+    dir       = outDir,
+    genoFile  = file.path(outDir, "current_GenoTable.genotypes"),
+    idTabFile = file.path(outDir, "currentVCFIDTab.txt"),
+    ## AlphaPlantImpute's -out is a filename prefix it interpolates directly,
+    ## so an absolute prefix is fine and puts the .phase/.genotypes beside it.
+    libPrefix = file.path(outDir, "lib"),
+    libFile   = file.path(outDir, "lib.phase"),
+    impPrefix = file.path(outDir, "imputed_out"),
+    impFile   = file.path(outDir, "imputed_out.genotypes")
+  )
+}
+
+## Run a fallible step from inside a Shiny observer.
+##
+## An unhandled error in observe()/observeEvent() ends the whole session — the
+## user loses every dataset loaded so far, not just the step that failed. This
+## turns it into a notification and returns NULL, so the observer stops there
+## and everything already loaded survives.
+##
+## req() and validate() raise shiny.silent.error as ordinary control flow
+## ("not ready yet"), so that class is re-raised untouched — catching it would
+## turn every skipped observer into a spurious error notification.
+## Many of these steps write their status through sink(temp_file); if the step
+## throws, the matching sink() never runs and EVERY later print() in the session
+## is silently diverted into that temp file. Restoring the depth we started at
+## fixes all of those sites at once.
+withStepError <- function(what, expr) {
+  sinkDepth <- sink.number()
+
+  ## One handler, and the decision made after tryCatch has returned. Re-raising
+  ## a silent error from inside a `shiny.silent.error =` handler does NOT skip
+  ## the sibling `error =` handler of the same tryCatch — it runs too, and a
+  ## plain req() ends up reported as a step failure. Returning a tagged result
+  ## and re-signalling out here keeps the two paths genuinely separate.
+  res <- tryCatch(list(ok = TRUE, value = expr),
+                  error = function(e) list(ok = FALSE, cond = e))
+
+  while (sink.number() > sinkDepth) sink()
+
+  if (isTRUE(res$ok)) return(res$value)
+  ## req()/validate() signal shiny.silent.error as ordinary "not ready yet"
+  ## control flow. Pass it on untouched: Shiny stops the observer quietly.
+  if (inherits(res$cond, "shiny.silent.error")) stop(res$cond)
+
+  shiny::showNotification(paste0(what, " failed: ", conditionMessage(res$cond)),
+                          type = "error", duration = NULL)
+  NULL
+}
+
+## Banner for a background AlphaPlantImpute step that died.
+##
+## A finished process is not a successful one — callr reports a non-zero exit
+## status when the worker failed. The useful explanation is nearly always the
+## last few lines of the run log the caller already has, so this only adds the
+## banner and decodes the one error shape that actively misleads: reticulate
+## re-raises AlphaPlantImpute's own sys.exit() as "'SystemExit' object does not
+## support item assignment", which says nothing about the cause printed just
+## above it.
+apiFailureNote <- function(what, status = NA_integer_, log = NULL) {
+  note <- paste0("=== ", what, " FAILED",
+                 if (!is.na(status)) paste0(" (exit status ", status, ")") else "",
+                 " ===")
+  hint <- paste("The run log above stops at the point of failure;",
+                "its last lines name the cause.")
+  if (!is.null(log) && any(grepl("SystemExit", log, fixed = TRUE)))
+    hint <- paste(hint,
+                  paste("AlphaPlantImpute stopped itself; reticulate reports that as",
+                        "\"'SystemExit' object does not support item assignment\".",
+                        "Ignore that wording and read the ERROR line above it."),
+                  sep = "\n")
+  paste(note, hint, sep = "\n")
+}
+
+getGenoData_API <- function(FiltGeno, outDir = "."){
+
+    apiPaths <- apiFilePaths(outDir)
     filtGenoMat <- as.matrix(FiltGeno)
     filtGenoMat[is.na(filtGenoMat)] <- 9
     currentGenoMat <- cbind.data.frame(rownames(filtGenoMat),filtGenoMat)
@@ -601,21 +688,43 @@ getGenoData_API <- function(FiltGeno){
 
     # print(dim(vcfIDTab))
 	# print(is.data.frame(vcfIDTab))
-    write.table(vcfIDTab,"currentVCFIDTab.txt",quote=FALSE,sep="\t",row.names=FALSE,col.names=TRUE)
-	
-    write.table(currentGenoMat,"current_GenoTable.genotypes",quote=FALSE,sep=" ",row.names=FALSE,col.names=FALSE)
- 
+    write.table(vcfIDTab,apiPaths$idTabFile,quote=FALSE,sep="\t",row.names=FALSE,col.names=TRUE)
+
+    write.table(currentGenoMat,apiPaths$genoFile,quote=FALSE,sep=" ",row.names=FALSE,col.names=FALSE)
+
 }
 
 #####
 
-getImpGenoData_API <- function(vcfIDTab){
-    
+getImpGenoData_API <- function(vcfIDTab, outDir = "."){
+
+	apiPaths <- apiFilePaths(outDir)
 	# vcfIDTab_DF <- as.data.frame(vcfIDTab)
-    genoImp <-  read.table("imputed_out.genotypes",sep=" ",header=FALSE)
-	vcfIDTab_DF <- as.data.frame(read.table("currentVCFIDTab.txt",sep="\t",header=TRUE))
-	
-	## Add check to verify that the dimensions match and send a message to the app.   
+	if (!file.exists(apiPaths$impFile))
+	  stop("No imputed genotypes at '", apiPaths$impFile,
+	       "'. Run the AlphaPlantImpute step first.", call. = FALSE)
+	if (!file.exists(apiPaths$idTabFile))
+	  stop("No marker table at '", apiPaths$idTabFile, "'.", call. = FALSE)
+
+    genoImp <-  read.table(apiPaths$impFile,sep=" ",header=FALSE)
+	vcfIDTab_DF <- as.data.frame(read.table(apiPaths$idTabFile,sep="\t",header=TRUE))
+
+	## The same positional-matching hazard getImpGenoData_API_VCF() guards
+	## against: AlphaGenes .genotypes carries no marker names, so column i is
+	## row i of the marker table and a count mismatch misattributes every
+	## genotype. It also catches the case that actually bit — an imputed_out
+	## left behind by an earlier run on a different VCF, which looks perfectly
+	## valid until the column names are assigned.
+	n_marker_cols <- ncol(genoImp) - 1L
+	if (n_marker_cols != nrow(vcfIDTab_DF))
+	  stop(sprintf(paste0(
+	    "Imputed genotypes have %d marker columns but the marker table has %d ",
+	    "rows, so they are not from the same run. This usually means '%s' is ",
+	    "left over from an earlier imputation on a different marker set. ",
+	    "Re-run the AlphaPlantImpute build and impute steps to regenerate it."),
+	    n_marker_cols, nrow(vcfIDTab_DF), apiPaths$impFile), call. = FALSE)
+
+	## Add check to verify that the dimensions match and send a message to the app.
 	genoImpDF <- as.data.frame(genoImp[,-1])
     rownames(genoImpDF) <- genoImp[,1]
 	colnames(genoImpDF) <- as.vector(unlist(vcfIDTab_DF[,"SNPID"]))
@@ -628,6 +737,185 @@ getImpGenoData_API <- function(vcfIDTab){
 	
 	# print(dim(genoImpDFOut))
     return(as_tibble(genoImpDFOut_Sort))
+}
+
+######
+
+## Meta ("##") lines of a VCF, i.e. the header to carry over to an exported
+## file. Only the head is read: there is no reason to parse a multi-megabyte
+## genotype block to obtain it. The "#CHROM" line is deliberately NOT returned —
+## it lists the original samples, and an imputed table generally has fewer, so
+## it is regenerated by getImpGenoData_API_VCF().
+getVCFHeader <- function(infileVCF, max_lines = 10000L) {
+  if (is.null(infileVCF) || !file.exists(infileVCF))
+    stop("VCF not found: ", infileVCF, call. = FALSE)
+  con <- file(infileVCF, open = "r")
+  on.exit(close(con), add = TRUE)
+  header <- character(0)
+  for (i in seq_len(max_lines)) {
+    line <- readLines(con, n = 1L, warn = FALSE)
+    if (!length(line)) break
+    if (startsWith(line, "##")) { header <- c(header, line); next }
+    break
+  }
+  header
+}
+
+## Write the AlphaPlantImpute-imputed genotype table back out as a VCF, reusing
+## the header of the VCF the user uploaded.
+##
+## genoImp      data.frame as read from imputed_out.genotypes: column 1 is the
+##              sample ID, the rest are markers in file order, coded 0/1/2 with
+##              9 for missing.
+## vcfIDTab_DF  marker table in the SAME order, columns SNPID/Chrom/Position/
+##              REF/ALT — i.e. currentVCFIDTab.txt as written by getGenoData_API().
+## Header       character vector of "##" lines from getVCFHeader().
+##
+## ID column: the marker name when the source VCF supplied one, CHROM-POS when
+## it did not (empty, NA, or the VCF placeholder ".").
+##
+## keep_multiallelic = FALSE drops markers whose ALT lists more than one allele:
+## a 0/1/2 dosage cannot say which alternate allele a call refers to, so writing
+## them would assert something the data does not contain. Drops are counted in
+## the returned "export" attribute rather than passing silently.
+getImpGenoData_API_VCF <- function(genoImp,
+                                   vcfIDTab_DF,
+                                   Header,
+                                   outFile,
+                                   keep_multiallelic = FALSE,
+                                   drop_unknown_ref  = FALSE,
+                                   align_contigs     = TRUE,
+                                   het_code = c("1/0", "0/1")) {
+
+  het_code <- match.arg(het_code)
+  vcfIDTab_DF <- as.data.frame(vcfIDTab_DF, stringsAsFactors = FALSE)
+
+  need <- c("SNPID", "Chrom", "Position", "REF", "ALT")
+  miss <- setdiff(need, names(vcfIDTab_DF))
+  if (length(miss))
+    stop("vcfIDTab_DF is missing column(s): ", paste(miss, collapse = ", "),
+         call. = FALSE)
+
+  # AlphaGenes .genotypes carries no marker names — markers are matched by
+  # position — so a count mismatch would attribute every genotype to the wrong
+  # marker without any visible symptom. Fail here instead.
+  n_marker_cols <- ncol(genoImp) - 1L
+  if (n_marker_cols != nrow(vcfIDTab_DF))
+    stop(sprintf(paste0(
+      "Imputed table has %d marker columns but the marker table has %d rows. ",
+      "Markers are matched by position, so this mismatch would silently ",
+      "attribute every genotype to the wrong marker. Regenerate ",
+      "currentVCFIDTab.txt from the same filtered genotypes that produced ",
+      "current_GenoTable.genotypes."), n_marker_cols, nrow(vcfIDTab_DF)),
+      call. = FALSE)
+
+  ## genotypes: samples x markers -> markers x samples, then recode in one pass
+  genoImpDF <- as.data.frame(genoImp[, -1, drop = FALSE])
+  rownames(genoImpDF) <- as.character(genoImp[[1]])
+  colnames(genoImpDF) <- as.character(vcfIDTab_DF$SNPID)
+  gt <- t(genoImpDF)
+  storage.mode(gt) <- "character"
+
+  out <- matrix("./.", nrow = nrow(gt), ncol = ncol(gt), dimnames = dimnames(gt))
+  out[gt == "0"] <- "0/0"
+  out[gt == "1"] <- het_code
+  out[gt == "2"] <- "1/1"
+  # 9 and NA both mean missing and are already "./."
+
+  unknown <- setdiff(unique(as.vector(gt)), c("0", "1", "2", "9", NA))
+  if (length(unknown))
+    warning("Unexpected genotype code(s) written as ./. : ",
+            paste(utils::head(unknown, 5), collapse = ", "), call. = FALSE)
+
+  chrom <- as.character(vcfIDTab_DF$Chrom)
+  pos   <- as.character(vcfIDTab_DF$Position)
+
+  # TASSEL reports chromosomes in its own casing ("GM01") which need not match
+  # the contig IDs declared in the source header ("##contig=<ID=Gm01>"). Writing
+  # the body in one casing under a header that declares the other produces a VCF
+  # referencing undeclared contigs: rTASSEL accepts it, bcftools and other strict
+  # readers do not. Re-case to whatever the header declares, matching
+  # case-insensitively; anything with no counterpart is left untouched.
+  n_recased <- 0L
+  if (align_contigs && length(Header)) {
+    ctg <- sub(".*ID=([^,>]+).*", "\\1", grep("^##contig", Header, value = TRUE))
+    if (length(ctg)) {
+      hit <- match(tolower(chrom), tolower(ctg))
+      ok  <- !is.na(hit) & chrom != ctg[hit]
+      n_recased <- sum(ok)
+      chrom[ok] <- ctg[hit[ok]]
+    }
+  }
+
+  # A VCF cannot express an unknown reference base, so markers whose REF is not
+  # a concrete allele yield genotypes that will not read back. Counted here and
+  # reported to the caller rather than passing unnoticed.
+  bad_ref <- !toupper(trimws(as.character(vcfIDTab_DF$REF))) %in% c("A","C","G","T")
+
+  id      <- trimws(as.character(vcfIDTab_DF$SNPID))
+  blankID <- is.na(id) | !nzchar(id) | id == "."
+  id[blankID] <- paste(chrom[blankID], pos[blankID], sep = "-")
+
+  vcf <- data.frame(
+    `#CHROM` = chrom, POS = pos, ID = id,
+    REF = as.character(vcfIDTab_DF$REF),
+    ALT = as.character(vcfIDTab_DF$ALT),
+    QUAL = ".", FILTER = "PASS", INFO = ".", FORMAT = "GT",
+    stringsAsFactors = FALSE, check.names = FALSE
+  )
+  vcf <- cbind(vcf, as.data.frame(out, stringsAsFactors = FALSE),
+               stringsAsFactors = FALSE)
+
+  n_alt      <- lengths(strsplit(vcf$ALT, ",", fixed = TRUE))
+  n_multi    <- sum(n_alt > 1L, na.rm = TRUE)
+  n_bad_ref  <- sum(bad_ref)
+  keep_rows  <- rep(TRUE, nrow(vcf))
+  if (!keep_multiallelic) keep_rows <- keep_rows & (n_alt <= 1L)
+  if (drop_unknown_ref)   keep_rows <- keep_rows & !bad_ref
+  if (!all(keep_rows))    vcf <- vcf[keep_rows, , drop = FALSE]
+
+  suppressWarnings(pos_num <- as.numeric(vcf$POS))
+  vcf <- vcf[order(vcf$`#CHROM`, if (anyNA(pos_num)) vcf$POS else pos_num), ,
+             drop = FALSE]
+
+  con <- file(outFile, open = "wt")
+  on.exit(close(con), add = TRUE)
+  if (length(Header)) writeLines(Header, con)
+  writeLines(paste(names(vcf), collapse = "\t"), con)
+  utils::write.table(vcf, con, sep = "\t", quote = FALSE,
+                     row.names = FALSE, col.names = FALSE)
+
+  attr(vcf, "export") <- list(
+    file = outFile,
+    n_markers_written = nrow(vcf),
+    n_markers_input   = nrow(vcfIDTab_DF),
+    n_multiallelic_dropped = if (keep_multiallelic) 0L else n_multi,
+    n_unknown_ref = n_bad_ref,
+    n_unknown_ref_dropped = if (drop_unknown_ref) n_bad_ref else 0L,
+    n_contigs_recased = n_recased,
+    n_samples = ncol(out),
+    n_id_from_chrompos = sum(blankID),
+    header_lines = length(Header),
+    het_code = het_code)
+  invisible(vcf)
+}
+
+## App-facing wrapper: reads the two files the imputation step already left in
+## the run's output directory and takes the header from the uploaded VCF.
+exportImputedVCF <- function(infileVCF, outFile, outDir = ".",
+                             genoFile  = apiFilePaths(outDir)$impFile,
+                             idTabFile = apiFilePaths(outDir)$idTabFile, ...) {
+  if (!file.exists(genoFile))
+    stop("No imputed genotypes at '", genoFile,
+         "'. Run the AlphaPlantImpute step first.", call. = FALSE)
+  if (!file.exists(idTabFile))
+    stop("No marker table at '", idTabFile, "'.", call. = FALSE)
+
+  getImpGenoData_API_VCF(
+    genoImp     = utils::read.table(genoFile, sep = " ", header = FALSE),
+    vcfIDTab_DF = utils::read.table(idTabFile, sep = "\t", header = TRUE),
+    Header      = getVCFHeader(infileVCF),
+    outFile     = outFile, ...)
 }
 
 ######
@@ -3858,11 +4146,38 @@ getCombinedTab_V0 <- function(outputListME,TraitME,IDColsME,IDColME,fitEnvCov){
   }
 
 
+## Canonical ME model labels -- single source of truth.
+##
+## The same three models were previously named three different ways: the app
+## dropdown said "Homogeneous Variance (G+E+GxE)", ME CV tables said
+## "G+E+GxE", and ME GP tables and plots said "MDs". Users had to translate
+## between vocabularies, and the labels were defined separately in
+## getCombinedTab() and getModelPredictiveAbilityPlots(), which had already
+## drifted -- the plot function never handled the reaction-norm case, so
+## reaction-norm runs produced plots labelled EMM/EMDs/EMDe while the matching
+## table said RN-MM/RN-MDs/RN-MDe.
+##
+## Everything now uses the explicit notation that names the terms in the model,
+## which is what ME CV already reported:
+##   base            G+E            G+E+GxE            G+E+GxEi
+##   + W kernel      G+E+W          G+E+GxE+W          G+E+GxEi+W
+##   + reaction norm G+E+W+GxW      G+E+GxE+W+GxW      G+E+GxEi+W+GxW
+## where W is the environmental-covariate kernel and GxW the genotype x
+## environmental-covariate (reaction norm) term. Reaction norm implies W.
+##
+## Legacy BGGE codes, for reading older outputs: MM = G+E, MDs = G+E+GxE,
+## MDe = G+E+GxEi, with E* adding W and RN-* adding W+GxW.
+getMEModelLabels <- function(fitEnvCov = FALSE, reaction = FALSE) {
+  base <- c("G+E", "G+E+GxE", "G+E+GxEi")
+  if (isTRUE(reaction))    return(paste0(base, "+W+GxW"))
+  if (isTRUE(fitEnvCov))   return(paste0(base, "+W"))
+  base
+}
+
 getCombinedTab <- function(outputListME, TraitME, IDColsME, IDColME,envVar,fitEnvCov,reaction) {
 
   # 1) Model labels
-  if(fitEnvCov){ Models <-c("EMM","EMDs","EMDe")} else { Models <-c("MM","MDs","MDe")}
-  if(reaction){ Models <-  c("RN-MM","RN-MDs","RN-MDe")}
+  Models <- getMEModelLabels(fitEnvCov, reaction)
 
   Pred_Out <- outputListME$preds
   nTraits  <- length(TraitME)
@@ -4006,15 +4321,16 @@ getCombinedTab <- function(outputListME, TraitME, IDColsME, IDColME,envVar,fitEn
 
 
 ####
-getModelPredictiveAbilityPlots <- function(outputListME,TraitME,IDColsME,IDColME,fitEnvCov,nModel,outDirPath){
- 
+## `reaction` is added last with a default so existing positional calls keep
+## working. Without it this function had no reaction-norm branch, so a
+## reaction-norm run produced plots titled and saved as EMM/EMDs/EMDe while the
+## matching prediction table said RN-MM/RN-MDs/RN-MDe -- the same model under
+## two different names, one of them wrong.
+getModelPredictiveAbilityPlots <- function(outputListME,TraitME,IDColsME,IDColME,fitEnvCov,nModel,outDirPath,reaction=FALSE){
+
  print("PlotFnCall_In")
  library(dplyr)
- if(fitEnvCov==FALSE){
-  Models <- c("MM","MDs","MDe")
- }else if(fitEnvCov == TRUE){
-  Models <- c("EMM","EMDs","EMDe")
- }
+ Models <- getMEModelLabels(fitEnvCov, reaction)
   nTraits <- length(TraitME)
   
   #for(nTrt in 1:nTraits){

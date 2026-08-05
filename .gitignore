@@ -8,6 +8,16 @@
 *.env
 !.env.example
 
+# R environment files — these hold ANTHROPIC_API_KEY in plaintext. Never commit.
+# Both .Renviron files at the repo root and under App/ carry a live key and were
+# previously untracked but NOT ignored, i.e. one `git add -A` from being
+# committed. Keys have reached a pushed remote from a sibling repo this way.
+.Renviron
+.Env
+# renv's own .Renviron is config, carries no secrets, and is already tracked —
+# re-included so the rule above cannot silently drop it from the repo.
+!App/renv/.Renviron
+
 # Archived old pipeline versions
 App/ArXiv/
 

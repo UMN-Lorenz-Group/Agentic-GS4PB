@@ -3,54 +3,25 @@
 source("ai_module/system_prompt.R",   local = TRUE)
 source("ai_module/context_builder.R", local = TRUE)
 
-# ── Multimodal helper — direct httr2 call to Claude Messages API ─────────────
-# Used when a staged image is present; bypasses ellmer (text-only).
-# Returns a promise that resolves to the assistant response string.
-call_claude_multimodal <- function(text, img) {
-  api_key <- Sys.getenv("ANTHROPIC_API_KEY")
-  if (!nzchar(api_key)) stop("ANTHROPIC_API_KEY environment variable is not set.")
+# promises' infix operators are used in send_message. app.R happens to attach
+# promises through its mass library() sweep, but depending on that makes this
+# module silently fragile — sourced anywhere that sweep has not run (a test
+# harness, a smaller app), send_message dies with "could not find function
+# %...!%" the first time a user sends a message. Import them explicitly.
+`%...>%` <- promises::`%...>%`
+`%...!%` <- promises::`%...!%`
 
-  body <- list(
-    # Same model as the text-only ellmer path — see initSharedChat(). Both paths
-    # must read GS4PB_CHAT_MODEL or image chats would silently run on a
-    # different model than text chats.
-    model      = Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8"),
-    max_tokens = 8096,
-    system     = gs4pb_system_prompt(),
-    messages   = list(
-      list(
-        role    = "user",
-        content = list(
-          list(
-            type   = "image",
-            source = list(
-              type       = "base64",
-              media_type = img$mime,
-              data       = img$b64
-            )
-          ),
-          list(
-            type = "text",
-            text = text
-          )
-        )
-      )
-    )
-  )
-
-  req <- httr2::request("https://api.anthropic.com/v1/messages") |>
-    httr2::req_headers(
-      "x-api-key"         = api_key,
-      "anthropic-version" = "2023-06-01",
-      "content-type"      = "application/json"
-    ) |>
-    httr2::req_body_json(body)
-
-  promises::future_promise({
-    resp <- httr2::req_perform(req)
-    parsed <- httr2::resp_body_json(resp)
-    parsed$content[[1]]$text
-  })
+# ── Image content for a chat turn ────────────────────────────────────────────
+# Images go through ellmer, exactly like text. This used to be a separate direct
+# httr2 request to the Messages API, which sent only the system prompt and the
+# single image+question: every image turn silently dropped the conversation
+# history, and the model had to be configured in two places. ellmer's provider
+# encodes ContentImageInline as an `image` block, so one path now serves both.
+#
+# ContentImageInline (not content_image_file) because the latter always resizes
+# and so requires the magick package; the app already has the base64 in hand.
+img_content <- function(img) {
+  ellmer::ContentImageInline(type = img$mime, data = img$b64)
 }
 
 # ── MIME type helper ─────────────────────────────────────────────────────────
@@ -64,6 +35,41 @@ mime_from_ext <- function(path) {
     webp = "image/webp",
     "image/png"   # fallback
   )
+}
+
+# ── Auto-attach the ME GP plot the user is currently viewing ─────────────────
+# The ME genomic-prediction tab shows one predictive-ability plot at a time,
+# chosen from the model dropdown. Without this the assistant only ever saw the
+# file path, so "why does this plot look like that?" could not be answered from
+# the figure itself. A manually uploaded image always wins over this.
+#
+# Only the plot on screen is attached, never all of them: one 760x760 PNG is a
+# few hundred tokens, and the remaining models' plots are listed by path in the
+# context if the user wants to ask about them.
+#
+# A given plot is attached once. The conversation history is shared and
+# persistent, so re-sending the same image on every subsequent turn would pile
+# up identical copies and grow the cost of the conversation without adding
+# anything -- the model can still see the earlier one. Switching model, or
+# re-running the prediction, produces a new path and so attaches again.
+#
+# Both reads are isolated: this runs inside the chat-input observer, so taking a
+# reactive dependency on the value written below would make the observer
+# re-trigger itself.
+autoAttachPlot <- function(ps) {
+  p <- shiny::isolate(ps$me_gp_current_plot)
+  if (is.null(p) || !nzchar(p) || !file.exists(p)) return(NULL)
+  if (identical(shiny::isolate(ps$last_auto_plot), p)) return(NULL)
+  img <- tryCatch(
+    list(mime     = mime_from_ext(p),
+         b64      = base64enc::base64encode(p),
+         filename = basename(p),
+         path     = p,
+         auto     = TRUE),
+    error = function(e) NULL
+  )
+  if (!is.null(img)) ps$last_auto_plot <- p
+  img
 }
 
 # ── Shared chat state — call once from server() in app.R ─────────────────────
@@ -242,6 +248,12 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
         paste0(
           '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
           ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
+          # Say when the app attached the plot rather than the user, so the
+          # thumbnail is not mistaken for something they uploaded.
+          if (isTRUE(turn$image$auto))
+            paste0("\n\n*<small>Attached automatically: the ME prediction plot on screen (",
+                   turn$image$filename, ")</small>*")
+          else "",
           "\n\n", turn$content
         )
       } else {
@@ -374,6 +386,9 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
       ctx       <- buildPipelineContext(ps)
       full      <- paste0(ctx, "\n\nUser question: ", user_text)
       img       <- shiny::isolate(staged_img())
+      # Nothing uploaded → attach the ME GP plot the user is looking at, if any,
+      # so questions about "this plot" are answered from the actual figure.
+      if (is.null(img)) img <- autoAttachPlot(ps)
       user_turn <- list(role = "user", content = user_text, image = img)
       new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
       ps$chat_history(new_h)
@@ -397,22 +412,19 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
         append_msg(err_turn)
       }
 
-      if (is.null(img)) {
-        # Text-only path — use ellmer
-        # Credential checks fire synchronously inside chat_async (before the
-        # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
-        fut <- tryCatch(
-          ps$chat_client$chat_async(full),
-          error = function(e) {
-            emit_error(paste0("Could not start request: ", conditionMessage(e)))
-            NULL
-          }
-        )
-        if (!is.null(fut)) fut %...>% on_response %...!% on_error
-      } else {
-        # Multimodal path — direct httr2 call
-        call_claude_multimodal(full, img) %...>% on_response %...!% on_error
-      }
+      # One path for text and images alike: ellmer keeps the conversation
+      # history, so an image turn no longer resets the conversation.
+      # Credential checks fire synchronously inside chat_async (before the
+      # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
+      fut <- tryCatch(
+        if (is.null(img)) ps$chat_client$chat_async(full)
+        else              ps$chat_client$chat_async(img_content(img), full),
+        error = function(e) {
+          emit_error(paste0("Could not start request: ", conditionMessage(e)))
+          NULL
+        }
+      )
+      if (!is.null(fut)) fut %...>% on_response %...!% on_error
     }
 
     # ── Navigate to AI tab: replay history then trigger welcome if first time ─
@@ -704,6 +716,12 @@ floatingChatServer <- function(id, ps) {
         paste0(
           '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
           ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
+          # Say when the app attached the plot rather than the user, so the
+          # thumbnail is not mistaken for something they uploaded.
+          if (isTRUE(turn$image$auto))
+            paste0("\n\n*<small>Attached automatically: the ME prediction plot on screen (",
+                   turn$image$filename, ")</small>*")
+          else "",
           "\n\n", turn$content
         )
       } else {
@@ -782,6 +800,9 @@ floatingChatServer <- function(id, ps) {
       ctx       <- buildPipelineContext(ps)
       full      <- paste0(ctx, "\n\nUser question: ", user_text)
       img       <- shiny::isolate(staged_img())
+      # Nothing uploaded → attach the ME GP plot the user is looking at, if any,
+      # so questions about "this plot" are answered from the actual figure.
+      if (is.null(img)) img <- autoAttachPlot(ps)
       user_turn <- list(role = "user", content = user_text, image = img)
       new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
       ps$chat_history(new_h)

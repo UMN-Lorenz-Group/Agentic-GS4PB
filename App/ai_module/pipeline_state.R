@@ -9,6 +9,14 @@ makePipelineState <- function() {
     filt1_stats      = NULL,
     filt2_stats      = NULL,
     impute_stats     = NULL,
+    # AlphaPlantImpute (API) run detail. Without these the assistant knew only
+    # that imputation happened, not how — and filled the gap by guessing, e.g.
+    # reporting pedigree-based imputation when no founders file was supplied.
+    api_build_params  = NULL,  # haplotype-library build settings actually used
+    api_build_status  = NULL,  # AlphaPlantImpute2 build log
+    api_lib_source    = NULL,  # library built in-app vs uploaded .phase
+    api_impute_mode   = NULL,  # population-based vs pedigree-based, and why
+    api_impute_status = NULL,  # AlphaPlantImpute2 imputation log
     # Genetic Data Analysis (optional)
     pc_results       = NULL,   # summary string from PC Analysis
     gmat_results     = NULL,   # summary string from Genomic Kinship G matrix
@@ -16,6 +24,13 @@ makePipelineState <- function() {
     # Enviromics Analysis (optional / standalone)
     ec_data_summary  = NULL,   # summary string from downloaded NASA POWER EC data table
     envk_results     = NULL,   # summary string from environmental kinship matrix (KE)
+    # Training-population optimisation (SE workflow, optional but consequential:
+    # it decides which lines are phenotyped). Previously absent from the state
+    # entirely, so the assistant could not say whether optimisation had been run,
+    # with what settings, or whether it beat a random set.
+    ts_opt_params  = NULL,   # candidate/training sizes, criterion, GA settings
+    ts_opt_results = NULL,   # predictive ability: optimal vs random set
+    ts_opt_status  = NULL,   # optimisation log
     # Single-environment workflow
     se_merge_stats   = NULL,
     se_cv_results    = NULL,
@@ -32,7 +47,10 @@ makePipelineState <- function() {
     me_gp_models     = NULL,   # model labels for this run (MM/MDs/MDe, E*, or RN-*)
     me_gp_table_path = NULL,   # combined prediction table written to the results folder
     me_gp_plot_dir   = NULL,   # per-run subfolder holding this run's plots
-    me_gp_plots      = NULL,   # one predictive-ability PNG per model
+    me_gp_plots      = NULL,   # one predictive-ability PNG per model, in model order
+    me_gp_current_plot  = NULL, # the PNG for the model currently on screen
+    me_gp_current_model = NULL, # label of the model currently on screen
+    last_auto_plot      = NULL, # last plot auto-attached to a chat turn
     # Multi-trait workflow (single-environment)
     mt_cv_results      = NULL,
     mt_cv_scheme       = NULL,
@@ -65,6 +83,14 @@ writePipelineStateJSON <- function(ps, path) {
     filt1_stats      = ps$filt1_stats,
     filt2_stats      = ps$filt2_stats,
     impute_stats     = ps$impute_stats,
+    api_build_params  = fmt_vec(ps$api_build_params),
+    api_build_status  = fmt_vec(ps$api_build_status),
+    api_lib_source    = ps$api_lib_source,
+    api_impute_mode   = ps$api_impute_mode,
+    api_impute_status = fmt_vec(ps$api_impute_status),
+    ts_opt_params     = fmt_vec(ps$ts_opt_params),
+    ts_opt_results    = fmt_vec(ps$ts_opt_results),
+    ts_opt_status     = fmt_vec(ps$ts_opt_status),
     pc_results        = fmt_vec(ps$pc_results),
     gmat_results      = fmt_vec(ps$gmat_results),
     gmat_tune_results = fmt_vec(ps$gmat_tune_results),
