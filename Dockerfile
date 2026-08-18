@@ -171,8 +171,8 @@ RUN python3.12 -m venv /srv/shiny-server/renv/python/virtualenvs/renv-python-3.1
 # renv's .Rprofile sandboxes the library path and hides packages installed to site-library.
 RUN rm -f /srv/shiny-server/.Rprofile
 
-EXPOSE 8080
+EXPOSE 3838
 EXPOSE 8081
 
-# Pass API key at runtime: docker run -e ANTHROPIC_API_KEY=sk-ant-... -p 8080:8080 gs4pb-ai
-CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server\", host = \"0.0.0.0\", port = 8080)"]
+# Pass API key at runtime: docker run -e ANTHROPIC_API_KEY=sk-ant-... -p 3838:3838 gs4pb-ai
+CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server\", host = \"0.0.0.0\", port = 3838)"]
