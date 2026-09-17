@@ -84,6 +84,14 @@ class_annotations <- function(class, title) {
 #   request_prefill(step_id, params) — record a prefill intent
 #   propose(proposal)                — hand a pending proposal to the UI; must
 #                                      return it with an id assigned
+#   plan_store                       — list(get, set) for the one current plan
+#                                      (plans.R); the chat module backs it with
+#                                      a reactiveVal
+#   propose_plan(plan)               — hand a validated plan to the UI for
+#                                      approval; returns it with an id
+#   runner                           — makePlanRunner(), for cancel_plan
+#   cancel_job(ticket)               — kill a job by ticket (jm_cancel bound
+#                                      to the app's job manager)
 #   log(entry)                       — tool-gate decisions (verdict, code, level)
 #   run_log                          — a makeRunLog() the step dispatcher and
 #                                      approvals append to (optional)
@@ -95,8 +103,16 @@ agent_ctx <- function(step_ctx,
                       request_prefill  = function(step_id, params) invisible(NULL),
                       propose          = function(p) { if (is.null(p$id)) p$id <- "P?"; p },
                       log              = function(entry) invisible(NULL),
-                      run_log          = NULL) {
+                      run_log          = NULL,
+                      plan_store       = NULL,
+                      propose_plan     = function(p) { if (is.null(p$id)) p$id <- "PL?"; p },
+                      runner           = NULL,
+                      cancel_job       = function(ticket) invisible(NULL)) {
   force(step_ctx); force(registry)
+  if (is.null(plan_store)) {
+    .p <- NULL
+    plan_store <- list(get = function() .p, set = function(p) .p <<- p)
+  }
   list(step_ctx = step_ctx, registry = registry,
        policy = if (is.function(policy)) policy else function() policy,
        world = world,
@@ -104,7 +120,11 @@ agent_ctx <- function(step_ctx,
        request_prefill = request_prefill,
        propose = propose,
        log = log,
-       run_log = run_log)
+       run_log = run_log,
+       plan_store = plan_store,
+       propose_plan = propose_plan,
+       runner = runner,
+       cancel_job = cancel_job)
 }
 
 # Map a tool name to the action class the governor should judge it by. run_step
@@ -119,7 +139,10 @@ GS4PB_TOOL_CLASSES <- c(
   get_autonomy         = "read",
   navigate_to          = "navigate",
   set_parameters       = "prefill",
-  run_step             = "(step)"
+  run_step             = "(step)",
+  propose_plan         = "plan",
+  get_plan_status      = "read",
+  cancel_plan          = "plan_control"
 )
 
 # The class a tool request should be judged by, given its arguments. Returns
@@ -366,8 +389,110 @@ gs4pb_agent_tools <- function(actx) {
     annotations = class_annotations("compute_heavy", "Run a pipeline step")
   )
 
+  # -- plans (L3) -------------------------------------------------------------
+  # propose_plan is always intercepted by the gate: the `plan` class confirms
+  # at L3/L4 and is denied below, so this body runs only if a future level ever
+  # makes plans `auto`. It then does what the gate does, minus the card.
+  t_plan <- ellmer::tool(
+    function(goal, steps) {
+      out <- propose_plan_from_args(list(goal = goal, steps = steps), actx)
+      if (!isTRUE(out$ok)) return(list(ok = FALSE, code = out$code, error = out$reason, fix = out$fix))
+      p <- actx$propose_plan(out$plan)
+      list(ok = TRUE, plan_id = p$id, note = "Plan posted for approval.")
+    },
+    description = paste(
+      "Propose an ordered multi-step plan for the user to approve ONCE; after",
+      "approval the app runs the steps itself, pausing where checkpoint_after is",
+      "set and halting on any failure. Only available at autonomy L3 or higher.",
+      "Call describe_step for each step first so the parameters are sensible.",
+      "The call is rejected with a plan id once the plan is shown to the user;",
+      "do not call it again for the same goal — summarise the plan and wait.",
+      "Prefer a checkpoint after a cross-validation step so the user can review",
+      "results before prediction runs."),
+    name = "propose_plan",
+    arguments = list(
+      goal  = ellmer::type_string("One sentence: what the plan achieves."),
+      steps = ellmer::type_array(
+        ellmer::type_object(
+          step_id          = ellmer::type_string("Registry id of the step, e.g. 'me_cv'."),
+          parameters       = ellmer::type_object(
+            .description = "Parameter overrides for this step. Omit to use what is on screen.",
+            .additional_properties = TRUE, .required = FALSE),
+          checkpoint_after = ellmer::type_boolean(
+            "Pause for the user's review after this step. Default FALSE.", required = FALSE)
+        ),
+        "The steps, in execution order (max 6)."
+      )
+    ),
+    annotations = class_annotations("compute_heavy", "Propose a multi-step plan")
+  )
+
+  t_plan_status <- ellmer::tool(
+    function() {
+      p <- actx$plan_store$get()
+      if (is.null(p)) return(list(active = FALSE, note = "No plan has been proposed this session."))
+      list(active = plan_is_live(p), id = p$id, status = p$status, goal = p$goal,
+           current_step = p$current, n_steps = length(p$steps),
+           steps = lapply(p$steps, function(s) list(
+             index = s$index, step = s$step_id, status = s$status,
+             checkpoint_after = s$checkpoint_after, ticket = s$ticket, message = s$message)),
+           halted_because = if (identical(p$status, "halted")) p$reason else NULL,
+           code = p$code)
+    },
+    description = "Where the current plan stands: status, current step, per-step outcomes.",
+    name = "get_plan_status",
+    annotations = class_annotations("read", "Read plan status")
+  )
+
+  t_plan_cancel <- ellmer::tool(
+    function(reason = NULL) {
+      if (is.null(actx$runner))
+        return(list(ok = FALSE, error = "No plan runner in this session."))
+      res <- pr_cancel(actx$runner, reason, cancel_job = actx$cancel_job)
+      if (isTRUE(res$ok)) list(ok = TRUE, plan_id = res$plan$id, status = res$plan$status)
+      else list(ok = FALSE, code = res$code, error = res$message)
+    },
+    description = paste(
+      "Cancel the running plan (and the job it is waiting on). Use when the user",
+      "asks to stop, or when you learn something that makes the remaining steps",
+      "pointless. Never needs approval."),
+    name = "cancel_plan",
+    arguments = list(reason = ellmer::type_string("Why, in a few words.", required = FALSE)),
+    annotations = class_annotations("plan_control", "Cancel the running plan")
+  )
+
   list(t_state, t_steps, t_describe, t_results, t_autonomy,
-       t_navigate, t_prefill, t_run)
+       t_navigate, t_prefill, t_run, t_plan, t_plan_status, t_plan_cancel)
+}
+
+# Build and validate a plan from propose_plan's arguments. Shared by the gate
+# (the normal path) and the tool body. Budget and deadline headroom come from
+# the governor's policy and world, the same numbers autonomy_check() uses.
+propose_plan_from_args <- function(args, actx) {
+  steps <- args$steps
+  if (is.null(steps) || !length(steps))
+    return(plan_fail("EMPTY_PLAN", "The plan has no steps."))
+  steps <- lapply(steps, function(s) list(
+    step_id          = s$step_id,
+    overrides        = as.list(s$parameters %||% list()),
+    checkpoint_after = isTRUE(s$checkpoint_after)))
+
+  cur <- actx$plan_store$get()
+  if (plan_is_live(cur))
+    return(plan_fail("PLAN_ACTIVE",
+                     paste0("Plan ", cur$id, " is still ", cur$status, "."),
+                     "Cancel it (cancel_plan) or wait for it to finish before proposing another."))
+
+  pol   <- actx$policy()
+  world <- tryCatch(actx$world(), error = function(e) list())
+  budget_left <- if (!is.null(pol$budget$max_total_minutes))
+    pol$budget$max_total_minutes - (world$minutes_used %||% 0) else NULL
+  deadline_left <- if (!is.null(pol$budget$deadline))
+    as.numeric(difftime(pol$budget$deadline, world$now %||% Sys.time(), units = "mins")) else NULL
+
+  plan_validate(new_plan(NULL, args$goal %||% "", steps),
+                actx$step_ctx, actx$registry,
+                budget_left = budget_left, deadline_left = deadline_left)
 }
 
 # ── Registration + governor enforcement ──────────────────────────────────────
@@ -439,9 +564,32 @@ register_gs4pb_tools <- function(chat, actx, tools = NULL) {
                   code = v$code, level = v$level, step = step$id))
     if (!isTRUE(v$allowed)) ellmer::tool_reject(format(v))
 
+    if (identical(v$verdict, "confirm") && identical(nm, "propose_plan")) {
+      out <- propose_plan_from_args(args, actx)
+      if (!isTRUE(out$ok)) {
+        actx$log(list(tool = nm, class = cls, verdict = "deny", code = out$code,
+                      reason = out$reason, level = v$level))
+        ellmer::tool_reject(paste0("Plan not proposed: ", out$reason,
+                                   if (!is.null(out$fix)) paste0(" ", out$fix) else ""))
+      }
+      p <- actx$propose_plan(out$plan)
+      if (!is.null(actx$run_log))
+        rl_append(actx$run_log, "plan_proposed", plan_id = p$id, goal = p$goal,
+                  n_steps = length(p$steps), minutes = out$total_minutes,
+                  source = "agent", level = v$level)
+      actx$log(list(tool = nm, class = cls, verdict = "confirm", code = "PROPOSED",
+                    level = v$level, plan_id = p$id))
+      ellmer::tool_reject(paste0(
+        "Plan ", p$id, " (", length(p$steps), " steps, ~", out$total_minutes,
+        " min) has been shown to the user for approval; it runs only if they ",
+        "approve, and then the app runs every step itself. Do NOT call ",
+        "propose_plan or run_step for these steps. Summarise the plan in a few ",
+        "lines — say which step pauses for review — and wait."))
+    }
+
     if (identical(v$verdict, "confirm")) {
-      # Only run_step can draw `confirm` today (the matrix confirms compute and
-      # external classes, and nothing else carries those). Guard anyway.
+      # Only run_step can draw `confirm` here (the matrix confirms compute and
+      # external classes; plans were handled above). Guard anyway.
       if (is.null(step))
         ellmer::tool_reject(paste0(
           format(v), " This action needs the user's approval, but no approval ",
@@ -494,6 +642,12 @@ gs4pb_agent_prompt_section <- function() {
     "  is rejected with a proposal id, do not retry it: summarise what you proposed",
     "  in one or two sentences and stop. You will receive an '[Approval event]'",
     "  message with the outcome; respond to it briefly.",
+    "- At L3 or higher, for work spanning several steps use propose_plan ONCE: the",
+    "  user approves the whole plan and the app then runs every step itself. You",
+    "  will receive '[Plan event]' messages as steps finish, at checkpoints, and if",
+    "  it halts; respond briefly and never call run_step for a step the plan owns.",
+    "  Recommend a checkpoint after cross-validation so results are reviewed before",
+    "  prediction. cancel_plan stops a running plan and needs no approval.",
     "- A refusal from the governor is final for that level. Explain it plainly and",
     "  tell the user which level would allow it, if any. Never suggest workarounds.",
     "- Never restate every parameter; name only the ones you are changing and why.",

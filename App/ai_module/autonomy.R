@@ -43,23 +43,30 @@ GS4PB_VERDICTS <- c("auto", "confirm", "deny")
 # confirm otherwise. A heavy job started outside an approved plan is always
 # worth a prompt — that is the difference between an agent following the plan
 # you signed off on and one that decided to spend twelve minutes on its own.
+#
+# `plan` is the act of proposing a multi-step plan (agent_tools.R:
+# propose_plan). It exists only from L3 up — below that the assistant confirms
+# one action at a time or not at all — and a plan is always confirmed: the
+# single approval that lets its heavy steps run unattended is exactly what the
+# user is being asked for. `plan_control` (cancel, continue) is auto from L3:
+# stopping your own plan must never need a card.
 GS4PB_AUTONOMY_MATRIX <- local({
   m <- rbind(
     L0 = c(read = "auto", navigate = "deny",  prefill = "deny",
            compute_cheap = "deny", compute_heavy = "deny",
-           external = "deny", destructive = "deny"),
+           external = "deny", destructive = "deny", plan = "deny", plan_control = "deny"),
     L1 = c(read = "auto", navigate = "auto",  prefill = "auto",
            compute_cheap = "deny", compute_heavy = "deny",
-           external = "deny", destructive = "deny"),
+           external = "deny", destructive = "deny", plan = "deny", plan_control = "deny"),
     L2 = c(read = "auto", navigate = "auto",  prefill = "auto",
            compute_cheap = "confirm", compute_heavy = "confirm",
-           external = "confirm", destructive = "deny"),
+           external = "confirm", destructive = "deny", plan = "deny", plan_control = "deny"),
     L3 = c(read = "auto", navigate = "auto",  prefill = "auto",
            compute_cheap = "auto", compute_heavy = "auto_in_plan",
-           external = "confirm", destructive = "deny"),
+           external = "confirm", destructive = "deny", plan = "confirm", plan_control = "auto"),
     L4 = c(read = "auto", navigate = "auto",  prefill = "auto",
            compute_cheap = "auto", compute_heavy = "auto_in_plan",
-           external = "confirm", destructive = "deny")
+           external = "confirm", destructive = "deny", plan = "confirm", plan_control = "auto")
   )
   m
 })
@@ -224,6 +231,8 @@ class_phrase <- function(class) {
     compute_heavy = "starting long-running jobs",
     external      = "downloading external data",
     destructive   = "destructive actions",
+    plan          = "running multi-step plans",
+    plan_control  = "cancelling or inspecting a running plan",
     class)
 }
 

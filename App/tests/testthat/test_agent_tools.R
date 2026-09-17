@@ -23,6 +23,9 @@ if (READY) {
   source(file.path(APP_ROOT, "ai_module", "run_log.R"))
   source(file.path(APP_ROOT, "ai_module", "autonomy.R"))
   source(file.path(APP_ROOT, "ai_module", "approvals.R"))
+  source(file.path(APP_ROOT, "ai_module", "job_manager.R"))
+  source(file.path(APP_ROOT, "ai_module", "plans.R"))
+  source(file.path(APP_ROOT, "ai_module", "plan_runner.R"))
   source(file.path(APP_ROOT, "ai_module", "agent_tools.R"))
 }
 skip_unless_tools <- function()
@@ -529,4 +532,126 @@ test_that("registration appends the agent-actions section to the prompt once", {
   n1 <- nchar(chat$prompt)
   register_gs4pb_tools(chat, fake_actx())   # idempotent
   expect_equal(nchar(chat$prompt), n1)
+})
+
+# ---- propose_plan / cancel_plan: the gate --------------------------------------
+
+plan_req <- function(goal, steps) list(name = "propose_plan",
+                                       arguments = list(goal = goal, steps = steps))
+
+# fake_actx with plan hooks: a recorder for proposed plans, a plain store, and
+# me_gebv's mask factor on screen so a two-step ME plan validates.
+plan_actx <- function(level = "L3", ...) {
+  actx <- fake_actx(level = level, facts = me_ready(), wire = TRUE,
+                    inputs = list(mskFactrVar = "Env", kME = 2), ...)
+  actx$rec$plans <- list()
+  actx$propose_plan <- function(p) {
+    p$id <- paste0("PL", length(actx$rec$plans) + 1L)
+    actx$rec$plans <- c(actx$rec$plans, list(p))
+    actx$plan_store$set(p)
+    p
+  }
+  # me_gebv needs an executor too for a plan to validate
+  actx$registry$me_gebv$run <- function(params, ctx)
+    step_ok("me_gebv", params, kind = "job", ticket = "job_2", message = "started")
+  actx
+}
+
+test_that("the tool set includes the plan tools with the right classes", {
+  skip_unless_tools()
+  chat <- fake_chat(); register_gs4pb_tools(chat, plan_actx())
+  nms <- vapply(chat$tools, function(t) t@name, character(1))
+  expect_true(all(c("propose_plan", "get_plan_status", "cancel_plan") %in% nms))
+  expect_equal(GS4PB_TOOL_CLASSES[["propose_plan"]], "plan")
+  expect_equal(GS4PB_TOOL_CLASSES[["cancel_plan"]], "plan_control")
+})
+
+test_that("propose_plan is denied below L3 and nothing is posted", {
+  skip_unless_tools()
+  for (lvl in c("L1", "L2")) {
+    actx <- plan_actx(level = lvl)
+    chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+    expect_error(chat$cb(plan_req("cv then gp", list(list(step_id = "me_cv")))),
+                 "does not permit running multi-step plans")
+    expect_length(actx$rec$plans, 0)
+  }
+})
+
+test_that("at L3 propose_plan posts a validated plan and rejects with its id", {
+  skip_unless_tools()
+  actx <- plan_actx(level = "L3")
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  err <- tryCatch(chat$cb(plan_req("CV then predict", list(
+    list(step_id = "me_cv", parameters = list(k = 5), checkpoint_after = TRUE),
+    list(step_id = "me_gebv")))), error = function(e) e)
+  expect_match(conditionMessage(err), "Plan PL1 \\(2 steps, ~[0-9]+ min\\)")
+  expect_match(conditionMessage(err), "Do NOT call propose_plan or run_step")
+
+  expect_length(actx$rec$plans, 1)
+  p <- actx$rec$plans[[1]]
+  expect_equal(p$status, "pending")
+  expect_equal(p$goal, "CV then predict")
+  expect_equal(p$steps[[1]]$params$k, 5)
+  expect_true(p$steps[[1]]$checkpoint_after)
+  expect_equal(p$steps[[2]]$step_id, "me_gebv")
+  expect_length(actx$rec$runs, 0)                       # nothing ran
+
+  kinds <- vapply(rl_entries(actx$run_log), function(e) e$kind, character(1))
+  expect_true("plan_proposed" %in% kinds)
+  gate <- actx$rec$log[[length(actx$rec$log)]]
+  expect_equal(gate$code, "PROPOSED"); expect_equal(gate$plan_id, "PL1")
+})
+
+test_that("an invalid plan is refused with the reason, before any card", {
+  skip_unless_tools()
+  actx <- plan_actx(level = "L3")
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(plan_req("bad", list(list(step_id = "nope")))),
+               "Plan not proposed: Step 1: no pipeline step")
+  expect_error(chat$cb(plan_req("bad", list(list(step_id = "me_cv", parameters = list(k = 99))))),
+               "Plan not proposed")
+  expect_error(chat$cb(plan_req("bad", list())), "Plan not proposed: The plan has no steps")
+  expect_length(actx$rec$plans, 0)
+})
+
+test_that("a plan that exceeds the compute budget is refused", {
+  skip_unless_tools()
+  actx <- plan_actx(level = "L3", world = list(minutes_used = 40))   # 45-min budget
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(plan_req("g", list(list(step_id = "me_cv")))), "session budget")
+})
+
+test_that("a second plan cannot be proposed while one is live", {
+  skip_unless_tools()
+  actx <- plan_actx(level = "L3")
+  live <- plan_approve(new_plan("PL0", "running", list("me_cv")))
+  actx$plan_store$set(live)
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(plan_req("g", list(list(step_id = "me_cv")))), "PL0 is still running")
+})
+
+test_that("cancel_plan passes the gate at L3 without a card and is denied at L2", {
+  skip_unless_tools()
+  actx <- plan_actx(level = "L3")
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_silent(chat$cb(list(name = "cancel_plan", arguments = list())))
+  actx2 <- plan_actx(level = "L2")
+  chat2 <- fake_chat(); register_gs4pb_tools(chat2, actx2)
+  expect_error(chat2$cb(list(name = "cancel_plan", arguments = list())), "does not permit")
+})
+
+test_that("get_plan_status reports the stored plan", {
+  skip_unless_tools()
+  actx <- plan_actx(level = "L3")
+  tl <- Filter(function(t) identical(t@name, "get_plan_status"), gs4pb_agent_tools(actx))[[1]]
+  expect_false(invoke(tl)$active)
+  p <- plan_approve(new_plan("PL9", "g", list("me_cv", "me_gebv")))
+  actx$plan_store$set(p)
+  out <- invoke(tl)
+  expect_true(out$active); expect_equal(out$id, "PL9"); expect_equal(out$n_steps, 2)
+})
+
+test_that("the prompt section tells the model about plans", {
+  skip_unless_tools()
+  expect_match(gs4pb_agent_prompt_section(), "propose_plan ONCE")
 })
