@@ -21,12 +21,27 @@
 # `tick` is an optional reactiveVal used purely as a change signal: bumping it
 # invalidates any output that reads it, which is how status text re-renders
 # without every output taking a dependency on the job list itself.
-makeJobManager <- function(tick = NULL) {
+# `run_log` is an optional makeRunLog(): every settlement (done / failed /
+# cancelled) is recorded there, so the audit trail does not depend on each
+# step's on_done remembering to write it.
+makeJobManager <- function(tick = NULL, run_log = NULL) {
   jm <- new.env(parent = emptyenv())
-  jm$jobs <- list()
-  jm$seq  <- 0L
-  jm$tick <- tick
+  jm$jobs    <- list()
+  jm$seq     <- 0L
+  jm$tick    <- tick
+  jm$run_log <- run_log
   jm
+}
+
+jm_record <- function(jm, kind, job) {
+  if (is.null(jm$run_log)) return(invisible(NULL))
+  end <- if (is.null(job$finished)) Sys.time() else job$finished
+  tryCatch(
+    rl_append(jm$run_log, kind, ticket = job$ticket, step = job$step,
+              params = job$params, reason = job$reason,
+              elapsed_min = as.numeric(difftime(end, job$started, units = "mins"))),
+    error = function(e) NULL)
+  invisible(NULL)
 }
 
 jm_bump <- function(jm) {
@@ -112,6 +127,7 @@ jm_poll_once <- function(jm) {
     job$settled  <- TRUE
     jm$jobs[[ticket]] <- job
     settled <- c(settled, ticket)
+    jm_record(jm, if (identical(job$status, "done")) "job_done" else "job_failed", job)
 
     if (is.function(job$on_done)) {
       tryCatch(job$on_done(job),
@@ -142,6 +158,7 @@ jm_cancel <- function(jm, ticket) {
   job$settled  <- TRUE
   job$finished <- Sys.time()
   jm$jobs[[ticket]] <- job
+  jm_record(jm, "job_cancelled", job)
   jm_bump(jm)
   list(ok = TRUE, killed = killed,
        reason = paste0("Job ", ticket, " (", job$step, ") cancelled."))

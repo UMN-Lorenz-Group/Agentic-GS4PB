@@ -37,6 +37,13 @@ CHAT_CORE_READY <- local({
   if (is.null(app_root) || !requireNamespace("shiny", quietly = TRUE)) return(FALSE)
   old_wd <- setwd(app_root)
   on.exit(setwd(old_wd), add = TRUE)
+  # chat_module.R sources system_prompt + context_builder itself; the agentic
+  # layer it leans on for approvals is sourced here the way app.R does it.
+  source("ai_module/action_registry.R")
+  source("ai_module/run_log.R")
+  source("ai_module/autonomy.R")
+  source("ai_module/approvals.R")
+  source("ai_module/agent_tools.R")
   source("ai_module/chat_module.R")   # defines makeChatCore (+ helpers)
   TRUE
 })
@@ -172,5 +179,168 @@ test_that("missing chat client emits a visible turn instead of hanging", {
     expect_length(m, 1)
     expect_match(m[[1]]$obj$content, "AI Assistant unavailable")
     expect_equal(m[[1]]$obj$role, "assistant")
+  })
+})
+
+# ---- approvals (L2) ---------------------------------------------------------
+# The card and the click handling live in the core (mount_approvals / decide).
+# No model: with chat_client NULL the event turn is pushed and then the
+# "unavailable" turn follows, which is enough to see the decision was recorded
+# and the transcript told.
+
+me_ready_facts <- list(
+  vcf_loaded = TRUE, filt1_done = TRUE, filt2_done = TRUE, impute_done = TRUE,
+  pheno_me_loaded = TRUE, traits_me_selected = 1L, me_data_ready = TRUE,
+  me_n_ids = 700L, me_n_envs = 8L, env_kernel_ready = FALSE
+)
+
+approvals_app <- function(level = "L2") {
+  server <- function(input, output, session) {
+    sent <- new.env(); sent$msgs <- list(); sent$runs <- list()
+    session$sendCustomMessage <- function(type, message) {
+      sent$msgs <- c(sent$msgs, list(message)); invisible(NULL)
+    }
+    ps <- shiny::reactiveValues(
+      chat_history   = shiny::reactiveVal(list()),
+      chat_client    = NULL,
+      proposals      = shiny::reactiveVal(list()),
+      autonomy_level = level
+    )
+    run_log <- makeRunLog()
+    ps$run_log <- run_log
+    reg <- gs4pb_registry()
+    reg$me_cv$run <- function(params, ctx) {
+      sent$runs <- c(sent$runs, list(params))
+      step_ok("me_cv", params, kind = "job", ticket = "job_7", message = "ME CV started.")
+    }
+    sctx <- step_ctx(input = function(id) input[[id]],
+                     get   = function(name) me_ready_facts[[name]])
+    actx <- agent_ctx(
+      step_ctx = sctx, registry = reg,
+      policy   = function() autonomy_policy(shiny::isolate(ps$autonomy_level)),
+      propose  = proposal_sink(ps), run_log = run_log)
+
+    session$userData$sent <- sent
+    session$userData$ps   <- ps
+    session$userData$actx <- actx
+    core <- makeChatCore(session, ps, shiny::reactiveVal(NULL), actx)
+    core$mount_approvals(input, output)
+    session$userData$core <- core
+  }
+  shiny::shinyApp(shiny::fluidPage(), server)
+}
+
+# Post a proposal the way the gate does.
+post_proposal <- function(actx, overrides = list(k = 5L)) {
+  chk <- check_step("me_cv", actx$step_ctx, overrides = overrides, registry = actx$registry)
+  stopifnot(chk$ok)
+  actx$propose(new_proposal(NULL, actx$registry$me_cv, params = chk$params,
+                            overrides = overrides, class = "compute_heavy"))
+}
+
+test_that("a pending proposal renders a card with both buttons; none renders nothing", {
+  skip_unless_core()
+  shiny::testServer(approvals_app(), {
+    expect_null(output$approvals$html)
+    p <- post_proposal(session$userData$actx)
+    session$flushReact()
+    html <- as.character(output$approvals$html)
+    expect_match(html, "gs4pb-approval")
+    expect_match(html, p$id, fixed = TRUE)
+    expect_match(html, "Approve &amp; run")
+    expect_match(html, "Decline")
+    expect_match(html, "<code>k</code>")          # the changed parameter is shown
+    expect_match(html, "approval_click")             # wired to the shared click input
+  })
+})
+
+test_that("approving runs the step, records it and posts an event turn", {
+  skip_unless_core()
+  shiny::testServer(approvals_app(), {
+    p <- post_proposal(session$userData$actx)
+    session$flushReact()
+    session$setInputs(approval_click = list(id = p$id, action = "approve", nonce = 1))
+
+    sent <- session$userData$sent
+    expect_length(sent$runs, 1)
+    expect_equal(sent$runs[[1]]$k, 5L)
+
+    store <- shiny::isolate(session$userData$ps$proposals())
+    expect_equal(store[[p$id]]$status, "approved")
+    expect_equal(store[[p$id]]$outcome$ticket, "job_7")
+
+    kinds <- vapply(rl_entries(session$userData$ps$run_log), function(e) e$kind, character(1))
+    expect_true("approved" %in% kinds)
+
+    # the event turn is in the transcript, on the user's side, flagged as an event
+    h <- shiny::isolate(session$userData$ps$chat_history())
+    ev <- Filter(function(t) isTRUE(t$event), h)
+    expect_length(ev, 1)
+    expect_equal(ev[[1]]$role, "user")
+    expect_match(ev[[1]]$content, "ME CV started")
+
+    # and the card is gone
+    session$flushReact()
+    expect_null(output$approvals$html)
+  })
+})
+
+test_that("declining runs nothing and keeps the user's note", {
+  skip_unless_core()
+  shiny::testServer(approvals_app(), {
+    p <- post_proposal(session$userData$actx)
+    session$flushReact()
+    do.call(session$setInputs, setNames(list("use CV1"), paste0("approval_reason_", p$id)))
+    session$setInputs(approval_click = list(id = p$id, action = "decline", nonce = 2))
+
+    expect_length(session$userData$sent$runs, 0)
+    store <- shiny::isolate(session$userData$ps$proposals())
+    expect_equal(store[[p$id]]$status, "declined")
+    expect_equal(store[[p$id]]$reason, "use CV1")
+    ev <- Filter(function(t) isTRUE(t$event), shiny::isolate(session$userData$ps$chat_history()))
+    expect_match(ev[[1]]$content, "declined: use CV1")
+  })
+})
+
+test_that("approving after the level dropped to L1 refuses and runs nothing", {
+  skip_unless_core()
+  shiny::testServer(approvals_app(), {
+    p <- post_proposal(session$userData$actx)
+    session$flushReact()
+    session$userData$ps$autonomy_level <- "L1"
+    session$setInputs(approval_click = list(id = p$id, action = "approve", nonce = 3))
+    expect_length(session$userData$sent$runs, 0)
+    store <- shiny::isolate(session$userData$ps$proposals())
+    expect_equal(store[[p$id]]$status, "refused")
+    expect_equal(store[[p$id]]$outcome$code, "LEVEL_TOO_LOW")
+  })
+})
+
+test_that("a second click on a decided card is a no-op", {
+  skip_unless_core()
+  shiny::testServer(approvals_app(), {
+    p <- post_proposal(session$userData$actx)
+    session$flushReact()
+    session$setInputs(approval_click = list(id = p$id, action = "approve", nonce = 4))
+    session$setInputs(approval_click = list(id = p$id, action = "approve", nonce = 5))
+    expect_length(session$userData$sent$runs, 1)
+  })
+})
+
+test_that("a newer proposal for the same step supersedes the card on screen", {
+  skip_unless_core()
+  shiny::testServer(approvals_app(), {
+    p1 <- post_proposal(session$userData$actx, list(k = 5L))
+    p2 <- post_proposal(session$userData$actx, list(k = 3L))
+    store <- shiny::isolate(session$userData$ps$proposals())
+    expect_equal(store[[p1$id]]$status, "declined")
+    expect_equal(names(prop_pending(store)), p2$id)
+  })
+})
+
+test_that("without an agent context the card cannot execute anything", {
+  skip_unless_core()
+  shiny::testServer(chat_core_app(), {
+    expect_silent(session$userData$core$decide("P1", "approve"))
   })
 })

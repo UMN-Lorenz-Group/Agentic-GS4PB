@@ -33,7 +33,9 @@ library(base64enc)
 source("ai_module/pipeline_state.R")
 source("ai_module/action_registry.R")
 source("ai_module/job_manager.R")
+source("ai_module/run_log.R")
 source("ai_module/autonomy.R")
+source("ai_module/approvals.R")
 source("ai_module/agent_tools.R")
 source("ai_module/system_prompt.R")
 source("ai_module/context_builder.R")
@@ -2133,11 +2135,24 @@ server <- function(input,output,session){
   # run on a plumbing failure.
   .fact <- function(expr) tryCatch(expr, error = function(e) NULL)
 
+  # ── Run log ────────────────────────────────────────────────────────────────
+  # The session's audit trail (ai_module/run_log.R). Created before anything
+  # that writes to it: the step dispatcher, the job manager, the tool gate and
+  # the approval flow all append here, and the AI tab shows it.
+  run_log_tick <- reactiveVal(0)
+  run_log      <- makeRunLog(tick = run_log_tick)
+
   step_ctx_obj <- step_ctx(
     input  = function(id) input[[id]],
     notify = function(msg, type = "message")
       showNotification(msg, type = type, duration = 10, session = session),
-    log    = function(entry) invisible(NULL),   # run log lands in Phase 4
+    # run_step() reports each attempt once, after the executor has run, with
+    # kind = step_start | step_refused already decided.
+    log    = function(entry) {
+      kind <- entry$kind %||% if (isTRUE(entry$ok)) "step_start" else "step_refused"
+      entry$kind <- NULL
+      do.call(rl_append, c(list(run_log, kind), entry))
+    },
     ps     = ps,
     get    = function(name) switch(name,
       vcf_loaded         = .fact(!is.null(genoTasObj())),
@@ -2208,7 +2223,7 @@ server <- function(input,output,session){
   # pure change signal: outputs read it so they re-render when a job's state
   # moves, without depending on the job table itself.
   jobs_tick <- reactiveVal(0)
-  jobs      <- makeJobManager(tick = jobs_tick)
+  jobs      <- makeJobManager(tick = jobs_tick, run_log = run_log)
   jm_start_poller(jobs, session)
 
   # ── Registry with executors attached ───────────────────────────────────────
@@ -2429,10 +2444,7 @@ server <- function(input,output,session){
   }, ignoreNULL = TRUE)
 
   # Shared chat state — single ellmer client + history for both UIs
-  initSharedChat(ps)
-
-  chatModuleServer("ai_chat_mod",    ps, reactive(input$sidebarMenu))
-  floatingChatServer("ai_float_mod", ps)
+  initSharedChat(ps, run_log = run_log)
 
   # ── Agent tools ────────────────────────────────────────────────────────────
   # The context the tools see. `policy` and `world` are functions, not values,
@@ -2470,11 +2482,31 @@ server <- function(input,output,session){
       ps$nav_request(list(tab = tab, at = Sys.time())),
     request_prefill  = function(step_id, params)
       ps$prefill_request(list(step_id = step_id, params = params, at = Sys.time())),
+    # L2: a confirm verdict becomes a card in the chat widgets (approvals.R).
+    propose = proposal_sink(ps),
+    run_log = run_log,
     log = function(entry) {
       ps$last_tool_decision <- entry
       ps$last_updated       <- Sys.time()
+      # Every gate decision is part of the audit trail. PROPOSED is skipped
+      # here because the gate writes a richer "proposal" entry itself.
+      if (!identical(entry$code, "PROPOSED"))
+        rl_append(run_log, "tool_call", tool = entry$tool, class = entry$class,
+                  verdict = entry$verdict, code = entry$code, level = entry$level,
+                  step = entry$step)
     }
   )
+
+  # Compute-minute accounting for the governor's budget: wallclock of every
+  # settled background job. Re-derived from the job table on each tick rather
+  # than accumulated, so a cancelled or failed job is counted exactly once.
+  observe({
+    jobs_tick()
+    used <- 0
+    for (j in jm_list(jobs))
+      if (!identical(j$status, "running")) used <- used + j$elapsed_sec / 60
+    ps$compute_minutes_used <- used
+  })
 
   # isolate(): this runs in the server body, which is not a reactive consumer —
   # reactiveValues permits a write there but not a read.
@@ -2485,6 +2517,11 @@ server <- function(input,output,session){
                error = function(e)
                  message("Agent tools not registered: ", conditionMessage(e)))
   })
+
+  # The chat widgets take the agent context so their approval cards can
+  # execute through the same registry and governor the tools use.
+  chatModuleServer("ai_chat_mod",    ps, reactive(input$sidebarMenu), actx = agent_context)
+  floatingChatServer("ai_float_mod", ps, actx = agent_context)
 
   # Apply a navigation intent. updateTabItems needs this server's session, which
   # the chat module does not have — hence the queue.

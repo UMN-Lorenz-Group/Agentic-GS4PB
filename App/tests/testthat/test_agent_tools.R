@@ -20,7 +20,9 @@ APP_ROOT <- find_app_root()
 READY <- !is.null(APP_ROOT) && requireNamespace("ellmer", quietly = TRUE)
 if (READY) {
   source(file.path(APP_ROOT, "ai_module", "action_registry.R"))
+  source(file.path(APP_ROOT, "ai_module", "run_log.R"))
   source(file.path(APP_ROOT, "ai_module", "autonomy.R"))
+  source(file.path(APP_ROOT, "ai_module", "approvals.R"))
   source(file.path(APP_ROOT, "ai_module", "agent_tools.R"))
 }
 skip_unless_tools <- function()
@@ -28,23 +30,38 @@ skip_unless_tools <- function()
 
 # A ctx whose inputs/facts are plain lists, plus recorders for the intents.
 fake_actx <- function(level = "L1", inputs = list(), facts = list(),
-                      world = list(), ps = list()) {
+                      world = list(), ps = list(), wire = FALSE) {
   rec <- new.env()
   rec$nav <- character(0); rec$prefill <- list(); rec$log <- list()
+  rec$proposals <- list(); rec$runs <- list()
   sctx <- step_ctx(
     input = function(id) inputs[[id]],
-    get   = function(name) facts[[name]]
+    get   = function(name) facts[[name]],
+    log   = function(e) rec$steps <- c(rec$steps, list(e))
   )
   sctx$ps <- ps
+  reg <- gs4pb_registry()
+  # An executor for me_cv only, when asked for: records the call, returns a
+  # job-style result. me_gebv stays unwired so NOT_WIRED can be tested.
+  if (wire) reg$me_cv$run <- function(params, ctx) {
+    rec$runs <- c(rec$runs, list(params))
+    step_ok("me_cv", params, kind = "job", ticket = "job_1", message = "started")
+  }
   actx <- agent_ctx(
     step_ctx = sctx,
-    registry = gs4pb_registry(),
+    registry = reg,
     policy   = autonomy_policy(level),
     world    = function() world,
     request_navigate = function(tab) rec$nav <- c(rec$nav, tab),
     request_prefill  = function(step_id, params)
       rec$prefill <- c(rec$prefill, list(list(step = step_id, params = params))),
-    log = function(entry) rec$log <- c(rec$log, list(entry))
+    propose = function(p) {
+      p$id <- paste0("P", length(rec$proposals) + 1L)
+      rec$proposals <- c(rec$proposals, list(p))
+      p
+    },
+    log = function(entry) rec$log <- c(rec$log, list(entry)),
+    run_log = makeRunLog()
   )
   actx$rec <- rec
   actx
@@ -122,8 +139,10 @@ test_that("every tool has a class the governor can judge", {
   for (tl in tools) {
     nm <- tl@name
     expect_true(nm %in% names(GS4PB_TOOL_CLASSES), info = nm)
-    expect_true(GS4PB_TOOL_CLASSES[[nm]] %in% colnames(GS4PB_AUTONOMY_MATRIX),
-                info = nm)
+    # run_step's class is per call (the step's own class); every static one
+    # must be a real column of the matrix.
+    cls <- tool_action_class(nm, list(step_id = "me_cv"), gs4pb_registry())
+    expect_true(cls %in% colnames(GS4PB_AUTONOMY_MATRIX), info = nm)
   }
 })
 
@@ -255,6 +274,12 @@ fake_chat <- function() {
   self
 }
 
+# A tool request the way the gate sees it (name + arguments).
+run_req <- function(step_id, parameters = NULL)
+  list(name = "run_step",
+       arguments = c(list(step_id = step_id),
+                     if (!is.null(parameters)) list(parameters = parameters)))
+
 test_that("registration installs every tool and the gate", {
   skip_unless_tools()
   chat <- fake_chat()
@@ -275,13 +300,12 @@ test_that("the gate denies a class the level does not permit", {
 
 test_that("the gate rejects a confirm verdict rather than blocking", {
   # tool_reject() rejects; it does not suspend. Blocking here would stall the
-  # Shiny reactive loop.
+  # Shiny reactive loop. See the run_step section below for the full flow.
   skip_unless_tools()
-  chat <- fake_chat()
-  register_gs4pb_tools(chat, fake_actx(level = "L2"))
-  # No compute tools exist yet at L0/L1, so drive the check directly.
-  v <- autonomy_check(autonomy_policy("L2"), "compute_heavy", 12, list())
-  expect_equal(v$verdict, "confirm")
+  actx <- fake_actx(level = "L2", facts = me_ready(), wire = TRUE)
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(run_req("me_cv")), "shown to the user for approval")
+  expect_length(actx$rec$runs, 0)
 })
 
 test_that("an unrecognised tool name is refused, not passed through", {
@@ -316,4 +340,193 @@ test_that("a level change mid-conversation takes effect immediately", {
   expect_error(chat$cb(list(name = "navigate_to")), "Autonomy is set to")
   lvl <- "L1"
   expect_silent(chat$cb(list(name = "navigate_to")))
+})
+
+# ---- run_step: class resolution -------------------------------------------
+
+test_that("run_step is judged by the class of the step it names", {
+  skip_unless_tools()
+  reg <- gs4pb_registry()
+  expect_equal(tool_action_class("run_step", list(step_id = "me_cv"), reg), "compute_heavy")
+  expect_equal(tool_action_class("run_step", list(step_id = "filter_sites"), reg), "compute_cheap")
+  # unknown step: no side effects possible, let the tool body explain
+  expect_equal(tool_action_class("run_step", list(step_id = "nope"), reg), "read")
+  expect_equal(tool_action_class("run_step", list(), reg), "read")
+  # every other tool keeps its static class; unknown tools fail closed
+  expect_equal(tool_action_class("navigate_to", list(), reg), "navigate")
+  expect_null(tool_action_class("rm_rf", list(), reg))
+})
+
+test_that("tool_request_args reads arguments from a list or an S7 request", {
+  skip_unless_tools()
+  expect_equal(tool_request_args(list(arguments = list(a = 1)))$a, 1)
+  expect_equal(tool_request_args(list(name = "x")), list())
+  r <- ellmer::ContentToolRequest(id = "t", name = "run_step",
+                                  arguments = list(step_id = "me_cv"))
+  expect_equal(tool_request_args(r)$step_id, "me_cv")
+  expect_equal(tool_request_name(r), "run_step")
+})
+
+test_that("the registered tool set includes run_step", {
+  skip_unless_tools()
+  chat <- fake_chat()
+  register_gs4pb_tools(chat, fake_actx())
+  nms <- vapply(chat$tools, function(t) t@name, character(1))
+  expect_true("run_step" %in% nms)
+  expect_length(chat$tools, length(GS4PB_TOOL_CLASSES))
+})
+
+# ---- run_step: the gate -----------------------------------------------------
+
+test_that("L1 denies run_step outright and nothing is proposed or run", {
+  skip_unless_tools()
+  actx <- fake_actx(level = "L1", facts = me_ready(), wire = TRUE)
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(run_req("me_cv")), "does not permit starting long-running jobs")
+  expect_length(actx$rec$proposals, 0)
+  expect_length(actx$rec$runs, 0)
+})
+
+test_that("L2 turns run_step into a proposal with resolved params and rejects", {
+  skip_unless_tools()
+  actx <- fake_actx(level = "L2", facts = me_ready(), wire = TRUE,
+                    inputs = list(kME = 2, nIterME = 2))
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+
+  err <- tryCatch(chat$cb(run_req("me_cv", list(k = 5))), error = function(e) e)
+  expect_match(conditionMessage(err), "Proposal P1 \\(run me_cv with k=5\\)")
+  expect_match(conditionMessage(err), "Do NOT call run_step again")
+
+  expect_length(actx$rec$proposals, 1)
+  p <- actx$rec$proposals[[1]]
+  expect_equal(p$step_id, "me_cv")
+  expect_equal(p$params$k, 5)                 # override
+  expect_equal(p$params$nIter, 2)             # from the screen
+  expect_equal(p$overrides, list(k = 5))
+  expect_equal(p$class, "compute_heavy")
+  expect_length(actx$rec$runs, 0)             # nothing ran
+
+  # audit trail: a gate decision and a proposal entry
+  kinds <- vapply(rl_entries(actx$run_log), function(e) e$kind, character(1))
+  expect_true("proposal" %in% kinds)
+  gate <- actx$rec$log[[length(actx$rec$log)]]
+  expect_equal(gate$code, "PROPOSED"); expect_equal(gate$proposal_id, "P1")
+})
+
+test_that("a proposal is not posted for a step that would be refused anyway", {
+  # The user must never approve something that fails a moment later.
+  skip_unless_tools()
+  actx <- fake_actx(level = "L2", facts = me_ready(me_data_ready = FALSE), wire = TRUE)
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(run_req("me_cv")), "Not proposed: Cannot run me_cv")
+  expect_length(actx$rec$proposals, 0)
+})
+
+test_that("a bad parameter value is refused before proposing", {
+  skip_unless_tools()
+  actx <- fake_actx(level = "L2", facts = me_ready(), wire = TRUE)
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(run_req("me_cv", list(k = 99))), "Not proposed")
+  expect_length(actx$rec$proposals, 0)
+})
+
+test_that("a step with no executor is refused with guidance, at any level", {
+  skip_unless_tools()
+  for (lvl in c("L2", "L4")) {
+    actx <- fake_actx(level = lvl, facts = me_ready(), wire = TRUE)
+    chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+    expect_error(chat$cb(run_req("me_gebv")), "cannot be started by the assistant")
+    expect_length(actx$rec$proposals, 0)
+    expect_equal(actx$rec$log[[1]]$code, "NOT_WIRED")
+  }
+})
+
+test_that("a step the agent may never start is refused with a navigate hint", {
+  skip_unless_tools()
+  actx <- fake_actx(level = "L4", facts = me_ready())
+  actx$registry$load_vcf$run <- function(params, ctx) step_ok("load_vcf")
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(run_req("load_vcf")), "must be started by the user")
+  expect_equal(actx$rec$log[[1]]$code, "NOT_AGENT_RUNNABLE")
+})
+
+test_that("L3 confirms a heavy step outside a plan but runs it inside one", {
+  skip_unless_tools()
+  actx <- fake_actx(level = "L3", facts = me_ready(), wire = TRUE)
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(run_req("me_cv")), "shown to the user for approval")
+  expect_length(actx$rec$proposals, 1)
+
+  actx2 <- fake_actx(level = "L3", facts = me_ready(), wire = TRUE,
+                     world = list(plan_active = TRUE))
+  chat2 <- fake_chat(); register_gs4pb_tools(chat2, actx2)
+  expect_silent(chat2$cb(run_req("me_cv")))   # auto: passes through to the body
+  expect_length(actx2$rec$proposals, 0)
+})
+
+test_that("the budget is enforced before a card is posted", {
+  skip_unless_tools()
+  actx <- fake_actx(level = "L2", facts = me_ready(), wire = TRUE,
+                    world = list(running_heavy = 2L))
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_error(chat$cb(run_req("me_cv")), "already in flight")
+  expect_length(actx$rec$proposals, 0)
+})
+
+test_that("an unknown step id passes the gate and the tool body explains", {
+  skip_unless_tools()
+  actx <- fake_actx(level = "L2", facts = me_ready())
+  chat <- fake_chat(); register_gs4pb_tools(chat, actx)
+  expect_silent(chat$cb(run_req("nope")))
+  tl <- Filter(function(t) identical(t@name, "run_step"), chat$tools)[[1]]
+  out <- invoke(tl, "nope")
+  expect_false(out$ok)
+  expect_equal(out$code, "UNKNOWN_STEP")
+  expect_match(out$error, "No pipeline step with id 'nope'")
+})
+
+# ---- run_step: the tool body ----------------------------------------------
+
+test_that("the run_step body dispatches with source = agent and returns the ticket", {
+  skip_unless_tools()
+  actx <- fake_actx(level = "L4", facts = me_ready(), wire = TRUE)
+  tl <- Filter(function(t) identical(t@name, "run_step"),
+               gs4pb_agent_tools(actx))[[1]]
+  out <- invoke(tl, "me_cv", list(k = 4))
+  expect_true(out$ok)
+  expect_equal(out$kind, "job")
+  expect_equal(out$ticket, "job_1")
+  expect_equal(out$parameters_used$k, 4)
+  expect_match(out$note, "background")
+  expect_equal(actx$rec$runs[[1]]$k, 4)
+  starts <- Filter(function(e) identical(e$kind, "step_start"), actx$rec$steps)
+  expect_equal(starts[[1]]$source, "agent")
+  expect_equal(starts[[1]]$ticket, "job_1")
+})
+
+test_that("the run_step body reports a refusal with code and fix", {
+  skip_unless_tools()
+  actx <- fake_actx(level = "L4", facts = me_ready(me_data_ready = FALSE), wire = TRUE)
+  tl <- Filter(function(t) identical(t@name, "run_step"),
+               gs4pb_agent_tools(actx))[[1]]
+  out <- invoke(tl, "me_cv")
+  expect_false(out$ok)
+  expect_equal(out$code, "ME_NOT_MERGED")
+  expect_match(out$fix, "me_merge")
+})
+
+# ---- system prompt ----------------------------------------------------------
+
+test_that("registration appends the agent-actions section to the prompt once", {
+  skip_unless_tools()
+  chat <- fake_chat()
+  chat$prompt <- "You are a GS expert."
+  chat$get_system_prompt <- function() chat$prompt
+  chat$set_system_prompt <- function(x) chat$prompt <- x
+  register_gs4pb_tools(chat, fake_actx())
+  expect_match(chat$prompt, "^You are a GS expert\\.")
+  expect_match(chat$prompt, "=== AGENT ACTIONS ===")
+  n1 <- nchar(chat$prompt)
+  register_gs4pb_tools(chat, fake_actx())   # idempotent
+  expect_equal(nchar(chat$prompt), n1)
 })

@@ -33,6 +33,31 @@ buildPipelineContext <- function(ps) {
     ""
   )
 
+  # ── Agent state ────────────────────────────────────────────────────────────
+  # What the assistant may do, what it has asked for, and what has happened.
+  # Cheap (a few lines) and it saves a tool call per turn: the model should
+  # not have to call get_autonomy to know whether run_step will be refused,
+  # nor re-propose a step whose card is already on screen.
+  lvl <- ps$autonomy_level
+  if (!is.null(lvl) && exists("GS4PB_AUTONOMY_LABELS") && lvl %in% names(GS4PB_AUTONOMY_LABELS)) {
+    lines <- c(lines,
+      paste0("Assistant autonomy: ", GS4PB_AUTONOMY_LABELS[[lvl]], ". ",
+             GS4PB_AUTONOMY_DESCRIPTIONS[[lvl]]),
+      "")
+  }
+  if (!is.null(ps$proposals) && exists("proposal_context_lines")) {
+    pl <- tryCatch(proposal_context_lines(ps$proposals()), error = function(e) character(0))
+    if (length(pl))
+      lines <- c(lines, "--- Proposals awaiting the user's decision ---",
+                 "Do not call run_step again for these; wait for the approval event.",
+                 pl, "")
+  }
+  if (!is.null(ps$run_log) && exists("rl_context_lines")) {
+    rl <- tryCatch(rl_context_lines(ps$run_log, 8L), error = function(e) character(0))
+    if (length(rl))
+      lines <- c(lines, "--- Recent actions (run log, oldest first) ---", rl, "")
+  }
+
   # Genotype processing (shared by both workflows)
   if (!is.null(ps$vcf_stats) && nchar(ps$vcf_stats) > 0) {
     lines <- c(lines, "--- VCF / Genotype Stats ---", ps$vcf_stats, "")

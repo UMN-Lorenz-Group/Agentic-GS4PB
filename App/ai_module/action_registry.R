@@ -285,24 +285,41 @@ check_step <- function(step_id, ctx, overrides = list(),
           message = paste0(step$title, ": ready to run"))
 }
 
-# run_step(): check, then execute. Executors land in Phase 2 together with the
-# job manager, because every heavy step's launch path changes there; until then
-# a wired-in caller gets NOT_WIRED rather than a silent no-op.
+# run_step(): check, then execute. Every outcome is handed to ctx$log() exactly
+# once, AFTER the executor has had its say — a step that passed its checks but
+# whose launcher failed is a refusal, not a start. The entry carries `kind`
+# ("step_start" | "step_refused") so a run log can file it without re-deriving
+# the verdict, plus everything needed to reconstruct the attempt: who asked
+# (source = ui | agent), the resolved parameters, and the job ticket if any.
+#
+# A step with no executor gets NOT_WIRED rather than a silent no-op.
 run_step <- function(step_id, ctx, overrides = list(),
                      source = c("ui", "agent"), registry = gs4pb_registry()) {
   source <- match.arg(source)
+  record <- function(res) {
+    ctx$log(list(kind = if (isTRUE(res$ok)) "step_start" else "step_refused",
+                 step = step_id, source = source, ok = isTRUE(res$ok),
+                 code = res$code, reason = res$reason, params = res$params,
+                 ticket = res$ticket, message = res$message))
+    res
+  }
+
   chk <- check_step(step_id, ctx, overrides, registry)
-  ctx$log(list(step = step_id, source = source, ok = isTRUE(chk$ok),
-               code = chk$code, reason = chk$reason, params = chk$params))
-  if (!isTRUE(chk$ok)) return(chk)
+  if (!isTRUE(chk$ok)) return(record(chk))
 
   step <- registry[[step_id]]
   if (is.null(step$run))
-    return(step_fail(step_id, "NOT_WIRED",
-                     paste0("Step '", step_id, "' has no executor yet."),
-                     "Executors are wired in Phase 2 with the job manager.",
-                     chk$params))
-  step$run(chk$params, ctx)
+    return(record(step_fail(step_id, "NOT_WIRED",
+                            paste0("Step '", step_id, "' has no executor yet."),
+                            "Ask the user to run it from its tab.",
+                            chk$params)))
+  res <- tryCatch(step$run(chk$params, ctx),
+                  error = function(e)
+                    step_fail(step_id, "RUN_ERROR",
+                              paste0("The step could not be started: ",
+                                     conditionMessage(e)),
+                              NULL, chk$params))
+  record(res)
 }
 
 # ── Shared precondition builders ─────────────────────────────────────────────

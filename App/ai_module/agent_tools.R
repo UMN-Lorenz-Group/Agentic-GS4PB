@@ -5,9 +5,11 @@
 # tool schema is generated rather than hand-written. A parameter added there
 # appears here automatically, and cannot drift out of sync.
 #
-# Phase 3 ships the L0/L1 surface: reading state, describing steps, navigating,
-# and prefilling parameters. Nothing here starts a pipeline run — run_step and
-# the approval flow arrive in Phase 4.
+# Phase 3 shipped the L0/L1 surface: reading state, describing steps, navigating,
+# and prefilling parameters. Phase 4 adds run_step: the one tool that can start a
+# pipeline step. Whether it does so directly, posts a proposal for the user to
+# approve, or is refused is the governor's call (autonomy.R), enforced in the
+# gate below — the tool body itself only ever runs after that verdict.
 #
 # Two deliberate constraints:
 #
@@ -80,24 +82,35 @@ class_annotations <- function(class, title) {
 #                     minutes_used, now); the governor's view of right now
 #   request_navigate(tab)            — record a navigation intent
 #   request_prefill(step_id, params) — record a prefill intent
-#   log(entry)                       — run log
+#   propose(proposal)                — hand a pending proposal to the UI; must
+#                                      return it with an id assigned
+#   log(entry)                       — tool-gate decisions (verdict, code, level)
+#   run_log                          — a makeRunLog() the step dispatcher and
+#                                      approvals append to (optional)
 agent_ctx <- function(step_ctx,
                       registry,
                       policy           = autonomy_policy(),
                       world            = function() list(),
                       request_navigate = function(tab) invisible(NULL),
                       request_prefill  = function(step_id, params) invisible(NULL),
-                      log              = function(entry) invisible(NULL)) {
+                      propose          = function(p) { if (is.null(p$id)) p$id <- "P?"; p },
+                      log              = function(entry) invisible(NULL),
+                      run_log          = NULL) {
   force(step_ctx); force(registry)
   list(step_ctx = step_ctx, registry = registry,
        policy = if (is.function(policy)) policy else function() policy,
        world = world,
        request_navigate = request_navigate,
        request_prefill = request_prefill,
-       log = log)
+       propose = propose,
+       log = log,
+       run_log = run_log)
 }
 
-# Map a tool name to the action class the governor should judge it by.
+# Map a tool name to the action class the governor should judge it by. run_step
+# is the exception: its class is whatever the registry declares for the step it
+# names (compute_cheap for a filter, compute_heavy for CV), so it is resolved
+# per call in tool_action_class() rather than fixed here.
 GS4PB_TOOL_CLASSES <- c(
   get_pipeline_state   = "read",
   list_available_steps = "read",
@@ -105,8 +118,21 @@ GS4PB_TOOL_CLASSES <- c(
   get_results          = "read",
   get_autonomy         = "read",
   navigate_to          = "navigate",
-  set_parameters       = "prefill"
+  set_parameters       = "prefill",
+  run_step             = "(step)"
 )
+
+# The class a tool request should be judged by, given its arguments. Returns
+# NULL for an unknown tool (fail closed) and, for run_step on an unknown step,
+# "read" — run_step then returns the registry's UNKNOWN_STEP error to the model
+# with the list of real ids, which is more useful than an opaque refusal and has
+# no side effects.
+tool_action_class <- function(name, args, registry) {
+  if (!name %in% names(GS4PB_TOOL_CLASSES)) return(NULL)
+  if (!identical(name, "run_step")) return(GS4PB_TOOL_CLASSES[[name]])
+  step <- registry[[args$step_id %||% ""]]
+  if (is.null(step)) "read" else step$class
+}
 
 # ── The tools ────────────────────────────────────────────────────────────────
 gs4pb_agent_tools <- function(actx) {
@@ -295,8 +321,53 @@ gs4pb_agent_tools <- function(actx) {
     annotations = class_annotations("prefill", "Fill in parameters")
   )
 
+  # -- run ------------------------------------------------------------------
+  # The only tool that starts anything. By the time this body runs the gate has
+  # already returned an `auto` verdict for this step's class (L3+ for cheap
+  # steps, or inside an approved plan); a `confirm` verdict never reaches here —
+  # the gate turns it into a proposal and rejects the call. So this is simply
+  # the registry dispatcher with source = "agent", and its structured result
+  # (a ticket for a background job, or a code + fix for a refusal) goes straight
+  # back to the model.
+  t_run <- ellmer::tool(
+    function(step_id, parameters = NULL) {
+      params <- if (is.null(parameters)) list() else as.list(parameters)
+      res <- run_step(step_id, actx$step_ctx, overrides = params,
+                      source = "agent", registry = reg())
+      if (isTRUE(res$ok)) {
+        list(ok = TRUE, step = step_id, kind = res$kind,
+             ticket = res$ticket, message = res$message,
+             parameters_used = res$params,
+             note = if (identical(res$kind, "job"))
+               "Runs in the background. Results appear in the pipeline state when it finishes; do not poll."
+             else NULL)
+      } else {
+        list(ok = FALSE, step = step_id, code = res$code,
+             error = res$reason, fix = res$fix)
+      }
+    },
+    description = paste(
+      "Start a pipeline step with the given parameter overrides (unspecified",
+      "parameters take the values on screen, then the defaults). Depending on",
+      "the autonomy level this either runs immediately or is shown to the user",
+      "as a proposal they must approve first; in the latter case the call is",
+      "rejected with a proposal id and you must NOT call it again for the same",
+      "step — tell the user what you proposed and wait for their decision.",
+      "Always call describe_step first so you propose sensible values."),
+    name = "run_step",
+    arguments = list(
+      step_id = ellmer::type_string("Registry id of the step, e.g. 'me_cv'."),
+      parameters = ellmer::type_object(
+        .description = "Parameter names and values to override. Omit to run with what is on screen.",
+        .additional_properties = TRUE, .required = FALSE)
+    ),
+    # Annotated as the heaviest class it can carry: the annotation is static
+    # per tool, the real class is judged per call by the gate.
+    annotations = class_annotations("compute_heavy", "Run a pipeline step")
+  )
+
   list(t_state, t_steps, t_describe, t_results, t_autonomy,
-       t_navigate, t_prefill)
+       t_navigate, t_prefill, t_run)
 }
 
 # ── Registration + governor enforcement ──────────────────────────────────────
@@ -307,19 +378,30 @@ gs4pb_agent_tools <- function(actx) {
 # Note it rejects; it does not suspend. ellmer's own example blocks on
 # utils::askYesNo(), which must not be copied here: blocking inside this
 # callback would stall the Shiny reactive loop. A `confirm` verdict therefore
-# rejects with an explanation, and Phase 4 adds the approval card that lets the
-# user re-submit the intent.
+# does two things: it hands a fully-resolved proposal to the UI through
+# actx$propose(), and it rejects the call with the proposal id so the model
+# stops, explains, and waits. The user's click on the card — not the model —
+# is what eventually executes it (approve_proposal() in approvals.R).
 register_gs4pb_tools <- function(chat, actx, tools = NULL) {
   tools <- tools %||% gs4pb_agent_tools(actx)
   for (tl in tools) chat$register_tool(tl)
 
+  # The model should know the rules of engagement up front rather than discover
+  # them by being refused. Appended, not replaced: the GS expertise prompt
+  # stays as it is.
+  if (is.function(chat$get_system_prompt) && is.function(chat$set_system_prompt)) {
+    tryCatch({
+      cur <- chat$get_system_prompt()
+      if (is.null(cur) || !grepl("=== AGENT ACTIONS ===", cur, fixed = TRUE))
+        chat$set_system_prompt(paste(cur %||% "", gs4pb_agent_prompt_section(), sep = "\n\n"))
+    }, error = function(e) NULL)
+  }
+
   chat$on_tool_request(function(request) {
-    nm <- tool_request_name(request)
-    # `[[` on a named vector errors for a missing name rather than returning
-    # NULL, which would turn the fail-closed path into an opaque R error
-    # instead of a proper tool rejection. Check membership first.
-    cls <- if (nm %in% names(GS4PB_TOOL_CLASSES))
-      GS4PB_TOOL_CLASSES[[nm]] else NULL
+    nm   <- tool_request_name(request)
+    args <- tool_request_args(request)
+    reg  <- actx$registry
+    cls  <- tool_action_class(nm, args, reg)
 
     if (is.null(cls)) {
       actx$log(list(tool = nm, verdict = "deny", code = "UNREGISTERED_ACTION"))
@@ -327,18 +409,97 @@ register_gs4pb_tools <- function(chat, actx, tools = NULL) {
         "'", nm, "' is not a recognised GS4PB action, so it was not run."))
     }
 
-    v <- autonomy_check(actx$policy(), cls, 0, actx$world())
+    # run_step carries per-step facts the governor needs (its cost) and two
+    # refusals that belong before the governor: a step the assistant is not
+    # allowed to start at any level, and one with no executor yet. Both would
+    # otherwise reach the user as a card they can approve to no effect.
+    step <- if (identical(nm, "run_step")) reg[[args$step_id %||% ""]] else NULL
+    cost <- if (!is.null(step)) step$cost_minutes %||% 0 else 0
+    if (!is.null(step)) {
+      if (!isTRUE(step$agent_runnable)) {
+        actx$log(list(tool = nm, class = cls, verdict = "deny",
+                      code = "NOT_AGENT_RUNNABLE", step = step$id))
+        ellmer::tool_reject(paste0(
+          "'", step$id, "' (", step$title, ") must be started by the user — it ",
+          "needs their file chooser or a manual input. Use navigate_to('",
+          step$tab, "') and tell them what to do there."))
+      }
+      if (is.null(step$run)) {
+        actx$log(list(tool = nm, class = cls, verdict = "deny",
+                      code = "NOT_WIRED", step = step$id))
+        ellmer::tool_reject(paste0(
+          "'", step$id, "' cannot be started by the assistant in this version. ",
+          "Use navigate_to('", step$tab, "') and set_parameters, then ask the ",
+          "user to press Run."))
+      }
+    }
+
+    v <- autonomy_check(actx$policy(), cls, cost, actx$world())
     actx$log(list(tool = nm, class = cls, verdict = v$verdict,
-                  code = v$code, level = v$level))
+                  code = v$code, level = v$level, step = step$id))
     if (!isTRUE(v$allowed)) ellmer::tool_reject(format(v))
-    if (identical(v$verdict, "confirm"))
+
+    if (identical(v$verdict, "confirm")) {
+      # Only run_step can draw `confirm` today (the matrix confirms compute and
+      # external classes, and nothing else carries those). Guard anyway.
+      if (is.null(step))
+        ellmer::tool_reject(paste0(
+          format(v), " This action needs the user's approval, but no approval ",
+          "flow exists for '", nm, "'."))
+
+      # Resolve + validate + preconditions NOW, so the user is never shown a
+      # card for something that would be refused the moment they approve it.
+      overrides <- as.list(args$parameters %||% list())
+      chk <- check_step(step$id, actx$step_ctx, overrides = overrides, registry = reg)
+      if (!isTRUE(chk$ok)) {
+        actx$log(list(tool = nm, class = cls, verdict = "deny", code = chk$code,
+                      step = step$id, reason = chk$reason))
+        ellmer::tool_reject(paste0("Not proposed: ", format(chk)))
+      }
+
+      p <- actx$propose(new_proposal(NULL, step, params = chk$params,
+                                     overrides = overrides, class = cls,
+                                     tool = nm, verdict = v))
+      if (!is.null(actx$run_log))
+        rl_append(actx$run_log, "proposal", proposal_id = p$id, step = step$id,
+                  params = overrides, source = "agent", level = v$level)
+      actx$log(list(tool = nm, class = cls, verdict = "confirm", code = "PROPOSED",
+                    level = v$level, step = step$id, proposal_id = p$id))
+
       ellmer::tool_reject(paste0(
-        format(v), " This action needs the user's approval, which is not yet ",
-        "wired up. Tell them what you would do and let them run it."))
+        "Proposal ", p$id, " (run ", step$id,
+        if (length(overrides)) paste0(" with ", rl_format_params(overrides)) else "",
+        ") has been shown to the user for approval; it runs only if they approve. ",
+        "Do NOT call run_step again for this step. Briefly tell the user what ",
+        "you proposed and why, then wait for their decision."))
+    }
     invisible(NULL)
   })
 
   invisible(chat)
+}
+
+# What the model is told about acting, appended to the system prompt once the
+# tools exist. Kept short: the tool descriptions carry the per-tool detail.
+gs4pb_agent_prompt_section <- function() {
+  paste(
+    "=== AGENT ACTIONS ===",
+    "You have tools that read pipeline state, move the user between tabs, fill in",
+    "parameters, and (run_step) start pipeline steps. What you may do is governed",
+    "by an autonomy level the user controls (get_autonomy). Rules:",
+    "- Prefer reading state with tools over asking the user for facts you can look up.",
+    "- Before proposing or starting a step, call describe_step and check",
+    "  list_available_steps so you never propose something that is blocked.",
+    "- At L2 a run_step call becomes a PROPOSAL the user must approve. When a call",
+    "  is rejected with a proposal id, do not retry it: summarise what you proposed",
+    "  in one or two sentences and stop. You will receive an '[Approval event]'",
+    "  message with the outcome; respond to it briefly.",
+    "- A refusal from the governor is final for that level. Explain it plainly and",
+    "  tell the user which level would allow it, if any. Never suggest workarounds.",
+    "- Never restate every parameter; name only the ones you are changing and why.",
+    "- Long steps run in the background and their results appear in the pipeline",
+    "  state later. Do not poll; say what to expect and when.",
+    sep = "\n")
 }
 
 # ellmer's ContentToolRequest carries the tool name; read it defensively so a
@@ -349,6 +510,13 @@ tool_request_name <- function(request) {
   if (is.null(nm))
     nm <- tryCatch(request@tool@name, error = function(e) NULL)
   if (is.null(nm)) "" else as.character(nm)[1]
+}
+
+# Same for the arguments (a named list, possibly empty).
+tool_request_args <- function(request) {
+  a <- tryCatch(request@arguments, error = function(e) NULL)
+  if (is.null(a)) a <- tryCatch(request$arguments, error = function(e) NULL)
+  if (is.null(a) || !is.list(a)) list() else a
 }
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
