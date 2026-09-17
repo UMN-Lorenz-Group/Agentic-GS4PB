@@ -294,7 +294,7 @@ check_step <- function(step_id, ctx, overrides = list(),
 #
 # A step with no executor gets NOT_WIRED rather than a silent no-op.
 run_step <- function(step_id, ctx, overrides = list(),
-                     source = c("ui", "agent"), registry = gs4pb_registry()) {
+                     source = c("ui", "agent", "plan"), registry = gs4pb_registry()) {
   source <- match.arg(source)
   record <- function(res) {
     ctx$log(list(kind = if (isTRUE(res$ok)) "step_start" else "step_refused",

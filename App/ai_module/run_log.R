@@ -23,6 +23,15 @@ GS4PB_RUN_LOG_KINDS <- c(
   "job_failed",     # a background job exited with an error
   "job_cancelled",  # a background job was cancelled
   "level_change",   # the autonomy level was changed
+  "plan_proposed",  # a multi-step plan was proposed for approval
+  "plan_approved",  # the user approved a plan; the runner started it
+  "plan_step",      # the runner dispatched a plan step
+  "plan_checkpoint",# the runner paused at a checkpoint
+  "plan_continued", # the user continued past a checkpoint
+  "plan_halted",    # the runner stopped on a refusal / failure
+  "plan_done",      # every step of a plan finished
+  "plan_cancelled", # the user cancelled a running plan
+  "plan_abandoned", # the session ended with a plan live
   "note"            # anything else worth recording
 )
 
@@ -128,6 +137,23 @@ rl_describe <- function(entry) {
                            if (!is.null(e$reason)) paste0(": ", e$reason) else ""),
     job_cancelled = paste0("job ", e$ticket %||% "?", " (", e$step %||% "?", ") cancelled"),
     level_change  = paste0("autonomy ", e$from %||% "?", " -> ", e$to %||% "?"),
+    plan_proposed = paste0("proposed plan ", e$plan_id %||% "?", ": ", e$goal %||% "",
+                           if (!is.null(e$n_steps)) paste0(" (", e$n_steps, " steps, ~", e$minutes %||% "?", " min)") else ""),
+    plan_approved = paste0("approved plan ", e$plan_id %||% "?", ": ", e$goal %||% "",
+                           if (!is.null(e$n_steps)) paste0(" (", e$n_steps, " steps, ~", e$minutes %||% "?", " min)") else ""),
+    plan_step     = paste0("[plan ", e$plan_id %||% "?", "] step ", e$step_index %||% "?", " started: ",
+                           e$step %||% "?", if (!is.null(e$ticket)) paste0(" ", e$ticket) else ""),
+    plan_checkpoint = paste0("[plan ", e$plan_id %||% "?", "] paused after step ", e$step_index %||% "?",
+                             " (", e$step %||% "?", ")"),
+    plan_continued  = paste0("[plan ", e$plan_id %||% "?", "] continued to step ", e$step_index %||% "?"),
+    plan_halted     = paste0("[plan ", e$plan_id %||% "?", "] HALTED at step ", e$step_index %||% "?",
+                             if (!is.null(e$code)) paste0(" (", e$code, ")") else "",
+                             if (!is.null(e$reason)) paste0(": ", e$reason) else ""),
+    plan_done       = paste0("[plan ", e$plan_id %||% "?", "] complete: ", e$goal %||% ""),
+    plan_cancelled  = paste0("[plan ", e$plan_id %||% "?", "] cancelled at step ", e$step_index %||% "?",
+                             if (!is.null(e$reason) && nzchar(e$reason)) paste0(": ", e$reason) else ""),
+    plan_abandoned  = paste0("[plan ", e$plan_id %||% "?", "] abandoned at step ", e$step_index %||% "?",
+                             " (session ended)"),
     paste0(e$original_kind %||% "note", ": ", e$message %||% "")
   )
 }

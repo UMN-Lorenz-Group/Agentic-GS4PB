@@ -30,7 +30,24 @@ makeJobManager <- function(tick = NULL, run_log = NULL) {
   jm$seq     <- 0L
   jm$tick    <- tick
   jm$run_log <- run_log
+  jm$settle_hooks <- list()
   jm
+}
+
+# Register a function(job) called after every settlement (done / error /
+# cancelled), after the job's own on_done. Used by the plan runner to learn
+# that the step it is waiting on has finished without app.R's per-step on_done
+# callbacks having to know a plan exists.
+jm_on_settle <- function(jm, fn) {
+  jm$settle_hooks[[length(jm$settle_hooks) + 1L]] <- fn
+  invisible(length(jm$settle_hooks))
+}
+
+jm_fire_settle <- function(jm, job) {
+  for (fn in jm$settle_hooks)
+    tryCatch(fn(job), error = function(e)
+      message("job ", job$ticket, " settle hook failed: ", conditionMessage(e)))
+  invisible(NULL)
 }
 
 jm_record <- function(jm, kind, job) {
@@ -117,6 +134,10 @@ jm_poll_once <- function(jm) {
       } else list(ok = TRUE)
       if (isTRUE(verdict$ok)) {
         job$status <- "done"
+        # A classifier may pass a job while flagging what went wrong inside it
+        # (some CV folds failed). Keep that: on_done callbacks and the plan
+        # runner treat a done-with-reason as "finished with warnings".
+        job$reason <- verdict$reason
       } else {
         job$status <- "error"
         job$reason <- verdict$reason
@@ -134,6 +155,7 @@ jm_poll_once <- function(jm) {
                error = function(e)
                  message("job ", ticket, " on_done failed: ", conditionMessage(e)))
     }
+    jm_fire_settle(jm, job)
   }
   if (length(settled)) jm_bump(jm)
   settled
@@ -159,6 +181,7 @@ jm_cancel <- function(jm, ticket) {
   job$finished <- Sys.time()
   jm$jobs[[ticket]] <- job
   jm_record(jm, "job_cancelled", job)
+  jm_fire_settle(jm, job)
   jm_bump(jm)
   list(ok = TRUE, killed = killed,
        reason = paste0("Job ", ticket, " (", job$step, ") cancelled."))
