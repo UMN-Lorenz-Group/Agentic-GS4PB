@@ -143,6 +143,14 @@ initSharedChat <- function(ps, run_log = NULL) {
   # card the full-page tab shows, and either can approve it.
   ps$proposals <- reactiveVal(list())
 
+  # L3: the one current plan (plans.R), and the queue of events the plan runner
+  # and job manager want the model to hear about. Events are produced from
+  # non-widget code (a job settling), so they cannot pick a widget to speak
+  # through; the full-page tab drains this queue (mount_events) and sends them.
+  ps$plan         <- reactiveVal(NULL)
+  ps$plan_seq     <- 0L
+  ps$agent_events <- reactiveVal(list())
+
   # The run log. app.R normally creates it earlier (the job manager needs it
   # before the chat exists) and passes it in; a caller that does not gets one.
   # The tick is created as a local first: assigning a reactiveVal into ps and
@@ -152,6 +160,65 @@ initSharedChat <- function(ps, run_log = NULL) {
   if (!is.function(run_log$tick)) run_log$tick <- reactiveVal(0)
   ps$run_log      <- run_log
   ps$run_log_tick <- run_log$tick
+}
+
+# ── Plans on ps ──────────────────────────────────────────────────────────────
+# Three small adapters that let plans.R / plan_runner.R stay Shiny-free while
+# the plan itself lives in a reactiveVal the cards can watch.
+#
+# All reads are isolated: these are called from the tool gate (a promise
+# callback) and from the runner (inside the job poller), neither of which is a
+# reactive consumer that should take a dependency.
+plan_store_on <- function(ps) list(
+  get = function() shiny::isolate(ps$plan()),
+  set = function(p) { ps$plan(p); invisible(p) }
+)
+
+# For agent_ctx(propose_plan = ...): assign the id and store. A pending plan the
+# user never decided on is simply replaced — one card, the newest proposal.
+# (A live plan never reaches here: propose_plan_from_args refuses first.)
+plan_sink <- function(ps) {
+  function(p) {
+    n <- shiny::isolate(ps$plan_seq) + 1L
+    ps$plan_seq <- n
+    if (is.null(p$id)) p$id <- paste0("PL", n)
+    ps$plan(p)
+    invisible(p)
+  }
+}
+
+# For makePlanRunner(emit = ...): turn a runner transition into a queued event
+# — a short display line for the transcript, the fuller text for the model,
+# and whether the model should be asked to respond at all. GS4PB_AGENT_EVENTS
+# bounds the cost: "all" (default) sends every event, "checkpoints" only those
+# that need a human or a summary, "none" keeps the transcript record only.
+plan_emit <- function(ps) {
+  function(event, plan, step = NULL, extra = NULL) {
+    mode <- Sys.getenv("GS4PB_AGENT_EVENTS", unset = "all")
+    n    <- length(plan$steps)
+    display <- switch(event,
+      approved   = paste0("\U0001f4cb Plan ", plan$id, " approved — running step 1/", n,
+                          " (", plan$steps[[1]]$step_id, ")."),
+      step_done  = paste0("✅ Plan ", plan$id, ": step ", step$index, "/", n, " (",
+                          step$step_id, ") ", step$message %||% "finished", "."),
+      checkpoint = paste0("⏸ Plan ", plan$id, " paused after step ", step$index, "/", n,
+                          " (", step$step_id, ") — review, then Continue or Stop."),
+      halted     = paste0("⛔ Plan ", plan$id, " halted: ", plan$reason %||% "", "."),
+      done       = paste0("\U0001f3c1 Plan ", plan$id, " complete: all ", n, " steps finished."),
+      cancelled  = paste0("❌ Plan ", plan$id, " cancelled",
+                          if (!is.null(plan$reason) && nzchar(plan$reason)) paste0(": ", plan$reason) else "", "."),
+      declined   = paste0("❌ Plan ", plan$id, " declined",
+                          if (!is.null(plan$reason) && nzchar(plan$reason)) paste0(": ", plan$reason) else "", "."),
+      paste0("Plan ", plan$id, ": ", event))
+    to_model <- switch(mode,
+      none        = FALSE,
+      checkpoints = event %in% c("checkpoint", "halted", "done", "declined", "cancelled"),
+      TRUE)
+    ev <- list(display = display, model_text = plan_event_text(plan, event, step, extra),
+               to_model = to_model, kind = event, at = Sys.time())
+    ps$agent_events(c(shiny::isolate(ps$agent_events()), list(ev)))
+    invisible(ev)
+  }
 }
 
 # ── Model selection ──────────────────────────────────────────────────────────
@@ -336,10 +403,11 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
   # so it is rendered here); `model_text` is the fuller instruction the model
   # receives. Nothing is typed into the input box — that would be putting words
   # in the user's mouth.
-  send_event <- function(display, model_text) {
+  send_event <- function(display, model_text, to_model = TRUE) {
     # Recorded before the client check: the decision happened whether or not
     # the model is reachable to comment on it.
     push_turn(list(role = "user", content = display, event = TRUE), render = TRUE)
+    if (!isTRUE(to_model)) return(invisible(NULL))
     if (!client_ready()) return(invisible(NULL))
     showNotification("Assistant is responding…", id = session$ns("event_wait"),
                      duration = NULL, type = "message")
@@ -571,19 +639,155 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
     )
   }
 
+  # ── Plans (L3) ─────────────────────────────────────────────────────────────
+  # One card with three faces: a pending plan to approve (with per-step
+  # "pause after" toggles the user can flip first), a live plan's progress
+  # (Cancel), and a paused plan's checkpoint (Continue / Stop). A finished plan
+  # stays visible until dismissed so the outcome is seen.
+  plan_click <- function(action, id, extra = "") paste0(
+    "Shiny.setInputValue('", session$ns("approval_click"), "', {id:'", id,
+    "', action:'", action, "', extra:'", extra, "', nonce: Date.now()}, {priority:'event'});")
+
+  plan_card <- function(p) {
+    if (is.null(p) || isTRUE(p$dismissed)) return(NULL)
+    n     <- length(p$steps)
+    total <- plan_total_minutes(p)
+    face  <- if (identical(p$status, "pending")) "pending" else
+             if (plan_is_live(p)) "live" else "final"
+    status_cls <- switch(p$status, pending = "panel-warning", running = "panel-info",
+                         paused = "panel-primary", done = "panel-success", "panel-danger")
+
+    step_rows <- lapply(p$steps, function(s) {
+      glyph <- switch(s$status, done = "✓", running = "▶", failed = "✗", "·")
+      is_cur <- identical(s$index, p$current) && plan_is_live(p)
+      tags$tr(class = if (is_cur) "gs4pb-plan-current" else NULL,
+        tags$td(glyph, " ", s$index),
+        tags$td(tags$strong(s$title %||% s$step_id),
+                if (length(s$overrides)) tags$div(class = "small text-muted",
+                                                  rl_format_params(s$overrides))),
+        tags$td(class = "text-right", if ((s$cost_minutes %||% 0) > 0) paste0("~", s$cost_minutes, " min")),
+        tags$td(
+          if (identical(face, "pending"))
+            tags$input(type = "checkbox", title = "Pause for review after this step",
+                       checked = if (isTRUE(s$checkpoint_after)) "checked" else NULL,
+                       onclick = plan_click("plan_toggle", p$id, s$index))
+          else if (isTRUE(s$checkpoint_after)) tags$span(class = "small text-muted", "⏸")
+        )
+      )
+    })
+
+    tags$div(class = paste("gs4pb-approval gs4pb-plan panel", status_cls),
+      tags$div(class = "panel-heading",
+        icon("list-check"),
+        tags$strong(paste0(" ", p$id, " · Plan: ", p$goal)),
+        tags$span(class = "pull-right small",
+                  paste0(n, " steps · ~", total, " min · ", p$status))
+      ),
+      tags$div(class = "panel-body",
+        tags$table(class = "table table-condensed gs4pb-approval-table",
+          tags$thead(tags$tr(tags$th("#"), tags$th("Step"), tags$th(""),
+                             tags$th(if (identical(face, "pending")) "Pause after" else ""))),
+          tags$tbody(step_rows)),
+        if (identical(p$status, "halted"))
+          tags$p(class = "text-danger small", tags$strong("Halted: "), p$reason),
+        if (identical(p$status, "paused"))
+          tags$p(class = "small", "Paused for your review. Continue with the next step, or stop here."),
+        tags$div(class = "gs4pb-approval-actions",
+          switch(face,
+            pending = tagList(
+              textInput(session$ns(paste0("approval_reason_", p$id)), label = NULL,
+                        placeholder = "Note to the assistant (optional)", width = "100%"),
+              tags$button("Approve plan", class = "btn btn-success btn-sm",
+                          onclick = plan_click("plan_approve", p$id)),
+              tags$button("Decline", class = "btn btn-default btn-sm",
+                          onclick = plan_click("plan_decline", p$id))),
+            live = tagList(
+              if (identical(p$status, "paused"))
+                tags$button("Continue", class = "btn btn-primary btn-sm",
+                            onclick = plan_click("plan_continue", p$id)),
+              tags$button(if (identical(p$status, "paused")) "Stop here" else "Cancel plan",
+                          class = "btn btn-danger btn-sm",
+                          onclick = plan_click("plan_cancel", p$id))),
+            final = tags$button("Dismiss", class = "btn btn-default btn-xs",
+                                onclick = plan_click("plan_dismiss", p$id))
+          )
+        )
+      )
+    )
+  }
+
+  plan_decide <- function(id, action, extra = NULL, reason = NULL) {
+    p <- shiny::isolate(ps$plan())
+    if (is.null(p) || !identical(p$id, id)) return(invisible(NULL))
+    if (is.null(actx) || is.null(actx$runner)) {
+      showNotification("Plans are not available in this session.", type = "error", duration = 6)
+      return(invisible(NULL))
+    }
+    r <- actx$runner
+    switch(action,
+      plan_toggle = {
+        i <- suppressWarnings(as.integer(extra))
+        if (!is.na(i) && identical(p$status, "pending")) ps$plan(plan_toggle_checkpoint(p, i))
+      },
+      plan_approve = {
+        res <- pr_start(r, p)
+        if (!isTRUE(res$ok)) showNotification(res$message, type = "error", duration = 8)
+      },
+      plan_decline = {
+        p <- plan_decline(p, reason); ps$plan(p)
+        if (!is.null(actx$run_log))
+          rl_append(actx$run_log, "plan_declined", plan_id = p$id, goal = p$goal, reason = reason)
+        plan_emit(ps)("declined", p)
+      },
+      plan_continue = {
+        res <- pr_continue(r)
+        if (!isTRUE(res$ok)) showNotification(res$message, type = "warning", duration = 6)
+      },
+      plan_cancel = {
+        res <- pr_cancel(r, reason, cancel_job = actx$cancel_job)
+        if (!isTRUE(res$ok)) showNotification(res$message, type = "warning", duration = 6)
+      },
+      plan_dismiss = ps$plan(plan_set(p, dismissed = TRUE)),
+      NULL)
+    invisible(NULL)
+  }
+
   mount_approvals <- function(input, output, out_id = "approvals") {
     output[[out_id]] <- renderUI({
-      pend <- prop_pending(ps$proposals())
-      if (!length(pend)) return(NULL)
-      tagList(lapply(unname(pend), proposal_card))
+      pend  <- prop_pending(ps$proposals())
+      cards <- lapply(unname(pend), proposal_card)
+      pc    <- if (is.function(ps$plan)) plan_card(ps$plan()) else NULL
+      if (!length(cards) && is.null(pc)) return(NULL)
+      tagList(pc, cards)
     })
     observeEvent(input$approval_click, {
       ev <- input$approval_click
       req(is.list(ev), !is.null(ev$id), !is.null(ev$action))
       reason <- input[[paste0("approval_reason_", ev$id)]]
       if (!is.null(reason) && !nzchar(trimws(reason))) reason <- NULL
-      decide(ev$id, ev$action, reason)
+      if (startsWith(ev$action, "plan_")) plan_decide(ev$id, ev$action, ev$extra, reason)
+      else decide(ev$id, ev$action, reason)
     })
+    invisible(NULL)
+  }
+
+  # ── Event drain ────────────────────────────────────────────────────────────
+  # Runner / job events land on ps$agent_events (see plan_emit). Exactly one
+  # widget should mount this — the full-page tab does — or every event would be
+  # spoken twice. Each event becomes a transcript turn and, when to_model is
+  # set, a request; the dispatch queue coalesces bursts.
+  mount_events <- function() {
+    observeEvent(ps$agent_events(), {
+      evs <- ps$agent_events()
+      if (!length(evs)) return()
+      ps$agent_events(list())
+      for (ev in evs) {
+        showNotification(ev$display, type = if (ev$kind %in% c("halted", "cancelled")) "error"
+                                            else if (identical(ev$kind, "checkpoint")) "warning"
+                                            else "message", duration = 8)
+        send_event(ev$display, ev$model_text, to_model = isTRUE(ev$to_model))
+      }
+    }, ignoreNULL = TRUE)
     invisible(NULL)
   }
 
@@ -595,7 +799,9 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
     send_message    = send_message,
     send_event      = send_event,
     decide          = decide,
+    plan_decide     = plan_decide,
     mount_approvals = mount_approvals,
+    mount_events    = mount_events,
     last_shown      = last_shown
   )
 }
@@ -613,6 +819,8 @@ gs4pb_agent_css <- function() tags$style(HTML("
   .gs4pb-approval-actions .form-group { margin: 0; flex: 1; }
   .gs4pb-approval-actions input { height: 28px; font-size: 12px; }
   .gs4pb-float-approvals { max-height: 220px; overflow-y: auto; padding: 0 6px; }
+  .gs4pb-plan-current td { background: #fff8e1; }
+  .gs4pb-plan .panel-heading strong { font-weight: 600; }
   .gs4pb-runlog table { font-size: 11px; margin-bottom: 4px; }
   .gs4pb-runlog td, .gs4pb-runlog th { padding: 2px 4px !important; }
 "))
@@ -774,6 +982,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
     do_full_replay <- core$do_full_replay
     send_message   <- core$send_message
     core$mount_approvals(input, output)
+    core$mount_events()                 # this widget only: see mount_events()
 
     # ── Autonomy level ────────────────────────────────────────────────────────
     # Announced in the transcript rather than changed silently, so the record

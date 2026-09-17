@@ -43,6 +43,9 @@ CHAT_CORE_READY <- local({
   source("ai_module/run_log.R")
   source("ai_module/autonomy.R")
   source("ai_module/approvals.R")
+  source("ai_module/job_manager.R")
+  source("ai_module/plans.R")
+  source("ai_module/plan_runner.R")
   source("ai_module/agent_tools.R")
   source("ai_module/chat_module.R")   # defines makeChatCore (+ helpers)
   TRUE
@@ -457,5 +460,237 @@ test_that("a request error frees the line for the next one", {
     expect_length(sent$calls, 2)                    # the queue moved on
     h <- shiny::isolate(session$userData$ps$chat_history())
     expect_match(h[[3]]$content, "Error communicating with Claude.*boom")
+  })
+})
+
+# ---- plans (L3): card, clicks, runner, events ----------------------------------
+# The whole L3 loop inside testServer: a plan is posted the way the gate does
+# it, the card renders, Approve starts the runner, a stub job settles, the
+# checkpoint pauses, Continue resumes, and every transition reaches the
+# transcript through the event drain. No model (chat_client NULL).
+
+plan_stub_proc <- function() {
+  p <- new.env(); p$alive <- TRUE
+  p$is_alive   <- function() p$alive
+  p$get_result <- function() list(ok = TRUE)
+  p$kill       <- function() { p$alive <- FALSE; p$killed <- TRUE }
+  p$finish     <- function() p$alive <- FALSE
+  p
+}
+
+plans_app <- function(level = "L3") {
+  server <- function(input, output, session) {
+    sent <- new.env(); sent$msgs <- list(); sent$runs <- list(); sent$procs <- list()
+    session$sendCustomMessage <- function(type, message) {
+      sent$msgs <- c(sent$msgs, list(message)); invisible(NULL)
+    }
+    ps <- shiny::reactiveValues(
+      chat_history = shiny::reactiveVal(list()), chat_client = NULL,
+      proposals = shiny::reactiveVal(list()),
+      plan = shiny::reactiveVal(NULL), plan_seq = 0L,
+      agent_events = shiny::reactiveVal(list()),
+      autonomy_level = level, current_stage = "me_merged", last_updated = Sys.time()
+    )
+    run_log <- makeRunLog(); ps$run_log <- run_log
+    jm  <- makeJobManager(run_log = run_log)
+    reg <- gs4pb_registry()
+    job_exec <- function(step_id) function(params, ctx) {
+      sent$runs <- c(sent$runs, list(step_id))
+      p <- plan_stub_proc(); sent$procs <- c(sent$procs, list(p))
+      t <- jm_submit(jm, step_id, p, params = params)
+      step_ok(step_id, params, kind = "job", ticket = t, message = paste(step_id, "started"))
+    }
+    reg$me_cv$run   <- job_exec("me_cv")
+    reg$me_gebv$run <- job_exec("me_gebv")
+    facts <- me_ready_facts
+    sctx <- step_ctx(input = function(id) list(mskFactrVar = "Env", mskFactrLev = "E1")[[id]],
+                     get   = function(name) facts[[name]])
+    actx <- agent_ctx(
+      step_ctx = sctx, registry = reg,
+      policy   = function() autonomy_policy(shiny::isolate(ps$autonomy_level)),
+      world    = function() list(plan_active = FALSE, running_heavy = 0L, minutes_used = 0),
+      propose  = proposal_sink(ps), run_log = run_log,
+      plan_store = plan_store_on(ps), propose_plan = plan_sink(ps),
+      cancel_job = function(t) jm_cancel(jm, t))
+    runner <- makePlanRunner(actx, plan_store_on(ps), emit = plan_emit(ps))
+    actx$runner <- runner
+    jm_on_settle(jm, function(job) pr_on_job_settled(runner, job))
+
+    session$userData$sent <- sent; session$userData$ps <- ps
+    session$userData$actx <- actx; session$userData$jm <- jm
+    core <- makeChatCore(session, ps, shiny::reactiveVal(NULL), actx)
+    core$mount_approvals(input, output)
+    core$mount_events()
+    session$userData$core <- core
+  }
+  shiny::shinyApp(shiny::fluidPage(), server)
+}
+
+# Post a plan the way the gate does.
+post_plan <- function(actx, steps = list(list(step_id = "me_cv", overrides = list(k = 5L),
+                                                checkpoint_after = TRUE), "me_gebv")) {
+  v <- plan_validate(new_plan(NULL, "CV then predict", steps), actx$step_ctx, actx$registry)
+  stopifnot(v$ok)
+  actx$propose_plan(v$plan)
+}
+
+click <- function(session, id, action, extra = "", nonce = as.numeric(Sys.time()))
+  session$setInputs(approval_click = list(id = id, action = action, extra = extra, nonce = nonce))
+
+events_in_transcript <- function(ps)
+  vapply(Filter(function(t) isTRUE(t$event), shiny::isolate(ps$chat_history())),
+         function(t) t$content, character(1))
+
+test_that("a pending plan renders a card with toggles, Approve and Decline", {
+  skip_unless_core()
+  shiny::testServer(plans_app(), {
+    expect_null(output$approvals$html)
+    p <- post_plan(session$userData$actx)
+    expect_equal(p$id, "PL1")
+    session$flushReact()
+    html <- as.character(output$approvals$html)
+    expect_match(html, "gs4pb-plan")
+    expect_match(html, "PL1 · Plan: CV then predict")
+    expect_match(html, "Approve plan"); expect_match(html, "Decline")
+    expect_match(html, "type=\"checkbox\"")
+    expect_match(html, "k=5")
+  })
+})
+
+test_that("toggling a checkpoint before approval changes the plan", {
+  skip_unless_core()
+  shiny::testServer(plans_app(), {
+    p <- post_plan(session$userData$actx); session$flushReact()
+    expect_true(shiny::isolate(session$userData$ps$plan())$steps[[1]]$checkpoint_after)
+    click(session, "PL1", "plan_toggle", "1")
+    expect_false(shiny::isolate(session$userData$ps$plan())$steps[[1]]$checkpoint_after)
+    click(session, "PL1", "plan_toggle", "2")
+    expect_true(shiny::isolate(session$userData$ps$plan())$steps[[2]]$checkpoint_after)
+  })
+})
+
+test_that("approve runs the plan: job -> checkpoint -> continue -> job -> done", {
+  skip_unless_core()
+  shiny::testServer(plans_app(), {
+    ps <- session$userData$ps; sent <- session$userData$sent; jm <- session$userData$jm
+    post_plan(session$userData$actx); session$flushReact()
+
+    click(session, "PL1", "plan_approve")
+    p <- shiny::isolate(ps$plan())
+    expect_equal(p$status, "running"); expect_equal(p$current, 1L)
+    expect_equal(unlist(sent$runs), "me_cv")
+    session$flushReact()
+    ev <- events_in_transcript(ps)
+    expect_match(ev[length(ev)], "Plan PL1 approved")
+    html <- as.character(output$approvals$html)
+    expect_match(html, "Cancel plan"); expect_false(grepl("Approve plan", html))
+
+    sent$procs[[1]]$finish(); jm_poll_once(jm)
+    p <- shiny::isolate(ps$plan())
+    expect_equal(p$status, "paused")
+    expect_equal(unlist(sent$runs), "me_cv")                        # me_gebv NOT started
+    session$flushReact()
+    ev <- events_in_transcript(ps)
+    expect_match(ev[length(ev)], "paused after step 1/2")
+    html <- as.character(output$approvals$html)
+    expect_match(html, "Continue"); expect_match(html, "Stop here")
+
+    click(session, "PL1", "plan_continue")
+    p <- shiny::isolate(ps$plan())
+    expect_equal(p$status, "running"); expect_equal(p$current, 2L)
+    expect_equal(unlist(sent$runs), c("me_cv", "me_gebv"))
+
+    sent$procs[[2]]$finish(); jm_poll_once(jm)
+    p <- shiny::isolate(ps$plan())
+    expect_equal(p$status, "done")
+    session$flushReact()
+    ev <- events_in_transcript(ps)
+    expect_match(ev[length(ev)], "Plan PL1 complete")
+    html <- as.character(output$approvals$html)
+    expect_match(html, "Dismiss")
+
+    click(session, "PL1", "plan_dismiss"); session$flushReact()
+    expect_null(output$approvals$html)
+
+    kinds <- vapply(rl_entries(ps$run_log), function(e) e$kind, character(1))
+    expect_true(all(c("plan_approved", "plan_step", "plan_checkpoint",
+                      "plan_continued", "plan_done") %in% kinds))
+  })
+})
+
+test_that("declining records the note and emits a declined event", {
+  skip_unless_core()
+  shiny::testServer(plans_app(), {
+    ps <- session$userData$ps
+    post_plan(session$userData$actx); session$flushReact()
+    do.call(session$setInputs, setNames(list("not today"), "approval_reason_PL1"))
+    click(session, "PL1", "plan_decline")
+    p <- shiny::isolate(ps$plan())
+    expect_equal(p$status, "declined"); expect_equal(p$reason, "not today")
+    expect_length(session$userData$sent$runs, 0)
+    session$flushReact()
+    expect_match(events_in_transcript(ps)[1], "declined: not today")
+  })
+})
+
+test_that("cancel mid-run kills the job and halts nothing else", {
+  skip_unless_core()
+  shiny::testServer(plans_app(), {
+    ps <- session$userData$ps; sent <- session$userData$sent
+    post_plan(session$userData$actx); session$flushReact()
+    click(session, "PL1", "plan_approve")
+    click(session, "PL1", "plan_cancel")
+    p <- shiny::isolate(ps$plan())
+    expect_equal(p$status, "cancelled")
+    expect_true(isTRUE(sent$procs[[1]]$killed))
+    expect_equal(unlist(sent$runs), "me_cv")
+    session$flushReact()
+    ev <- events_in_transcript(ps)
+    expect_match(ev[length(ev)], "cancelled")
+  })
+})
+
+test_that("lowering the level to L2 while paused halts on Continue", {
+  skip_unless_core()
+  shiny::testServer(plans_app(), {
+    ps <- session$userData$ps; sent <- session$userData$sent; jm <- session$userData$jm
+    post_plan(session$userData$actx); session$flushReact()
+    click(session, "PL1", "plan_approve")
+    sent$procs[[1]]$finish(); jm_poll_once(jm)
+    expect_equal(shiny::isolate(ps$plan())$status, "paused")
+    ps$autonomy_level <- "L2"
+    click(session, "PL1", "plan_continue")
+    p <- shiny::isolate(ps$plan())
+    expect_equal(p$status, "halted")
+    expect_equal(p$code, "NEEDS_CONFIRM")
+    expect_equal(unlist(sent$runs), "me_cv")
+    session$flushReact()
+    expect_match(as.character(output$approvals$html), "Halted:")
+  })
+})
+
+test_that("GS4PB_AGENT_EVENTS=checkpoints keeps step events out of the model queue", {
+  skip_unless_core()
+  withr::with_envvar(c(GS4PB_AGENT_EVENTS = "checkpoints"), {
+    shiny::testServer(plans_app(), {
+      ps <- session$userData$ps
+      emit <- plan_emit(ps)
+      p <- plan_approve(new_plan("PLx", "g", list("me_cv", "me_gebv")))
+      emit("approved", p); emit("checkpoint", p, p$steps[[1]])
+      evs <- shiny::isolate(ps$agent_events())
+      expect_false(evs[[1]]$to_model)
+      expect_true(evs[[2]]$to_model)
+    })
+  })
+})
+
+test_that("a new proposal supersedes a pending plan card", {
+  skip_unless_core()
+  shiny::testServer(plans_app(), {
+    actx <- session$userData$actx
+    post_plan(actx)
+    p2 <- post_plan(actx, steps = list("me_cv"))
+    expect_equal(p2$id, "PL2")
+    expect_equal(shiny::isolate(session$userData$ps$plan())$id, "PL2")
   })
 })

@@ -52,6 +52,10 @@ buildPipelineContext <- function(ps) {
                  "Do not call run_step again for these; wait for the approval event.",
                  pl, "")
   }
+  if (!is.null(ps$plan) && exists("plan_context_lines")) {
+    pl <- tryCatch(plan_context_lines(ps$plan()), error = function(e) character(0))
+    if (length(pl)) lines <- c(lines, "--- Multi-step plan ---", pl, "")
+  }
   if (!is.null(ps$run_log) && exists("rl_context_lines")) {
     rl <- tryCatch(rl_context_lines(ps$run_log, 8L), error = function(e) character(0))
     if (length(rl))

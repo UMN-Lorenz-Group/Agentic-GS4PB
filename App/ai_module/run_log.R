@@ -32,6 +32,7 @@ GS4PB_RUN_LOG_KINDS <- c(
   "plan_done",      # every step of a plan finished
   "plan_cancelled", # the user cancelled a running plan
   "plan_abandoned", # the session ended with a plan live
+  "plan_declined",  # the user declined a proposed plan
   "note"            # anything else worth recording
 )
 
@@ -154,6 +155,8 @@ rl_describe <- function(entry) {
                              if (!is.null(e$reason) && nzchar(e$reason)) paste0(": ", e$reason) else ""),
     plan_abandoned  = paste0("[plan ", e$plan_id %||% "?", "] abandoned at step ", e$step_index %||% "?",
                              " (session ended)"),
+    plan_declined   = paste0("declined plan ", e$plan_id %||% "?", ": ", e$goal %||% "",
+                             if (!is.null(e$reason) && nzchar(e$reason)) paste0(" (", e$reason, ")") else ""),
     paste0(e$original_kind %||% "note", ": ", e$message %||% "")
   )
 }
