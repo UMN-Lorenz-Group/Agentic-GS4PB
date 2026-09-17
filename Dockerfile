@@ -154,18 +154,29 @@ RUN apt-get update && apt-get install -y software-properties-common && \
     add-apt-repository ppa:deadsnakes/ppa && \
     apt-get update && apt-get install -y python3.12 python3.12-dev python3.12-venv && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
+# setuptools is PINNED below 81. alphaplantimpute2.py line 10 does
+#   from pkg_resources import get_distribution, DistributionNotFound
+# and setuptools stopped shipping pkg_resources at version 81. With an unpinned
+# `setuptools` this layer installed 83, so the wheel installed cleanly and then
+# failed at import — meaning the AlphaPlantImpute option in the app was dead:
+#   ModuleNotFoundError: No module named 'pkg_resources'
+# which surfaces in R as the far less obvious
+#   TypeError: 'ModuleNotFoundError' object does not support item assignment
+# Remove the pin once alphaplantimpute2 stops using pkg_resources.
 RUN python3.12 -m venv /srv/shiny-server/renv/python/virtualenvs/renv-python-3.12 && \
     /srv/shiny-server/renv/python/virtualenvs/renv-python-3.12/bin/pip install --upgrade pip && \
     /srv/shiny-server/renv/python/virtualenvs/renv-python-3.12/bin/pip install \
-      llvmlite numba numpy setuptools wheel \
-      /srv/shiny-server/alphaplantimpute2-1.5.3-py3-none-any.whl
+      llvmlite numba numpy "setuptools<81" wheel \
+      /srv/shiny-server/alphaplantimpute2-1.5.3-py3-none-any.whl && \
+    /srv/shiny-server/renv/python/virtualenvs/renv-python-3.12/bin/python -c \
+      "import alphaplantimpute2.alphaplantimpute2; print('alphaplantimpute2 import OK')"
 
 # Remove renv activation — not needed at runtime in Docker.
 # renv's .Rprofile sandboxes the library path and hides packages installed to site-library.
 RUN rm -f /srv/shiny-server/.Rprofile
 
-EXPOSE 8080
+EXPOSE 3838
 EXPOSE 8081
 
-# Pass API key at runtime: docker run -e ANTHROPIC_API_KEY=sk-ant-... -p 8080:8080 gs4pb-ai
-CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server\", host = \"0.0.0.0\", port = 8080)"]
+# Pass API key at runtime: docker run -e ANTHROPIC_API_KEY=sk-ant-... -p 3838:3838 gs4pb-ai
+CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server\", host = \"0.0.0.0\", port = 3838)"]

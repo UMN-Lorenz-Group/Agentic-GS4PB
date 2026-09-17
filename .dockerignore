@@ -18,3 +18,11 @@ App/.RData
 # Claude tooling
 .claude/
 App/.claude/
+# Secrets — MUST NOT be baked into the image.
+# COPY App/ /srv/shiny-server/ would otherwise embed a live ANTHROPIC_API_KEY
+# readable by anyone who pulls the image. Pass the key at runtime instead:
+#   docker run -e ANTHROPIC_API_KEY=... -e GS4PB_CHAT_MODEL=claude-opus-4-8 ...
+**/.Renviron
+**/.env
+**/.Env
+!App/renv/.Renviron

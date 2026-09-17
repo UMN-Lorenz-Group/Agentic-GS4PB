@@ -1,0 +1,45 @@
+FROM rocker/shiny:4.6.0
+
+# --- Java ---
+RUN apt-get update && apt-get install -y \
+    openjdk-11-jdk \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+ENV LD_LIBRARY_PATH="/usr/lib/R/lib:/usr/lib/x86_64-linux-gnu:/usr/lib/jvm/java-11-openjdk-amd64/lib/server/"
+ENV JAVA_HOME="/usr/lib/jvm/java-11-openjdk-amd64/"
+ENV PATH="$JAVA_HOME/bin:$PATH"
+ENV HOME=/root
+
+RUN R -e "dyn.load('/usr/lib/jvm/java-11-openjdk-amd64/lib/server/libjvm.so')"
+RUN R -e "options(java.parameters = '-Xmx30g')"
+RUN R -e "install.packages('shiny')"
+RUN R -e "install.packages('renv')"
+RUN R -e "library(shiny); library(renv)"
+
+# --- System libraries (all in one layer) ---
+RUN apt-get update && apt-get install -y \
+    gdal-bin libgdal-dev \
+    libharfbuzz-dev libfribidi-dev \
+    libbz2-dev \
+    gfortran \
+    libnlopt-dev \
+    cmake \
+    libsodium-dev \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# --- R 4.5.x C API compatibility shim ---
+# R 4.5.x removed Calloc(n,t), Realloc(p,n,t), Free(p) macros from R_ext/RS.h.
+# Guard with __has_include so the header is a no-op in sub-package configure tests
+# (e.g. fs/libuv) that don't have R's include path.
+RUN mkdir -p /root/.R && \
+    printf '#ifndef R_COMPAT_MACROS_H\n#define R_COMPAT_MACROS_H\n#ifdef __has_include\n#if __has_include(<R_ext/RS.h>)\n#include <R_ext/RS.h>\n#ifndef Calloc\n#define Calloc(n, t)       R_Calloc(n, t)\n#endif\n#ifndef Realloc\n#define Realloc(p, n, t)   R_Realloc(p, n, t)\n#endif\n#ifndef Free\n#define Free(p)            R_Free(p)\n#endif\n#endif\n#endif\n#endif\n' > /root/.R/rcompat.h && \
+    printf 'CPPFLAGS = -include /root/.R/rcompat.h -D_GNU_SOURCE\nCXXFLAGS = -g -O2 -include /root/.R/rcompat.h\n' > /root/.R/Makevars
+
+# --- Pre-install RcppEigen (bWGR dependency; cached before bWGR compile) ---
+RUN R -e "install.packages('RcppEigen', repos='https://cloud.r-project.org')"
+
+# --- bWGR from local tarball ---
+# CRAN install hangs indefinitely — use local source tarball.
+# RcppEigen/Eigen template compilation takes 15-20 min; single-threaded to avoid OOM.
+COPY App/bWGR_2.2.17.tar.gz /tmp/bWGR_2.2.17.tar.gz
+RUN MAKEFLAGS="-j1" R -e "install.packages('/tmp/bWGR_2.2.17.tar.gz', repos=NULL, type='source')"

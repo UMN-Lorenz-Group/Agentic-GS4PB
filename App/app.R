@@ -274,6 +274,13 @@ ui <- dashboardPage(skin="black",
 
 
   dashboardBody(
+    # Required for any shinyjs::enable/disable/show/hide to have an effect. Without
+    # it those calls fail silently, which disabled the whole AlphaPlantImpute
+    # workflow: "Impute Data" is created disabled and is only ever re-enabled via
+    # shinyjs::enable("impute_APIdata"), so neither building a library nor
+    # uploading a prebuilt .phase could unlock it. The plot show/hide calls in the
+    # SE:ST and SE:MT GP tabs were inert for the same reason.
+    shinyjs::useShinyjs(),
     custom_css,  # Include custom CSS
 
     # MathJax v3 full build — includes all TeX extensions (boldsymbol, ams, etc.) pre-loaded
@@ -558,7 +565,16 @@ ui <- dashboardPage(skin="black",
                      downloadButton("ExportImpGenoDF", "Export Imputed Genotypes"),
                      tags$br(),
                      tags$br(),
-                     tags$br() 
+                     # VCF export is only meaningful for the AlphaPlantImpute
+                     # route: it rebuilds the file from imputed_out.genotypes +
+                     # currentVCFIDTab.txt, which only that path writes.
+                     conditionalPanel(
+                       condition = "input.imputeMet == 'AlphaPlantImpute'",
+                       downloadButton("ExportImpGenoVCF", "Export Imputed VCF"),
+                       tags$br(),
+                       tags$br()
+                     ),
+                     tags$br()
                 )
           ),
           column(8, 
@@ -2548,6 +2564,18 @@ server <- function(input,output,session){
     selected_dir()
   })
 
+  # Where the AlphaPlantImpute intermediates live — the genotype table, the
+  # marker table, lib.phase and imputed_out.*. See apiFilePaths() for why these
+  # must not sit in the working directory: shiny::runApp() pins that to the app
+  # directory, which in a container is inside the image's writable layer, so the
+  # files never appear in the bind-mounted results folder and are lost with the
+  # container. Falls back to the working directory only when no output directory
+  # has been chosen yet, which preserves the old behaviour for that one case.
+  apiWorkDir <- reactive({
+    d <- outResults_Dir()
+    if (is.null(d) || !nzchar(trimws(d))) getwd() else d
+  })
+
   # Start GS Pipeline — welcome/setup message
   output$pipeline_welcome <- renderText({
     wf <- if (!is.null(input$workflow_select) && input$workflow_select == "ME")
@@ -2605,8 +2633,25 @@ server <- function(input,output,session){
     fp <- genoFile$datapath
 
     # Step 1 (sync, main process): read VCF once — TASSEL object stays in main JVM
-    tas  <- getTasObj(fp)
-    dfmt <- getGenoTas_to_DF(tas)
+    #
+    # rTASSEL throws a Java exception on anything it cannot parse — verified
+    # with a non-VCF file, a non-numeric POS and a header with no markers, all
+    # of which raise IllegalStateException. This runs BEFORE the promise below,
+    # so that chain's %...!% handler does not cover it, and an unhandled error
+    # here takes down the session on the first step of the workflow.
+    loaded <- tryCatch({
+      tas <- getTasObj(fp)
+      list(tas = tas, dfmt = getGenoTas_to_DF(tas))
+    }, error = function(e) {
+      removeNotification("vcf_loading")
+      msg <- paste("Could not read the VCF:", conditionMessage(e))
+      genoLoadMsg(msg)
+      showNotification(msg, type = "error", duration = NULL, session = session)
+      NULL
+    })
+    req(!is.null(loaded))
+    tas  <- loaded$tas
+    dfmt <- loaded$dfmt
     genoTasObj(tas)        # cache — GenoTas() uses this; no second VCF read needed
     genoDF_Data(dfmt)
     genoFilePath(fp)       # signal downstream reactives that geno data is ready
@@ -2752,16 +2797,16 @@ server <- function(input,output,session){
   hapLibLoaded <- reactiveVal(FALSE)
   hapLibStats <- reactiveVal(NULL)
   
-  observeEvent(input$inHapLib,{
+  observeEvent(input$inHapLib,withStepError("Loading the haplotype library", {
     if (is.null(input$inHapLib) ||
         tools::file_ext(input$inHapLib$datapath) != "phase") return()
     #browser()
      shinyjs::enable("impute_APIdata")
      hapLibStats(getLibStats(buildLib()))
      hapLibLoaded(TRUE)
-     write.table(buildLib(),"lib.phase",quote=FALSE,sep=" ",row.names=FALSE,col.names=FALSE)
+     write.table(buildLib(),apiFilePaths(apiWorkDir())$libFile,quote=FALSE,sep=" ",row.names=FALSE,col.names=FALSE)
 
-  })
+  }))
  
     
 
@@ -2858,8 +2903,8 @@ server <- function(input,output,session){
 
 
 # Start the process in a separate R process
-
-  observeEvent(input$FilterSites, {
+  
+  observeEvent(input$FilterSites, withStepError("Filter 1 statistics", {
 
     showNotification("Computing filter 1 stats …",
                      id = "filt1_stats", duration = NULL,
@@ -2875,7 +2920,7 @@ server <- function(input,output,session){
     showNotification("Filter 1 stats ready.", type = "message",
                      duration = 3, session = session)
 
-  })
+  }))
   
 ### Test output 
 # Periodically read the file and update the UI
@@ -2910,7 +2955,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   
 # Start the process in a separate R process
   
-  observeEvent(input$FilterTaxa,{
+  observeEvent(input$FilterTaxa,withStepError("Filter 2 statistics", {
 
     showNotification("Computing filter 2 stats …",
                      id = "filt2_stats", duration = NULL,
@@ -2926,7 +2971,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
     showNotification("Filter 2 stats ready.", type = "message",
                      duration = 3, session = session)
 
-  })
+  }))
   
 ### Test output 
 # Periodically read the file and update the UI
@@ -3000,9 +3045,9 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   #})
   
   
-   observeEvent(input$Impute,{
+   observeEvent(input$Impute,withStepError("Reading imputed genotypes", {
      GenoImp_DF1(getGenoTas_to_DF(GenoImp()))
-   })
+   }))
   
   ######## 
   
@@ -3011,7 +3056,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   
   # Start the process in a separate R process
   
-  observeEvent(input$Impute, {
+  observeEvent(input$Impute, withStepError("Imputation statistics", {
 
     showNotification("Computing imputation stats …",
                      id = "imp_stats", duration = NULL,
@@ -3027,7 +3072,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
     showNotification("Imputation stats ready.", type = "message",
                      duration = 3, session = session)
 
-  })
+  }))
   
   ### Test output 
   ## Periodically read the file and update the UI
@@ -3046,7 +3091,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   
  
   
-  observeEvent(input$imputeMet,{
+  observeEvent(input$imputeMet,withStepError("Checking the AlphaPlantImpute Python module", {
     
     if(impMethod()=="AlphaPlantImpute"){ 
       
@@ -3124,8 +3169,82 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
             )
         ),
         tags$br(),
-        
-        
+
+        # Run options shared by both steps. Names and defaults follow chapter 3
+        # of the AlphaPlantImpute2 1.5.3 manual.
+        fluidRow(
+          box(width = 12, title = tags$strong(tags$h3("AlphaPlantImpute Run Options")),
+              solidHeader = TRUE, status = "primary", collapsible = TRUE,
+              fluidRow(
+                column(3,
+                  checkboxInput("apiOverwrite",
+                                "Keep observed genotypes (-overwrite)", value = TRUE),
+                  helpText(tags$small(
+                    "On (recommended): only missing calls are imputed. Off is the",
+                    "AlphaPlantImpute default, which replaces EVERY genotype with the",
+                    "model's call — observed ones included — so real alleles absent",
+                    "from the haplotype library are lost."))
+                ),
+                column(3,
+                  numericInput("apiSeed", "Random seed (-seed)", value = 42, min = 0, step = 1),
+                  helpText(tags$small(
+                    "Leave blank for an unseeded run. A seed forces single-threaded",
+                    "analysis: AlphaPlantImpute resets -maxthreads to 1 when both are set."))
+                ),
+                column(3,
+                  numericInput("apiMaxThreads", "Analysis threads (-maxthreads)",
+                               value = 1, min = 1, step = 1),
+                  helpText(tags$small("Manual default: 1."))
+                ),
+                column(3,
+                  numericInput("apiIOThreads", "I/O threads (-iothreads)",
+                               value = 1, min = 1, step = 1),
+                  helpText(tags$small(
+                    "Manual default: 1. Above 1 is only recommended for very large",
+                    "files (>10,000 individuals)."))
+                )
+              ),
+              tags$hr(),
+              checkboxInput("apiUseDefaults",
+                            "Other default parameters — leave every remaining AlphaPlantImpute parameter at its default value",
+                            value = TRUE),
+              conditionalPanel(
+                condition = "input.apiUseDefaults == false",
+                helpText(tags$small(tags$em(
+                  "Values below are the manual's defaults; anything you change is passed explicitly."))),
+                fluidRow(
+                  column(3, numericInput("apiCallThresh", "Calling threshold (-calling_threshold)",
+                                         value = 0.1, min = 0, max = 1, step = 0.05),
+                            helpText(tags$small("Default 0.1; below 0.25 gives best-guess genotypes."))),
+                  column(3, numericInput("apiNWindows", "Windows (-n_windows)",
+                                         value = 5, min = 1, step = 1),
+                            helpText(tags$small("Default 5. Windows for targeted haplotype sampling."))),
+                  column(3, numericInput("apiError", "Genotyping error rate (-error)",
+                                         value = 0.01, min = 0, max = 1, step = 0.005),
+                            helpText(tags$small("Default 0.01."))),
+                  column(3, numericInput("apiRecomb", "Recombination rate (-recomb)",
+                                         value = 1, min = 0, step = 0.5),
+                            helpText(tags$small("Per chromosome. Default 1.")))
+                ),
+                fluidRow(
+                  column(6, radioButtons("apiHMM", "HMM type",
+                                         choices = c("Diploid (default)" = "diploid",
+                                                     "Haploid (-haploid)" = "haploid",
+                                                     "Joint (-joint)"     = "joint"),
+                                         selected = "diploid", inline = TRUE)),
+                  column(6, checkboxInput("apiIncorrectLoci",
+                                          "Report incorrectly sampled loci when building the library (-incorrect_loci)",
+                                          value = FALSE),
+                            helpText(tags$small(
+                              "Diagnostic: average loci mis-sampled from the HMM. Smaller is better;",
+                              "if more sample rounds do not reduce it, raise the number of haplotypes.")))
+                )
+              )
+          )
+        ),
+        tags$br(),
+
+
        fluidRow(
             
         box(width=6,title="API Build Status",solidHeader=TRUE,status="info",
@@ -3148,15 +3267,15 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
       
     } 
     
-  })
+  }))
   
 ###
   
-  observeEvent(input$imputeMet,{
+  observeEvent(input$imputeMet,withStepError("Preparing genotypes for AlphaPlantImpute", {
     if(impMethod()=="AlphaPlantImpute" && (!is.null(FiltGeno()))){
-      getGenoData_API(FiltGeno())
+      getGenoData_API(FiltGeno(), apiWorkDir())
     }
-  })
+  }))
   
   ####  
   
@@ -3173,58 +3292,188 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   
   #### 
   temp_file <- reactiveVal()
+  processComplete <- reactiveVal(FALSE)
   nHap <- reactive(input$nHap)
   nSampRnds <- reactive(input$nSampRnds)
   HDthresh <- reactive(input$HDthresh)
-  
-  observeEvent(input$build_library,{
+
+  # ── AlphaPlantImpute command-line options (manual chapter 3) ────────────────
+  #
+  # These inputs live inside output$APIUI, which only renders once
+  # AlphaPlantImpute is selected, so every one of them can be NULL here. Each
+  # accessor falls back to the manual's default rather than emitting a bad flag.
+  numArg <- function(flag, value, default = NULL) {
+    if (is.null(value) || length(value) != 1 || is.na(value)) {
+      if (is.null(default)) return(character(0)) else value <- default
+    }
+    c(flag, format(value, scientific = FALSE, trim = TRUE))
+  }
+
+  # Options that mean the same thing to -createlib and -impute.
+  apiCommonArgs <- reactive({
+    a <- numArg("-seed", input$apiSeed)          # blank seed => unseeded run
+    a <- c(a, numArg("-maxthreads", input$apiMaxThreads))
+    a <- c(a, numArg("-iothreads",  input$apiIOThreads))
+    if (isTRUE(input$apiUseDefaults)) return(a)  # nothing else passed explicitly
+    a <- c(a, numArg("-calling_threshold", input$apiCallThresh),
+              numArg("-error", input$apiError),
+              numArg("-recomb", input$apiRecomb))
+    if (identical(input$apiHMM, "haploid")) a <- c(a, "-haploid")
+    if (identical(input$apiHMM, "joint"))   a <- c(a, "-joint")
+    a
+  })
+
+  apiBuildArgs <- reactive({
+    a <- apiCommonArgs()
+    # -incorrect_loci is documented as a library-building diagnostic only.
+    if (!isTRUE(input$apiUseDefaults) && isTRUE(input$apiIncorrectLoci))
+      a <- c(a, "-incorrect_loci")
+    a
+  })
+
+  apiImputeArgs <- reactive({
+    a <- apiCommonArgs()
+    # -overwrite restores observed calls at non-missing loci. Without it
+    # AlphaPlantImpute replaces every genotype with its HMM call, which silently
+    # discards alleles that are absent from the haplotype library. Default here
+    # is on, the opposite of the tool's own default.
+    if (!identical(input$apiOverwrite, FALSE)) a <- c(a, "-overwrite")
+    # -n_windows drives targeted haplotype sampling, which only runs at
+    # imputation time.
+    if (!isTRUE(input$apiUseDefaults)) a <- c(a, numArg("-n_windows", input$apiNWindows))
+    a
+  })
+
+  # eventReactive, not observeEvent: the background process handle has to remain
+  # reachable so processStatus() below can poll it. Previously this was
+  # `rProcess <- callr::r_bg(...)` assigned to a local inside observeEvent, so
+  # the handle was discarded the moment the observer returned. Two consequences:
+  # the API Build Status panel never showed the build log, and nothing ever
+  # detected completion — so "Impute Data" stayed disabled and the only way
+  # through the workflow was to upload a prebuilt .phase library.
+  rProcess <- eventReactive(input$build_library,{
     #browser()
     # Extract necessary input values
     # Path for the temporary file
     temp_file(tempfile())
-    
+
+    # File paths are resolved here and passed in: the worker is a separate R
+    # process and must not depend on where its working directory happens to be.
+    apiPaths <- apiFilePaths(apiWorkDir())
+
+    if (!file.exists(apiPaths$genoFile)) {
+      showNotification(paste0(
+        "Cannot build the haplotype library: no '", basename(apiPaths$genoFile),
+        "' in ", apiPaths$dir, ". Load and filter genotypes, then re-select ",
+        "AlphaPlantImpute as the imputation method."),
+        type = "error", duration = 15)
+      req(FALSE)
+    }
+
     # Start the process in a separate R process
-    rProcess <- callr::r_bg(function(nHap, nSampRnds, HDthresh, temp_file) {
+    callr::r_bg(function(nHap, nSampRnds, HDthresh, temp_file, genoFile, libPrefix, extraArgs) {
       library(reticulate)
       #reticulate::use_virtualenv("./pyEnv", required = TRUE)
       reticulate::use_virtualenv("./renv/python/virtualenvs/renv-python-3.12", required = TRUE)
-      
+
       sys <- reticulate::import("sys")
       api2 <- reticulate::import("alphaplantimpute2.alphaplantimpute2")
-      
-      sys$argv <- c('alphaplantimpute2', '-createlib', '-out', 'lib',
-                    '-genotypes', 'current_GenoTable.genotypes',
+
+      sys$argv <- c('alphaplantimpute2', '-createlib', '-out', libPrefix,
+                    '-genotypes', genoFile,
                     '-n_haplotypes', as.character(nHap),
                     '-n_sample_rounds', as.character(nSampRnds),
                     '-hd_threshold', as.character(HDthresh),
-                    '-seed', '42')
-      
+                    extraArgs)
+
       sink(temp_file)
       tryCatch({
         api2$main()
       }, finally = {
         sink(NULL)
       })
-    }, args = list(nHap(), nSampRnds(), HDthresh(), temp_file()), stdout = temp_file(), stderr = temp_file())
-    
-  
-   
+    }, args = list(nHap(), nSampRnds(), HDthresh(), temp_file(),
+                   apiPaths$genoFile, apiPaths$libPrefix, apiBuildArgs()),
+       stdout = temp_file(), stderr = temp_file())
+
+  })
+
 ###
- 
-  
-  
+
   mssgAPIBuildOut <- reactiveVal(NULL)
- 
+
+  # Poll the build process and surface its log, mirroring processStatus2() for
+  # the impute step. On completion this is also what marks the build done and
+  # enables "Impute Data" — without it the button stayed disabled forever.
+  processStatus <- reactive({
+
+    invalidateLater(1000, session)  # Check every second
+    if(!is.null(rProcess()) && !rProcess()$is_alive()) {
+      rProcess()$kill()  # Ensures the background process is terminated
+    }
+    # Check if the process is running
+    if(!is.null(rProcess()) && rProcess()$is_alive()) {
+      if(file.exists(temp_file())){
+        lines <- readLines(temp_file(), warn = FALSE)
+        return(paste(lines, collapse = "\n"))
+      }
+      return("Waiting for output...")
+    }
+    # Check if the process has completed
+    if(!is.null(rProcess()) && !rProcess()$is_alive()){
+      if(file.exists(temp_file())){
+        lines <- readLines(temp_file(), warn = FALSE)
+        txt <- paste(lines, collapse = "\n")
+
+        # "No longer alive" is not "succeeded". callr exits non-zero when the
+        # worker died, and the status survives the kill() above. Without this
+        # a failed build announced "Build Completed", unlocked the impute step
+        # and reported success to the AI. Verified: R error -> 1, Python
+        # sys.exit() through reticulate -> 1, clean run -> 0.
+        status <- tryCatch(rProcess()$get_exit_status(),
+                           error = function(e) NA_integer_)
+        if (!identical(status, 0L)) {
+          failTxt <- paste(txt, apiFailureNote("Haplotype library build", status, lines),
+                           sep = "\n")
+          mssgAPIBuildOut(failTxt)
+          return(failTxt)
+        }
+
+        # Mark process as complete and update output
+        processComplete(TRUE)
+        shinyjs::enable("impute_APIdata")
+        mssgAPIBuildOut(paste(txt, "Build Completed", sep = "\n"))
+        return(paste(txt, "Build Completed", sep = "\n"))
+      }
+      return("Waiting for output...")
+    }
+    return("Error determining process status")
+  })
+
   ##
+  # Defined at server top level, not inside the build observer: an output
+  # registered inside an observer only exists once the button has been clicked,
+  # and is re-registered on every click.
    output$message <- renderText({
      invalidateLater(1000, session)
      if(hapLibLoaded()) {
        mssgLibStats <- hapLibStats()
       return(mssgLibStats)
+     }else{
+       processStatus()
      }
    })
-})
-  
+
+  # Keep polling even when the panel is not on screen. Shiny suspends hidden
+  # outputs, and mssgAPIBuildOut() is written ONLY inside processStatus(), which
+  # runs only while this output renders. So leaving the Impute tab — for
+  # instance to go and ask the assistant about the run — suspended the poller,
+  # the reactiveVal was never written, and the AI-state observer never fired.
+  # The build log and its settings were therefore invisible to the assistant
+  # exactly when a user would ask about them.
+  outputOptions(output, "message", suspendWhenHidden = FALSE)
+
+
 ######   
   
   
@@ -3245,27 +3494,40 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
     # Path for the temporary file
     
     temp_file2(tempfile())
-    
+
+    # As in the build step: resolve the paths in the app and hand them to the
+    # worker, which has no reason to share this process's working directory.
+    apiPaths <- apiFilePaths(apiWorkDir())
+
+    # The genotype table and the library are written by two different steps, so
+    # changing the output directory between them would leave them apart. Say so
+    # here rather than letting the Python side fail with a bare file-not-found.
+    missingFiles <- c(apiPaths$genoFile, apiPaths$libFile)
+    missingFiles <- missingFiles[!file.exists(missingFiles)]
+    if (length(missingFiles)) {
+      showNotification(paste0(
+        "Cannot impute: missing ", paste(basename(missingFiles), collapse = " and "),
+        " in ", apiPaths$dir, ". If the output directory changed after the ",
+        "haplotype library was built, rebuild it (or re-upload the .phase file) ",
+        "so both files sit together."),
+        type = "error", duration = 15)
+      req(FALSE)
+    }
+
     # Start the process in a separate R process
-    callr::r_bg(function(founder_file,temp_file){
+    callr::r_bg(function(founder_file,temp_file,genoFile,libFile,impPrefix,extraArgs){
       library(reticulate)
       reticulate::use_virtualenv("./renv/python/virtualenvs/renv-python-3.12", required = TRUE)
       sys <- import("sys")
       api2 <- import("alphaplantimpute2.alphaplantimpute2")
-      
-      if(is.null(founder_file)){
-        sys$argv <- c('alphaplantimpute2', '-impute', '-out', 'imputed_out',
-                      '-genotypes', 'current_GenoTable.genotypes',
-                      '-libphase','lib.phase'
-        )
-      }else {
-        sys$argv <- c('alphaplantimpute2', '-impute', '-out', 'imputed_out',
-                      '-genotypes', 'current_GenoTable.genotypes',
-                      '-founders', as.character(founder_file),
-                      '-libphase','lib.phase'
-        )
-      }
-      
+
+      argv <- c('alphaplantimpute2', '-impute', '-out', impPrefix,
+                '-genotypes', genoFile,
+                '-libphase', libFile)
+      if(!is.null(founder_file))
+        argv <- c(argv, '-founders', as.character(founder_file))
+      sys$argv <- c(argv, extraArgs)
+
       sink(temp_file)
       tryCatch({
         api2$main()
@@ -3274,8 +3536,11 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
       }, finally = {
         sink(NULL)
       })
-    }, args = list(founder_file,temp_file2()), stdout = temp_file2(), stderr = temp_file2())
-    
+    }, args = list(founder_file,temp_file2(),
+                   apiPaths$genoFile,apiPaths$libFile,apiPaths$impPrefix,
+                   apiImputeArgs()),
+       stdout = temp_file2(), stderr = temp_file2())
+
   })
   
   mssgAPIImputeOut <- reactiveVal(NULL)
@@ -3307,11 +3572,25 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
       if(file.exists(temp_file2())){
         lines <- readLines(temp_file2(), warn = FALSE)
         txt <- paste(lines, collapse = "\n")
+
+        # As in processStatus(): a dead worker is not a finished one. This is
+        # what let a founders file naming individuals absent from the haplotype
+        # library report "Imputation Completed", which set process2Complete()
+        # -> outputRead() -> a read of a stale imputed_out.genotypes, and took
+        # the session down.
+        status <- tryCatch(rProcess2()$get_exit_status(),
+                           error = function(e) NA_integer_)
+        if (!identical(status, 0L)) {
+          failTxt <- paste(txt, apiFailureNote("Imputation", status, lines), sep = "\n")
+          mssgAPIImputeOut(failTxt)
+          return(failTxt)
+        }
+
         # Mark process as complete and update output
         process2Complete(TRUE)
         # Ensure the background process is terminated
-        mssgAPIImputeOut(paste(txt, "Imputation Completed", collapse = "\n"))
-        return(paste(txt, "Imputation Completed", collapse = "\n"))
+        mssgAPIImputeOut(paste(txt, "Imputation Completed", sep = "\n"))
+        return(paste(txt, "Imputation Completed", sep = "\n"))
       }
       return("Waiting for output...")
     }
@@ -3322,12 +3601,20 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   output$message2 <- renderText({
     processStatus2()
   })
-  
+
+  # Same reasoning as output$message above: mssgAPIImputeOut() and
+  # process2Complete() are set inside processStatus2(), which only runs while
+  # this output renders. Suspending it when hidden meant an imputation that
+  # finished while the user was on another tab was never registered — neither
+  # for the AI state nor for GenoImp_DF2, which gates the imputed-genotype
+  # stats and the VCF export.
+  outputOptions(output, "message2", suspendWhenHidden = FALSE)
+
   # Observe and finalize output processing
   observe({
     req(process2Complete())
     outputRead(TRUE)  # Mark output as read
-    
+
   })
   
 ###### STOutPlots 
@@ -3408,9 +3695,19 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   
   observe({
     req(outputRead()) # Ensure output has been marked as read
-    ImpGeno <- getImpGenoData_API()  # Retrieve imputed genotype data
+    # An unhandled error in an observer takes the whole session down — the user
+    # loses every loaded dataset, not just this step. Report and stop.
+    ImpGeno <- tryCatch(
+      getImpGenoData_API(outDir = apiWorkDir()),  # Retrieve imputed genotype data
+      error = function(e) {
+        showNotification(paste("Could not read the imputed genotypes:",
+                               conditionMessage(e)),
+                         type = "error", duration = NULL)
+        NULL
+      })
+    req(!is.null(ImpGeno))
     GenoImp_DF2(ImpGeno)
-    
+
   })
 
 ### Get Imputed Geno Stats 
@@ -3420,7 +3717,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
 # Start the process in a separate R process
   
  
-  observe({ 
+  observe(withStepError("Imputation statistics", { 
     
     temp_file0e2(tempfile())
     if(!is.null(GenoImp_DF2())){
@@ -3428,7 +3725,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
       cat(getGenoImp1Stats(Geno_DF(),GenoImp_DF2()))
       sink()
     }
-  })
+  }))
   
 ### Test output 
 ## Periodically read the file and update the UI
@@ -3509,7 +3806,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
 
   pcaResult <- reactiveVal(NULL)
 
-  observeEvent(input$RunPCA, {
+  observeEvent(input$RunPCA, withStepError("PC analysis", {
     req(pcGenoTable())
     withProgress(message="Running PC Analysis...", value=0, {
       pcaResult(getGenoPC(pcGenoTable(), input$nPCsComp))
@@ -3523,7 +3820,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
         paste0("Variance explained (%) by PC: ",
                paste(paste0("PC", seq_along(pct), "=", pct, "%"), collapse=", "))
       ), collapse="\n")
-  })
+  }))
 
   pcaDF <- reactive({
     req(pcaResult())
@@ -4585,11 +4882,11 @@ processWthDat <- reactive(input$processWth)
 
  EnvK_Mod <- reactiveVal(NULL)
 
- observeEvent(input$OtherLoc,{
+ observeEvent(input$OtherLoc,withStepError("Syncing environmental and phenotypic data", {
    if (is.null(input$inFileLocCoord) ||
        tools::file_ext(input$inFileLocCoord$datapath) != "csv") return()
    EnvK_Mod(syncEnvPhenoDat(EnvK(),LocCoords(),OtherLoc()))
- })
+ }))
 
 
 OtherLoc <- reactive(input$OtherLoc)
@@ -4926,8 +5223,8 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
 		TSOptOutputTab(TSOptOutput[[1]]) 
         Train_STPGA(TSOptOutput[[2]])
 		Train_Random(TSOptOutput[[3]])
-		SEOptTSMssg(paste(txt, "\n Computations completed", collapse = "\n"))
-        return(paste(txt, "\n Computations completed", collapse = "\n"))
+		SEOptTSMssg(paste(txt, "Computations completed", sep = "\n"))
+        return(paste(txt, "Computations completed", sep = "\n"))
       } else {
         return("Waiting for output...")
       }
@@ -4937,8 +5234,52 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
   })
  
   
-  output$messageOptTS <- renderText({ 
+  output$messageOptTS <- renderText({
     processStatus4b()
+  })
+
+  # As with the AlphaPlantImpute panels: SEOptTSMssg() and processComplete4b()
+  # are written inside processStatus4b(), which only runs while this output
+  # renders. Hidden outputs are suspended, so an optimisation that finished
+  # while the user was on another tab was never registered.
+  outputOptions(output, "messageOptTS", suspendWhenHidden = FALSE)
+
+  # Training-population optimisation → AI state.
+  #
+  # The comparison table is the point of this stage: it reports predictive
+  # ability for the optimised training set against a random set of the same
+  # size, for three models. Without it the assistant could not say whether
+  # optimising helped, or by how much — nor which lines the user should
+  # actually phenotype.
+  observe({
+    req(TSOptOutputTab())
+    tab <- TSOptOutputTab()
+    ps$ts_opt_results <- tryCatch({
+      t2 <- as.data.frame(tab)
+      colnames(t2) <- c("Ridge Regression", "BayesB", "Bayes LASSO")
+      rownames(t2) <- c("Optimal Set", "Random Set")
+      c("Predictive ability by model (cross-validation):",
+        capture.output(print(round(t2, 3))),
+        "",
+        paste0("Read row-wise: 'Optimal Set' is the training population chosen by ",
+               "the optimisation, 'Random Set' is a random sample of the same size. ",
+               "The difference is what optimisation bought."))
+    }, error = function(e) capture.output(print(tab)))
+
+    ps$ts_opt_params <- tryCatch({
+      ga <- GAParameters
+      c(paste0("Candidate population size: ", noCandidates()),
+        paste0("Training population size selected: ", nTrainToSelect()),
+        paste0("Optimisation criterion: ",
+               tryCatch(optimCriteria(), error = function(e) "not recorded")),
+        paste0("GA: npop=", ga$npop, ", nelite=", ga$nelite,
+               ", mutprob=", ga$mutprob, ", niterations=", ga$niterations,
+               ", errorstat=", ga$errorstat))
+    }, error = function(e) NULL)
+
+    if (!is.null(SEOptTSMssg())) ps$ts_opt_status <- SEOptTSMssg()
+    ps$current_stage <- "ts_optimised"
+    ps$last_updated  <- Sys.time()
   })
   
   outputTS_CV_Tab <- reactive({
@@ -5274,8 +5615,8 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
          
          processComplete5a(TRUE)
          cvrOutputListST(rProcess5a()$get_result()) /
-           STCVMssg(paste(txt, "\n Cross Validation Completed", collapse = "\n"))  
-           return(paste(txt, "\n Cross Validation Completed", collapse = "\n"))
+           STCVMssg(paste(txt, "Cross Validation Completed", sep = "\n"))  
+           return(paste(txt, "Cross Validation Completed", sep = "\n"))
          
        }else {
          return("Waiting for output...")
@@ -5371,8 +5712,8 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
         txt <- paste(lines, collapse = "\n")
         processComplete5b(TRUE)
         cvrOutputListMT(rProcess5b()$get_result()) /
-        MTCVMssg(paste(txt,"\n","Cross Validation Completed", collapse = "\n"))
-        return(paste(txt,"\n","Cross Validation Completed", collapse = "\n"))
+        MTCVMssg(paste(txt, "Cross Validation Completed", sep = "\n"))
+        return(paste(txt, "Cross Validation Completed", sep = "\n"))
       } else {
         return("Waiting for output...")
       }
@@ -5675,22 +6016,22 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
   },colnames=TRUE,rownames=TRUE)
   
   
-  observe({ 
+  observe(withStepError("Writing cross-validation output", { 
     req(cvrOutputListST())
     #browser()
     if(!is.null(cvrOutputListST())){
       writeCVOutTable(cvrOutputListST(),"ST",outResults_Dir())
       
     }
-  })
+  }))
   
-  observe({ 
+  observe(withStepError("Writing cross-validation output", { 
     req(cvrOutputListMT())
     if(!is.null(cvrOutputListMT())){
       writeCVOutTable(cvrOutputListMT(),"MT",outResults_Dir())
     
     }
-  })
+  }))
   
  
   
@@ -5704,27 +6045,27 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
   
   
   
-  observe({ 
+  observe(withStepError("Writing GP output", { 
     req(gpOutputListST())
     
     if(!is.null(gpOutputListST())){
       writeGPOutTable(gpOutputListST(),"ST",outResults_Dir())
       
     }
-  })
+  }))
     
 
-  observe({ 
+  observe(withStepError("Writing GP output", { 
     req(gpOutputListMT())
     
     if(!is.null(gpOutputListMT())){
       writeGPOutTable(gpOutputListMT(),"MT",outResults_Dir())
       
     }
-  }) 
+  })) 
   
   
-  observe({ 
+  observe(withStepError("Writing output tables", { 
     req(outputListMETab())
     
     if(!is.null(outputListMETab())){
@@ -5733,7 +6074,7 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
       write.table(as.data.frame(outputListMETab()),oFNME, row.names = FALSE,sep="\t")
       
     }
-  }) 
+  })) 
   
 
 ## & CV_run_Tab()==CV_out_Tab() & CV_run_Tab()==CV_out_Tab()
@@ -5774,7 +6115,7 @@ cvrOutputListME <- reactive({
 })
   
  
- observeEvent(cvrOutputListME(), {
+ observeEvent(cvrOutputListME(), withStepError("Writing output tables", {
    summ <- cvrOutputListME()
    if (is.null(summ)) return()
    b <- MECV_Out_List()
@@ -5791,7 +6132,7 @@ cvrOutputListME <- reactive({
      if (!is.null(summ$var_long))
        write.csv(as.data.frame(summ$var_long), paste0(outResults_Dir(), "/ME_", cvmetVar, "_Variance_OutTable_LongFmt.csv"), quote=FALSE)
    }
- })
+ }))
 
 
 ####
@@ -5996,8 +6337,8 @@ output$emCVRME <- renderTable({
         txt <- paste(lines, collapse = "\n")
         processComplete7a(TRUE)
         gpOutputListST(rProcess7a()$get_result()) 
-        STGPMssg(paste(txt, "\n Computations Completed", collapse = "\n"))
-          return(paste(txt, "\n Computations Completed", collapse = "\n"))
+        STGPMssg(paste(txt, "Computations Completed", sep = "\n"))
+          return(paste(txt, "Computations Completed", sep = "\n"))
       } else {
         return("Waiting for output...")
       }
@@ -6113,8 +6454,8 @@ output$emCVRME <- renderTable({
         txt <- paste(lines, collapse = "\n")
         processComplete7b(TRUE)
         gpOutputListMT(rProcess7b()$get_result()) 
-        MTGPMssg(paste(txt, "\n Computations completed", collapse = "\n"))
-        return(paste(txt, "\n Computations completed", collapse = "\n"))
+        MTGPMssg(paste(txt, "Computations completed", sep = "\n"))
+        return(paste(txt, "Computations completed", sep = "\n"))
       } else {
         return("Waiting for output...")
       }
@@ -6646,7 +6987,7 @@ output$emCVRME <- renderTable({
   
 ### 
 
-  observe({
+  observe(withStepError("ME GP plots", {
     req(gpOutputListSTME())
 
     print("PlotCall_In")
@@ -6657,7 +6998,7 @@ output$emCVRME <- renderTable({
                                      fitEnvCovs_MEGP(), ii, outResults_Dir(),
                                      reaction = reaction_MEGP())
     })
-  })
+  }))
   
    # observe({
     # req(nModels())
@@ -6715,7 +7056,7 @@ output$emCVRME <- renderTable({
   })
 
   # Step 1: QC Filtering
-  observeEvent(input$RunKinQC, {
+  observeEvent(input$RunKinQC, withStepError("Kinship QC filtering", {
     req(kinGenoTable())
     withProgress(message = "Running QC Filtering...", value = 0, {
       kinQCResult(getQCFilteredM(
@@ -6728,7 +7069,7 @@ output$emCVRME <- renderTable({
         impute           = input$kinImpute
       ))
     })
-  })
+  }))
 
   output$kinQCMsg    <- renderText({ req(kinQCResult()); kinQCResult()$msg })
   output$kinQCHeteroz <- renderPlot({ req(kinQCResult()); print(kinQCResult()$plot.heteroz) },   bg="white")
@@ -6743,7 +7084,7 @@ output$emCVRME <- renderTable({
   )
 
   # Step 2: G Matrix Estimation
-  observeEvent(input$RunGmat, {
+  observeEvent(input$RunGmat, withStepError("G matrix estimation", {
     req(kinQCResult())
     kinDedupResult(NULL)   # reset dedup when G is re-estimated
     withProgress(message = "Estimating G Matrix...", value = 0, {
@@ -6762,7 +7103,7 @@ output$emCVRME <- renderTable({
                ", range: [", round(min(od), 3), ", ", round(max(od), 3), "]"),
         kinGmatResult()$msg
       ), collapse="\n")
-  })
+  }))
 
   output$kinGmatMsg <- renderText({ req(kinGmatResult()); kinGmatResult()$msg })
 
@@ -6781,13 +7122,13 @@ output$emCVRME <- renderTable({
   )
 
   # Step 3a: Kinship Diagnostics
-  observeEvent(input$RunKinDiag, {
+  observeEvent(input$RunKinDiag, withStepError("Kinship diagnostics", {
     req(kinGmatResult())
     kinDedupResult(NULL)   # reset dedup when diagnostics are re-run
     withProgress(message = "Running Kinship Diagnostics...", value = 0, {
       kinDiagResult(getKinshipDiag(kinGmatResult()$G, duplicate.thr = input$kinDupThr))
     })
-  })
+  }))
 
   output$kinDiagMsg     <- renderText({ req(kinDiagResult()); kinDiagResult()$msg })
   output$kinDiagPlot    <- renderPlot({ req(kinDiagResult()); print(kinDiagResult()$plot.diag) },    bg="white")
@@ -6808,7 +7149,7 @@ output$emCVRME <- renderTable({
   }, striped = TRUE, hover = TRUE, bordered = TRUE)
 
   # Step 3a-extra: Remove Duplicates from G
-  observeEvent(input$RemoveDuplicates, {
+  observeEvent(input$RemoveDuplicates, withStepError("Duplicate removal", {
     req(kinDiagResult())
     dup <- kinDiagResult()$list.duplicate
     G   <- kinGmatResult()$G
@@ -6820,7 +7161,7 @@ output$emCVRME <- renderTable({
     if (!is.null(ps$gmat_results)) {
       ps$gmat_results <- paste(ps$gmat_results, "\n--- Duplicate Removal ---\n", res$msg, sep="")
     }
-  })
+  }))
 
   output$kinDedupMsg <- renderText({
     req(kinDedupResult())
@@ -6836,7 +7177,7 @@ output$emCVRME <- renderTable({
   )
 
   # Step 3b: Fine-tune G
-  observeEvent(input$RunKinTune, {
+  observeEvent(input$RunKinTune, withStepError("G matrix tuning", {
     req(kinGmatResult())
     req(input$kinTuneMethod != "none")
     withProgress(message = "Fine-tuning G Matrix...", value = 0, {
@@ -6862,7 +7203,7 @@ output$emCVRME <- renderTable({
         "--- Diagnostic output for tuned G ---",
         kinTuneResult()$check_msg
       ), collapse="\n")
-  })
+  }))
 
   output$kinTuneMsg         <- renderText({
     req(kinTuneResult())
@@ -6894,14 +7235,14 @@ output$emCVRME <- renderTable({
   }, bg="white")
 
   # Step 3c: Kinship PCA
-  observeEvent(input$RunKinPCA, {
+  observeEvent(input$RunKinPCA, withStepError("Kinship PCA", {
     G <- if (!is.null(kinTuneResult())) kinTuneResult()$Gb else {
       req(kinGmatResult()); kinGmatResult()$G
     }
     withProgress(message = "Running Kinship PCA...", value = 0, {
       kinPCAResult(getKinshipPCA(G, ncp = input$kinNcp))
     })
-  })
+  }))
 
   output$kinPCAScree <- renderPlot({
     req(kinPCAResult())
@@ -6923,8 +7264,45 @@ output$emCVRME <- renderTable({
       "ImputedGenotypesDF.txt"
     },
     content = function(file) {
-      
+
       write.table(as.data.frame(GenoImp_DF()), file, row.names = FALSE)
+    }
+  )
+
+  # Export the AlphaPlantImpute output as a VCF, reusing the header of the VCF
+  # the user uploaded. Rebuilt from the files the imputation leaves behind
+  # (imputed_out.genotypes + currentVCFIDTab.txt) rather than from GenoImp_DF(),
+  # so the marker order the two share is preserved exactly.
+  output$ExportImpGenoVCF <- downloadHandler(
+    filename = function() {
+      paste0("ImputedGenotypes_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".vcf")
+    },
+    content = function(file) {
+      req(input$infileVCF)
+      res <- tryCatch(
+        exportImputedVCF(infileVCF = input$infileVCF$datapath, outFile = file,
+                         outDir = apiWorkDir()),
+        error = function(e) {
+          showNotification(paste("VCF export failed:", conditionMessage(e)),
+                           type = "error", duration = 12)
+          req(FALSE)
+        })
+      e <- attr(res, "export")
+      msg <- sprintf("Imputed VCF written: %d markers x %d samples (%d header lines carried over)",
+                     e$n_markers_written, e$n_samples, e$header_lines)
+      if (e$n_multiallelic_dropped > 0)
+        msg <- paste0(msg, sprintf(". %d multi-allelic marker(s) omitted — a 0/1/2 dosage cannot say which alternate allele a call refers to.",
+                                   e$n_multiallelic_dropped))
+      if (e$n_id_from_chrompos > 0)
+        msg <- paste0(msg, sprintf(". %d marker(s) had no SNP ID; CHROM-POS used instead.",
+                                   e$n_id_from_chrompos))
+      if (e$n_unknown_ref > 0)
+        msg <- paste0(msg, sprintf(". %d marker(s) have an unknown reference allele (REF not A/C/G/T); their genotypes will not read back correctly.",
+                                   e$n_unknown_ref))
+      if (e$n_contigs_recased > 0)
+        msg <- paste0(msg, sprintf(". %d marker(s) re-cased to match the contig IDs declared in the source header.",
+                                   e$n_contigs_recased))
+      showNotification(msg, type = "message", duration = 12)
     }
   )
   
@@ -7052,7 +7430,7 @@ output$emCVRME <- renderTable({
   
   outResults_Dir <- reactiveVal(NULL)
   
-  observe({
+  observe(withStepError("Writing the session log", {
     
    
     sessionID <- substring(session$token,1,10)
@@ -7217,19 +7595,33 @@ output$emCVRME <- renderTable({
       # file.copy(log_file, output_path, overwrite = TRUE)
 
 
-  })
+  }))
 
 
   # ── AI Pipeline State Observers ─────────────────────────────────────────────
 
-  # VCF loaded
+  # VCF loaded — or failed to load
   observe({
     msg <- genoLoadMsg()
-    if (!is.null(msg) && !grepl("Waiting|Loading", msg, ignore.case = TRUE)) {
-      ps$vcf_stats    <- msg
+    if (is.null(msg) || grepl("^Waiting|^Loading", msg)) return()
+
+    # genoLoadMsg drives the "Genotype QC Stats" panel and carries BOTH
+    # outcomes: the statistics on success, the failure text on a VCF that could
+    # not be read or a QC step that threw. Recording a failure verbatim told the
+    # assistant the genotypes were loaded and handed it an error message as if
+    # it were the statistics — the same way a founders-less imputation was once
+    # reported as pedigree-based. Say plainly which one this is.
+    if (grepl("^Could not read the VCF|^Error computing QC stats", msg)) {
+      ps$vcf_stats <- paste(
+        "VCF LOAD FAILED — there is no genotype data in this session.",
+        "Do not describe markers, taxa or QC statistics; none were computed.",
+        msg, sep = "\n")
+      ps$current_stage <- "vcf_failed"
+    } else {
+      ps$vcf_stats     <- msg
       ps$current_stage <- "vcf_loaded"
-      ps$last_updated  <- Sys.time()
     }
+    ps$last_updated <- Sys.time()
   })
 
   # Filter 1 (marker-level)
@@ -7251,12 +7643,131 @@ output$emCVRME <- renderTable({
   })
 
   # Imputation
+  #
+  # Two imputation routes write their stats to different reactiveVals:
+  # LDKNNI/Numeric -> mssgImpGeno1StatsOut(), AlphaPlantImpute ->
+  # mssgImpGeno2StatsOut(). This observer previously read only the first, so a
+  # user who imputed with AlphaPlantImpute left ps$impute_stats NULL — the
+  # assistant saw no imputation at all, and because req() never passed,
+  # current_stage never advanced to "imputed" either. Take whichever belongs to
+  # the method actually selected, falling back to the other so a stale
+  # selection cannot blank the state.
   observe({
-    req(mssgImpGeno1StatsOut())
-    ps$impute_stats  <- mssgImpGeno1StatsOut()
-    ps$impute_method <- tryCatch(input$imputeMet, error = function(e) NULL)
+    method <- tryCatch(input$imputeMet, error = function(e) NULL)
+    api    <- identical(method, "AlphaPlantImpute")
+    primary   <- if (api) mssgImpGeno2StatsOut() else mssgImpGeno1StatsOut()
+    secondary <- if (api) mssgImpGeno1StatsOut() else mssgImpGeno2StatsOut()
+    stats <- if (!is.null(primary) && nzchar(primary)) primary else secondary
+    req(stats)
+    ps$impute_stats  <- stats
+    ps$impute_method <- method
     ps$current_stage <- "imputed"
     ps$last_updated  <- Sys.time()
+  })
+
+  # ── AlphaPlantImpute → AI state ─────────────────────────────────────────────
+  #
+  # These record the run AS IT HAPPENS, not only once it finishes. The earlier
+  # version keyed off mssgAPIBuildOut()/mssgAPIImputeOut(), which are written
+  # only inside the "process has completed" branch of processStatus(), so for
+  # the whole duration of a build — minutes on a real panel — the assistant
+  # could not see that anything was running. Asked mid-run it would say no
+  # imputation had been done.
+  #
+  # Three separate triggers, because they answer different questions:
+  #   - method chosen        -> the moment the dropdown changes
+  #   - run started + params -> the moment the button is clicked
+  #   - live log + finished  -> polled from processStatus()/processStatus2()
+
+  # The chosen method should be visible even before anything is run.
+  observeEvent(input$imputeMet, {
+    ps$impute_method <- input$imputeMet
+    ps$last_updated  <- Sys.time()
+  }, ignoreInit = FALSE)
+
+  # An uploaded .phase library replaces the build step entirely.
+  observeEvent(input$inHapLib, {
+    req(input$inHapLib)
+    ps$api_lib_source <- paste0(
+      "Uploaded prebuilt haplotype library (.phase): '", input$inHapLib$name,
+      "'. The in-app build step was skipped, so no build settings apply.")
+    ps$last_updated <- Sys.time()
+  })
+
+  # Build clicked: settings are known now, so record them now.
+  observeEvent(input$build_library, {
+    ps$impute_method  <- "AlphaPlantImpute"
+    ps$api_lib_source <- "Haplotype library built in-app from the filtered genotypes."
+    ps$api_build_params <- tryCatch(c(
+      paste0("Non-missing threshold for high-density genotypes: ", HDthresh()),
+      paste0("Number of haplotypes: ", nHap()),
+      paste0("Number of sample rounds: ", nSampRnds()),
+      # Report the flags actually handed to AlphaPlantImpute rather than a
+      # description of them, so the assistant cannot drift from the real run.
+      paste0("Command-line options passed to -createlib: ",
+             if (length(apiBuildArgs())) paste(apiBuildArgs(), collapse = " ")
+             else "none beyond those above (all other parameters at AlphaPlantImpute defaults)")
+    ), error = function(e) NULL)
+    ps$api_build_status <- "RUNNING — haplotype library build started; no output yet."
+    ps$current_stage    <- "api_build_running"
+    ps$last_updated     <- Sys.time()
+  }, ignoreInit = TRUE)
+
+  # Live build log. processStatus() re-evaluates every second while the build
+  # runs and returns the partial AlphaPlantImpute2 output, so the assistant can
+  # report progress rather than only the end state.
+  observe({
+    st <- tryCatch(processStatus(), error = function(e) NULL)
+    req(!is.null(st), nzchar(st))
+    done <- grepl("Build Completed", st, fixed = TRUE)
+    ps$api_build_status <- if (done) st else paste0("RUNNING — build in progress.\n", st)
+    ps$current_stage    <- if (done) "api_build_done" else "api_build_running"
+    ps$last_updated     <- Sys.time()
+  })
+
+  # Impute clicked. Whether this is population- or pedigree-based is decided
+  # here, by whether a founders file exists — the worker passes '-founders'
+  # only when founder() is non-NULL. Recording it at click time means the
+  # assistant has the right answer while the run is still going, instead of
+  # inferring one from the method's documentation.
+  observeEvent(input$impute_APIdata, {
+    fnd <- tryCatch(founder(), error = function(e) NULL)
+    ps$api_impute_mode <- if (is.null(fnd) || !nzchar(as.character(fnd))) {
+      paste0("Population-based imputation. No founders file was uploaded, so the ",
+             "'-founders' argument was NOT passed to AlphaPlantImpute2. This run ",
+             "was NOT pedigree-based.")
+    } else {
+      paste0("Pedigree-based imputation. A founders file was uploaded and passed ",
+             "via '-founders', which AlphaPlantImpute2 uses for the faster ",
+             "pedigree-based path.")
+    }
+    ps$api_impute_params <- tryCatch({
+      args <- apiImputeArgs()
+      c(paste0("Command-line options passed to -impute: ",
+               if (length(args)) paste(args, collapse = " ") else "none (all defaults)"),
+        if (any(args == "-overwrite"))
+          paste0("'-overwrite' IS set: observed (non-missing) genotypes are kept as ",
+                 "scored and only missing calls are imputed.")
+        else
+          paste0("'-overwrite' is NOT set. This is AlphaPlantImpute's own default and ",
+                 "it replaces EVERY genotype with the model's call, including calls ",
+                 "that were directly observed. Alleles absent from the haplotype ",
+                 "library are lost, which can make a polymorphic marker monomorphic. ",
+                 "Treat differences from the input genotypes as expected for this run."))
+    }, error = function(e) NULL)
+    ps$api_impute_status <- "RUNNING — imputation started; no output yet."
+    ps$current_stage     <- "api_impute_running"
+    ps$last_updated      <- Sys.time()
+  }, ignoreInit = TRUE)
+
+  # Live imputation log.
+  observe({
+    st <- tryCatch(processStatus2(), error = function(e) NULL)
+    req(!is.null(st), nzchar(st))
+    done <- grepl("Imputation Completed", st, fixed = TRUE)
+    ps$api_impute_status <- if (done) st else paste0("RUNNING — imputation in progress.\n", st)
+    ps$current_stage     <- if (done) "api_impute_done" else "api_impute_running"
+    ps$last_updated      <- Sys.time()
   })
 
   # SE Merge (geno + pheno)
