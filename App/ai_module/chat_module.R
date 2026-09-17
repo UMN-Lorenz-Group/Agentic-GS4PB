@@ -193,6 +193,8 @@ plan_sink <- function(ps) {
 # bounds the cost: "all" (default) sends every event, "checkpoints" only those
 # that need a human or a summary, "none" keeps the transcript record only.
 plan_emit <- function(ps) {
+  # Messages from executors and the runner may or may not end in punctuation.
+  dot <- function(s) if (is.null(s) || !nzchar(s)) "" else if (grepl("[.!?]$", s)) s else paste0(s, ".")
   function(event, plan, step = NULL, extra = NULL) {
     mode <- Sys.getenv("GS4PB_AGENT_EVENTS", unset = "all")
     n    <- length(plan$steps)
@@ -200,10 +202,10 @@ plan_emit <- function(ps) {
       approved   = paste0("\U0001f4cb Plan ", plan$id, " approved — running step 1/", n,
                           " (", plan$steps[[1]]$step_id, ")."),
       step_done  = paste0("✅ Plan ", plan$id, ": step ", step$index, "/", n, " (",
-                          step$step_id, ") ", step$message %||% "finished", "."),
+                          step$step_id, ") ", dot(step$message %||% "finished")),
       checkpoint = paste0("⏸ Plan ", plan$id, " paused after step ", step$index, "/", n,
                           " (", step$step_id, ") — review, then Continue or Stop."),
-      halted     = paste0("⛔ Plan ", plan$id, " halted: ", plan$reason %||% "", "."),
+      halted     = paste0("⛔ Plan ", plan$id, " halted: ", dot(plan$reason %||% "stopped")),
       done       = paste0("\U0001f3c1 Plan ", plan$id, " complete: all ", n, " steps finished."),
       cancelled  = paste0("❌ Plan ", plan$id, " cancelled",
                           if (!is.null(plan$reason) && nzchar(plan$reason)) paste0(": ", plan$reason) else "", "."),
@@ -781,11 +783,22 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
       evs <- ps$agent_events()
       if (!length(evs)) return()
       ps$agent_events(list())
+      # Events drained together (a sync step finishing in the same flush as
+      # the approval, say) become one request, not one reply each: every
+      # display line goes into the transcript, the model texts are joined.
       for (ev in evs) {
         showNotification(ev$display, type = if (ev$kind %in% c("halted", "cancelled")) "error"
                                             else if (identical(ev$kind, "checkpoint")) "warning"
                                             else "message", duration = 8)
-        send_event(ev$display, ev$model_text, to_model = isTRUE(ev$to_model))
+        push_turn(list(role = "user", content = ev$display, event = TRUE), render = TRUE)
+      }
+      to_model <- Filter(function(ev) isTRUE(ev$to_model), evs)
+      if (length(to_model) && client_ready()) {
+        showNotification("Assistant is responding…", id = session$ns("event_wait"),
+                         duration = NULL, type = "message")
+        dispatch(paste(vapply(to_model, `[[`, "", "model_text"), collapse = "\n\n"),
+                 NULL, kind = "event",
+                 after = function() removeNotification(session$ns("event_wait")))
       }
     }, ignoreNULL = TRUE)
     invisible(NULL)

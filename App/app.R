@@ -36,6 +36,8 @@ source("ai_module/job_manager.R")
 source("ai_module/run_log.R")
 source("ai_module/autonomy.R")
 source("ai_module/approvals.R")
+source("ai_module/plans.R")
+source("ai_module/plan_runner.R")
 source("ai_module/agent_tools.R")
 source("ai_module/system_prompt.R")
 source("ai_module/context_builder.R")
@@ -2241,6 +2243,24 @@ server <- function(input,output,session){
   app_registry <- local({
     reg <- gs4pb_registry()
 
+    # Synchronous: the merge runs in this process in a couple of seconds. The
+    # Merge button's other observers only set tab messages and the ME-ready
+    # flag; both are done here so a plan's next step sees me_data_ready.
+    reg$me_merge$run <- function(params, ctx) {
+      res <- mergeMEData()
+      if (!isTRUE(res$ok))
+        return(step_fail("me_merge", "MERGE_FAILED",
+                         paste0("Merging genotypes with ME phenotypes failed: ",
+                                res$reason %||% "unknown error"),
+                         "Check the ME phenotype file, the ID column and the selected traits."))
+      checkMEData(TRUE)
+      Mssg3CVROK("Data OK for Multi-environmental CV")
+      Mssg3GPOK("Data OK for Multi-environmental GP")
+      Mssg3CVR(NULL); Mssg3GP(NULL)
+      step_ok("me_merge", params, kind = "sync",
+              message = "Genotypes merged with ME phenotypes.")
+    }
+
     reg$me_cv$run <- function(params, ctx) {
       temp_file6(tempfile())
       MECV_Out(NULL)
@@ -2451,6 +2471,7 @@ server <- function(input,output,session){
   # so each tool call is judged against the level and the job state *now* —
   # changing the autonomy level mid-conversation takes effect on the next call
   # rather than at the next app restart.
+  plan_runner <- NULL                          # assigned below, after the context
   agent_context <- agent_ctx(
     step_ctx = step_ctx_obj,
     registry = app_registry,
@@ -2473,7 +2494,10 @@ server <- function(input,output,session){
       )
     ),
     world = function() list(
-      plan_active   = FALSE,                    # Phase 5 sets this
+      # TRUE only while the plan runner itself is dispatching a step of an
+      # approved plan (plan_runner.R); a run_step the model calls on its own
+      # during a plan is still judged as outside one.
+      plan_active   = !is.null(plan_runner) && pr_active(plan_runner),
       running_heavy = length(jm_running(jobs)),
       minutes_used  = shiny::isolate(ps$compute_minutes_used) %||% 0,
       now           = Sys.time()
@@ -2484,6 +2508,10 @@ server <- function(input,output,session){
       ps$prefill_request(list(step_id = step_id, params = params, at = Sys.time())),
     # L2: a confirm verdict becomes a card in the chat widgets (approvals.R).
     propose = proposal_sink(ps),
+    # L3: a validated plan becomes a card; the runner executes it (plans.R).
+    plan_store   = plan_store_on(ps),
+    propose_plan = plan_sink(ps),
+    cancel_job   = function(ticket) jm_cancel(jobs, ticket),
     run_log = run_log,
     log = function(entry) {
       ps$last_tool_decision <- entry
@@ -2507,6 +2535,18 @@ server <- function(input,output,session){
       if (!identical(j$status, "running")) used <- used + j$elapsed_sec / 60
     ps$compute_minutes_used <- used
   })
+
+  # ── Plan runner (L3) ───────────────────────────────────────────────────────
+  # Created after the context (it reads policy/world/registry through it) and
+  # attached to it before the tools are registered, so cancel_plan can reach
+  # it. `plan_runner` is referenced by world() above through the server
+  # environment, which is why it is declared with `<-` here and not passed in.
+  plan_runner <- makePlanRunner(agent_context, plan_store_on(ps), emit = plan_emit(ps))
+  agent_context$runner <- plan_runner
+  jm_on_settle(jobs, function(job) pr_on_job_settled(plan_runner, job))
+  # A session that ends mid-plan: jobs already running keep going and write
+  # their results as they always did; the plan is marked so nothing new starts.
+  session$onSessionEnded(function() tryCatch(pr_abandon(plan_runner), error = function(e) NULL))
 
   # isolate(): this runs in the server body, which is not a reactive consumer —
   # reactiveValues permits a write there but not a read.
@@ -4470,53 +4510,52 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
 
   temp_file003a <- reactiveVal('none')
   
-  observeEvent(input$MergeGPME,{
-        
-       # browser()
-        print("mergeIn")
-		print(paste("MEData",isPhenoME(),sep="-"))
-        if(!is.null(dim(GenoPre()))){
-          t_Geno <- reactive(GenoPre())
-        }else{t_Geno <-reactive(NULL)}
-        
-		if(!is.null(TraitME())){
-         withProgress(message = 'Merging Pheno and Geno Data', value = 0,{
-             
-          errorMessages3 <- NULL 
-			 
-          if(isPhenoME()){
-             mergeOutME <- tryCatch({
-              withCallingHandlers({
-                getMergedDataME(phenoMEData(),t_Geno(),TargetIDs())
-              }, warning = function(w){
-                # This function will execute if a warning is issued
-                # Capture the warning message
-                warningMessage <- conditionMessage(w)
-                print(paste("Warning captured:", warningMessage))
-                invokeRestart("muffleWarning")
-              })
-			  }, error=function(e) {
-			    errorMessage <- conditionMessage(e)
-                print(paste("Error encountered:", e$message))
-				if(errorMessage!=" "){
-					 errorMessages3 <<- errorMessage
-				}
-				
-              })
-            }
-		  })
-            
-          mergedData(mergeOutME)
-		  sink(temp_file003a())
-	      cat(dim(mergeOutME))
-		  if(length(mergeOutME)==1){
-			cat(mergeOutME)
-		  }
-		  sink()
-		}else if(is.null(TraitME())){ 
-          checkPhDataME("Select trait and merge data")
-        }
-  })
+  # The ME merge itself, callable from the Merge button and from the action
+  # registry (so a plan can run it). Returns list(ok, reason). The sibling
+  # observers on MergeGPME below only update tab messages and checkMEData();
+  # the registry executor does that part itself.
+  mergeMEData <- function() {
+    print("mergeIn")
+    print(paste("MEData", isPhenoME(), sep = "-"))
+    if (is.null(TraitME())) {
+      checkPhDataME("Select trait and merge data")
+      return(list(ok = FALSE, reason = "No ME trait is selected."))
+    }
+    t_Geno <- if (!is.null(dim(GenoPre()))) GenoPre() else NULL
+    errorMessages3 <- NULL
+    mergeOutME     <- NULL
+    withProgress(message = 'Merging Pheno and Geno Data', value = 0, {
+      if (isPhenoME()) {
+        mergeOutME <- tryCatch({
+          withCallingHandlers({
+            getMergedDataME(phenoMEData(), t_Geno, TargetIDs())
+          }, warning = function(w) {
+            print(paste("Warning captured:", conditionMessage(w)))
+            invokeRestart("muffleWarning")
+          })
+        }, error = function(e) {
+          errorMessage <- conditionMessage(e)
+          print(paste("Error encountered:", e$message))
+          if (errorMessage != " ") errorMessages3 <<- errorMessage
+          NULL
+        })
+      }
+    })
+    mergedData(mergeOutME)
+    sink(temp_file003a())
+    cat(dim(mergeOutME))
+    if (length(mergeOutME) == 1) cat(mergeOutME)
+    sink()
+    # getMergedDataME() returns a one-element character on a data problem.
+    bad <- !is.null(errorMessages3) || is.null(mergeOutME) ||
+           (length(mergeOutME) == 1 && is.character(mergeOutME))
+    list(ok = !bad,
+         reason = if (!is.null(errorMessages3)) errorMessages3
+                  else if (length(mergeOutME) == 1 && is.character(mergeOutME)) as.character(mergeOutME)
+                  else if (is.null(mergeOutME)) "No ME phenotype data to merge." else NULL)
+  }
+
+  observeEvent(input$MergeGPME, { mergeMEData() })
   
   output$MssgTrait <- renderText({
     checkPhDataME()
