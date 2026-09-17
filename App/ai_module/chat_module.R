@@ -118,6 +118,11 @@ initSharedChat <- function(ps, run_log = NULL) {
   ps$chat_history  <- reactiveVal(list())
   ps$welcome_sent  <- FALSE          # shared flag — only ONE module sends the welcome
 
+  # Request queue for the one ellmer client (see dispatch() in makeChatCore):
+  # one request in flight at a time, shared by both widgets.
+  q <- new.env(parent = emptyenv()); q$busy <- FALSE; q$pending <- list()
+  ps$chat_queue <- q
+
   # Autonomy governor. L1 by default: a fresh session can be navigated and
   # prefilled but cannot start anything.
   # Validate before writing: reactiveValues permits a write outside a reactive
@@ -314,8 +319,6 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
   # (autoAttachPlot); the image is also embedded in the user's bubble.
   send_message <- function(user_text) {
     if (!client_ready()) return(invisible(NULL))
-    ctx  <- buildPipelineContext(ps)
-    full <- paste0(ctx, "\n\nUser question: ", user_text)
     img  <- shiny::isolate(staged_img())
     # Nothing uploaded → attach the ME GP plot the user is looking at, if any,
     # so questions about "this plot" are answered from the actual figure.
@@ -323,7 +326,7 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
     push_turn(list(role = "user", content = user_text, image = img),
               render = FALSE)   # browser already drew the user bubble
     staged_img(NULL)            # clear staged image after capture
-    dispatch(full, img)
+    dispatch(paste0("User question: ", user_text), img, kind = "user")
   }
 
   # ── send_event ─────────────────────────────────────────────────────────────
@@ -338,10 +341,9 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
     # the model is reachable to comment on it.
     push_turn(list(role = "user", content = display, event = TRUE), render = TRUE)
     if (!client_ready()) return(invisible(NULL))
-    ctx <- buildPipelineContext(ps)
     showNotification("Assistant is responding…", id = session$ns("event_wait"),
                      duration = NULL, type = "message")
-    dispatch(paste0(ctx, "\n\n", model_text), NULL,
+    dispatch(model_text, NULL, kind = "event",
              after = function() removeNotification(session$ns("event_wait")))
   }
 
@@ -354,20 +356,82 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
   }
 
   # ── dispatch ───────────────────────────────────────────────────────────────
-  # The one place a request leaves for the model. Bounded by a timeout; the
-  # response (or the error) becomes an assistant turn; `after` runs either way.
-  dispatch <- function(full, img = NULL, after = NULL) {
-    finish <- function() if (is.function(after)) tryCatch(after(), error = function(e) NULL)
+  # The one place a request leaves for the model — through a queue, one request
+  # in flight at a time.
+  #
+  # ellmer's Chat is not re-entrant: it appends the user turn, sends the whole
+  # history, then appends the reply. Two chat_async() calls overlapping on the
+  # same client interleave those appends and corrupt the conversation. Before
+  # Phase 5 that needed a user to click Approve while a reply was streaming;
+  # with job completions resuming the model on their own (the trampoline) it
+  # would be routine. So requests wait their turn here.
+  #
+  # `body` is the text after the pipeline context; the context is built when
+  # the request actually leaves, so a queued item sees the freshest state, not
+  # the state at the moment it was queued. Consecutive queued *events* (kind =
+  # "event") coalesce into one request — two jobs finishing while the model is
+  # busy produce one turn about both, not two turns.
+  #
+  # The queue lives on ps (shared by both widgets), so the float and the tab
+  # cannot each believe the line is free. Each item keeps the closures of the
+  # widget that queued it, so its reply renders where the request came from.
+  dispatch <- function(body, img = NULL, after = NULL, kind = "user") {
+    q <- shiny::isolate(ps$chat_queue)
+    if (is.null(q)) {                    # a caller that skipped initSharedChat
+      q <- new.env(parent = emptyenv()); q$busy <- FALSE; q$pending <- list()
+      ps$chat_queue <- q
+    }
+    q$pending[[length(q$pending) + 1L]] <- list(
+      body = body, img = img, after = after, kind = kind, run = run_request)
+    if (!isTRUE(q$busy)) start_next(q)
+    invisible(length(q$pending))
+  }
+
+  start_next <- function(q) {
+    if (!length(q$pending)) { q$busy <- FALSE; return(invisible(NULL)) }
+    item <- q$pending[[1]]; q$pending <- q$pending[-1]
+
+    # Coalesce the run of events at the head of the queue into this one.
+    if (identical(item$kind, "event")) {
+      afters <- list(item$after)
+      while (length(q$pending) && identical(q$pending[[1]]$kind, "event")) {
+        nxt <- q$pending[[1]]; q$pending <- q$pending[-1]
+        item$body <- paste(item$body, nxt$body, sep = "\n\n")
+        afters <- c(afters, list(nxt$after))
+      }
+      item$after <- function() for (f in afters)
+        if (is.function(f)) tryCatch(f(), error = function(e) NULL)
+    }
+
+    q$busy <- TRUE
+    # Whichever widget queued it runs it, with its own push_turn/emit_error.
+    # A synchronous failure before the promise exists (say, the context builder
+    # erroring) must not leave the line busy forever.
+    tryCatch(item$run(item, done = function() start_next(q)),
+             error = function(e) {
+               message("chat dispatch failed: ", conditionMessage(e))
+               start_next(q)
+             })
+  }
+
+  run_request <- function(item, done) {
+    full <- paste0(buildPipelineContext(ps), "\n\n", item$body)
+    img  <- item$img
+    after <- item$after
+    finish <- function() {
+      if (is.function(after)) tryCatch(after(), error = function(e) NULL)
+      done()
+    }
     on_response <- function(response) {
-      finish()
       push_turn(list(role = "assistant", content = response))
+      finish()
     }
     on_error <- function(e) {
-      finish()
       showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
       push_turn(list(role    = "assistant",
                      content = paste0("*Error communicating with Claude:* ",
                                       conditionMessage(e))))
+      finish()
     }
 
     # One path for text and images alike: ellmer keeps the conversation history,
@@ -378,8 +442,8 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
       if (is.null(img)) ps$chat_client$chat_async(full)
       else              ps$chat_client$chat_async(img_content(img), full),
       error = function(e) {
-        finish()
         emit_error(paste0("Could not start request: ", conditionMessage(e)))
+        finish()
         NULL
       }
     )

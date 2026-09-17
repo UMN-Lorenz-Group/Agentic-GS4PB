@@ -344,3 +344,118 @@ test_that("without an agent context the card cannot execute anything", {
     expect_silent(session$userData$core$decide("P1", "approve"))
   })
 })
+
+# ---- dispatch queue ----------------------------------------------------------
+# One request in flight per ellmer client. A fake client hands back promises
+# the test settles by hand, so the ordering is observable.
+
+queue_app <- function() {
+  server <- function(input, output, session) {
+    sent <- new.env(); sent$msgs <- list(); sent$calls <- list(); sent$resolvers <- list(); sent$rejecters <- list()
+    session$sendCustomMessage <- function(type, message) {
+      sent$msgs <- c(sent$msgs, list(message)); invisible(NULL)
+    }
+    fake_client <- list(chat_async = function(...) {
+      sent$calls <- c(sent$calls, list(list(...)))
+      promises::promise(function(resolve, reject) {
+        sent$resolvers <- c(sent$resolvers, list(resolve))
+        sent$rejecters <- c(sent$rejecters, list(reject))
+      })
+    })
+    q <- new.env(parent = emptyenv()); q$busy <- FALSE; q$pending <- list()
+    ps <- shiny::reactiveValues(
+      chat_history = shiny::reactiveVal(list()),
+      chat_client  = fake_client,
+      chat_queue   = q,
+      current_stage = "not_started", last_updated = Sys.time()
+    )
+    session$userData$sent <- sent
+    session$userData$ps   <- ps
+    session$userData$q    <- q
+    session$userData$core <- makeChatCore(session, ps, shiny::reactiveVal(NULL))
+  }
+  shiny::shinyApp(shiny::fluidPage(), server)
+}
+
+# Settle the oldest in-flight request and let the promise callbacks run.
+settle <- function(sent, text = "ok") {
+  r <- sent$resolvers[[1]]; sent$resolvers <- sent$resolvers[-1]
+  r(text)
+  for (i in 1:5) later::run_now(0.05)
+}
+
+last_text_arg <- function(call) {
+  args <- Filter(is.character, call)
+  args[[length(args)]]
+}
+
+test_that("a second message waits until the first reply has landed", {
+  skip_unless_core()
+  shiny::testServer(queue_app(), {
+    core <- session$userData$core; sent <- session$userData$sent
+    core$send_message("first")
+    core$send_message("second")
+    expect_length(sent$calls, 1)                    # only one in flight
+    expect_true(session$userData$q$busy)
+    expect_length(session$userData$q$pending, 1)
+
+    settle(sent, "reply one")
+    expect_length(sent$calls, 2)                    # second left after the first settled
+    expect_match(last_text_arg(sent$calls[[2]]), "User question: second$")
+    # transcript order: first, second (typed while waiting), reply one
+    h <- shiny::isolate(session$userData$ps$chat_history())
+    expect_equal(h[[3]]$content, "reply one")
+
+    settle(sent, "reply two")
+    expect_false(session$userData$q$busy)
+    expect_length(session$userData$q$pending, 0)
+  })
+})
+
+test_that("events queued while busy coalesce into one request", {
+  skip_unless_core()
+  shiny::testServer(queue_app(), {
+    core <- session$userData$core; sent <- session$userData$sent
+    core$send_message("question")
+    core$send_event("job 1 done", "[Job event] job_1 finished")
+    core$send_event("job 2 done", "[Job event] job_2 finished")
+    expect_length(sent$calls, 1)
+    # both event turns are already in the transcript, on the user's side
+    ev <- Filter(function(t) isTRUE(t$event), shiny::isolate(session$userData$ps$chat_history()))
+    expect_length(ev, 2)
+
+    settle(sent, "answer")
+    expect_length(sent$calls, 2)                    # one request for both events
+    body <- last_text_arg(sent$calls[[2]])
+    expect_match(body, "job_1 finished")
+    expect_match(body, "job_2 finished")
+    settle(sent, "acknowledged")
+    expect_false(session$userData$q$busy)
+  })
+})
+
+test_that("the pipeline context is built when the request leaves, not when queued", {
+  skip_unless_core()
+  shiny::testServer(queue_app(), {
+    core <- session$userData$core; sent <- session$userData$sent
+    core$send_message("first")
+    core$send_message("second")
+    session$userData$ps$current_stage <- "me_cv_done"   # changes while #2 waits
+    settle(sent, "r1")
+    expect_match(last_text_arg(sent$calls[[2]]), "Current stage: me_cv_done")
+  })
+})
+
+test_that("a request error frees the line for the next one", {
+  skip_unless_core()
+  shiny::testServer(queue_app(), {
+    core <- session$userData$core; sent <- session$userData$sent
+    core$send_message("first")
+    core$send_message("second")
+    sent$rejecters[[1]](simpleError("boom"))
+    for (i in 1:5) later::run_now(0.05)
+    expect_length(sent$calls, 2)                    # the queue moved on
+    h <- shiny::isolate(session$userData$ps$chat_history())
+    expect_match(h[[3]]$content, "Error communicating with Claude.*boom")
+  })
+})
