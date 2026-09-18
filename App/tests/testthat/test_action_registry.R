@@ -402,3 +402,67 @@ test_that("heavy steps declare a cost and cheap ones do not pretend to be free",
     expect_true(is.numeric(s$cost_minutes) && s$cost_minutes >= 0, info = s$id)
   }
 })
+
+# ---- Phase 6 contracts ----------------------------------------------------------
+
+test_that("the registry covers all three workflows", {
+  skip_unless_registry()
+  ids <- names(gs4pb_registry())
+  expect_true(all(c("filter_sites", "filter_taxa", "impute", "se_merge", "se_cv", "se_gebv",
+                    "mt_cv", "mt_gebv", "ts_optim", "pc_analysis", "gmat", "ec_fetch",
+                    "env_kernel", "me_merge", "me_cv", "me_gebv") %in% ids))
+  expect_equal(gs4pb_registry()$ec_fetch$class, "external")
+})
+
+test_that("tab-driven steps run with the screen's values and refuse differing overrides", {
+  skip_unless_registry()
+  facts <- list(vcf_loaded = TRUE)
+  ctx <- fake_ctx(inputs = list(siteMinCnt = 0.8, MAF = 0.05), facts = facts)
+  expect_true(check_step("filter_sites", ctx)$ok)                       # no overrides
+  expect_true(check_step("filter_sites", ctx, overrides = list(MAF = 0.05))$ok)  # same value
+  r <- check_step("filter_sites", ctx, overrides = list(MAF = 0.1))
+  expect_false(r$ok)
+  expect_equal(r$code, "PARAMS_ON_SCREEN_ONLY")
+  expect_match(r$reason, "'MAF' is 0.1 here but 0.05 on the tab")
+  expect_match(r$fix, "set_parameters")
+  # an untouched widget counts as its declared default
+  ctx2 <- fake_ctx(inputs = list(), facts = facts)
+  expect_true(check_step("filter_sites", ctx2)$ok)
+  expect_false(check_step("filter_sites", ctx2, overrides = list(siteMinCnt = 0.5))$ok)
+})
+
+test_that("the assistant cannot start AlphaPlantImpute", {
+  skip_unless_registry()
+  ctx <- fake_ctx(inputs = list(imputeMet = "AlphaPlantImpute"), facts = list(vcf_loaded = TRUE))
+  r <- check_step("impute", ctx)
+  expect_equal(r$code, "API_MANUAL")
+  ctx2 <- fake_ctx(inputs = list(imputeMet = "LDKNNI"), facts = list(vcf_loaded = TRUE))
+  expect_true(check_step("impute", ctx2)$ok)
+})
+
+test_that("SE and MT steps gate on the merge flags", {
+  skip_unless_registry()
+  base <- list(vcf_loaded = TRUE, pheno_se_loaded = TRUE, traits_se_selected = 2L)
+  ctx <- fake_ctx(facts = c(base, list(se_data_ready = FALSE, mt_data_ready = FALSE)))
+  expect_true(check_step("se_merge", ctx)$ok)
+  expect_equal(check_step("se_cv", ctx)$code, "SE_NOT_MERGED")
+  expect_equal(check_step("mt_cv", ctx)$code, "MT_NOT_READY")
+  ctx2 <- fake_ctx(facts = c(base, list(se_data_ready = TRUE, mt_data_ready = TRUE)))
+  expect_true(check_step("se_cv", ctx2, overrides = list(k = 5L))$ok)
+  expect_true(check_step("mt_cv", ctx2, overrides = list(mtCVMet = "CV2", k = 3L))$ok)
+  expect_true(check_step("se_gebv", ctx2, overrides = list(GPModelST = "BayesB (bWGR)"))$ok)
+  expect_equal(check_step("se_gebv", ctx2, overrides = list(TrainSet = "Random Train Set from Step 3"))$code,
+               "PARAMS_ON_SCREEN_ONLY")
+  expect_equal(check_step("se_merge", fake_ctx(facts = utils::modifyList(base, list(traits_se_selected = 0L))))$code,
+               "NO_SE_TRAITS")
+})
+
+test_that("enviromics steps chain on their facts", {
+  skip_unless_registry()
+  ctx <- fake_ctx(facts = list(loc_coords_loaded = FALSE, ec_data_ready = FALSE))
+  expect_equal(check_step("ec_fetch", ctx)$code, "NO_LOC_COORDS")
+  expect_equal(check_step("env_kernel", ctx)$code, "NO_EC_DATA")
+  ctx2 <- fake_ctx(facts = list(loc_coords_loaded = TRUE, ec_data_ready = TRUE))
+  expect_true(check_step("ec_fetch", ctx2)$ok)
+  expect_true(check_step("env_kernel", ctx2)$ok)
+})

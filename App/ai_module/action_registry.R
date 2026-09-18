@@ -117,7 +117,13 @@ GS4PB_CTX_FACTS <- c(
   "me_data_ready",     # logical  — checkMEData(): merged and ME-shaped
   "me_n_ids",          # integer  — unique genotypes available to CV
   "me_n_envs",         # integer  — unique environments available to CV
-  "env_kernel_ready"   # logical  — an enviromics KE matrix exists
+  "env_kernel_ready",  # logical  — an enviromics KE matrix exists
+  "pheno_se_loaded",   # logical  — a single-environment phenotype file is loaded
+  "traits_se_selected",# integer  — how many SE traits are selected
+  "se_data_ready",     # logical  — checkSTData(): merged and SE-shaped
+  "mt_data_ready",     # logical  — checkMTData(): merged with >1 trait
+  "ec_data_ready",     # logical  — enviromics covariates have been fetched
+  "loc_coords_loaded"  # logical  — a location-coordinates file is loaded
 )
 
 ctx_get <- function(ctx, name) {
@@ -334,9 +340,45 @@ pc_vcf_loaded <- need_fact(
   "Upload a VCF on the 'Load Genotypic Data' tab first."
 )
 
+# Steps whose computation is a Shiny reactive over the tab's widgets cannot be
+# given other values from outside: the filter / impute / merge chain reads
+# input$MAF, input$imputeMet, ... directly, and the widgets are updated by the
+# browser asynchronously. So such a step runs with what is on screen, and an
+# override that differs from the screen is refused up front — with the fix
+# (set_parameters first, then run) rather than silently ignored.
+pc_params_on_screen <- function(param_specs) {
+  precond("PARAMS_ON_SCREEN_ONLY",
+          function(params, ctx) {
+            for (spec in param_specs) {
+              nm  <- spec$name
+              iid <- param_input_id(spec, params)
+              if (is.null(iid)) next
+              cur <- ctx$input(iid)
+              # Untouched widget vs declared default: both mean "the screen".
+              if (absent(cur)) cur <- spec$default
+              if (absent(cur) && absent(params[[nm]])) next
+              if (!isTRUE(all.equal(as.character(cur), as.character(params[[nm]]))))
+                return(paste0("Parameter '", nm, "' is ", params[[nm]],
+                              " here but ", if (absent(cur)) "unset" else cur,
+                              " on the tab; this step runs with the tab's values."))
+            }
+            TRUE
+          },
+          "This step reads its parameters from the tab, not from the request.",
+          "Call set_parameters to put the values on the tab first, then run the step without overrides.")
+}
+
+pc_pheno_se <- need_fact(
+  "NO_SE_PHENO", "pheno_se_loaded",
+  "No single-environment phenotype file has been loaded.",
+  "Upload phenotypes on the 'Phenotypic Data' tab."
+)
+
 # ── The registry ─────────────────────────────────────────────────────────────
-# v1 covers the ME workflow end to end. SE:ST, SE:MT, enviromics and the
-# G-matrix chain slot in later using the same constructors.
+# Genotype processing, the SE:ST / SE:MT / ME workflows, and — as contracts
+# without executors for now — training-set optimisation, PCA, the G matrix and
+# enviromics. A contract without an executor still gives the assistant its
+# parameters, preconditions and tab, for describe / prefill / navigate.
 gs4pb_registry <- function() {
   steps <- list(
 
@@ -365,7 +407,10 @@ gs4pb_registry <- function() {
         p_num("MAF", "Minimum minor allele frequency.",
               default = 0.02, min = 0, max = 0.5, input_id = "MAF")
       ),
-      preconditions = list(pc_vcf_loaded)
+      notes = "Runs with the values on the Filter tab; set them with set_parameters first.",
+      preconditions = list(pc_vcf_loaded, pc_params_on_screen(list(
+        p_num("siteMinCnt", "", input_id = "siteMinCnt", default = 0.80),
+        p_num("MAF", "", input_id = "MAF", default = 0.02))))
     ),
 
     gs4pb_step(
@@ -377,7 +422,10 @@ gs4pb_registry <- function() {
         p_bool("useFilt1", "Filter the site-filtered table rather than the raw one.",
                default = FALSE, input_id = "setGenoFilt1Tas")
       ),
-      preconditions = list(pc_vcf_loaded)
+      notes = "Runs with the values on the Filter tab; set them with set_parameters first.",
+      preconditions = list(pc_vcf_loaded, pc_params_on_screen(list(
+        p_num("minNotMissing", "", input_id = "minNotMissing", default = 0.9),
+        p_bool("useFilt1", "", input_id = "setGenoFilt1Tas", default = FALSE))))
     ),
 
     gs4pb_step(
@@ -392,10 +440,206 @@ gs4pb_registry <- function() {
         p_int("k", "LD-kNNi: number of neighbouring samples.",
               default = 10, min = 10, max = 100, input_id = "kImpute")
       ),
-      notes = paste("The UI offers only LDKNNI and AlphaPlantImpute, but the",
-                    "observer also branches on a 'Numeric' method",
-                    "(getImputedData_Num) that no widget can select."),
+      notes = paste("Runs with the values on the Impute tab; set them with set_parameters",
+                    "first. AlphaPlantImpute has its own panel (library build, run options)",
+                    "and must be started by the user there."),
+      preconditions = list(
+        pc_vcf_loaded,
+        precond("API_MANUAL",
+                function(params, ctx) !identical(params$method, "AlphaPlantImpute"),
+                "AlphaPlantImpute is run from its own panel, not by the assistant.",
+                "Ask the user to run it on the 'Impute Genotypic Data' tab, or choose LDKNNI."),
+        pc_params_on_screen(list(
+          p_enum("method", "", choices = c("LDKNNI", "AlphaPlantImpute"), input_id = "imputeMet", default = "LDKNNI"),
+          p_int("l", "", input_id = "l", default = 30),
+          p_int("k", "", input_id = "kImpute", default = 10))))
+    ),
+
+    # -- SE workflow ----------------------------------------------------------
+
+    gs4pb_step(
+      id = "se_merge", title = "Merge genotypes with SE phenotypes",
+      class = "compute_cheap", tab = "geno_pheno_merge_se", cost_minutes = 1,
+      preconditions = list(
+        pc_vcf_loaded, pc_pheno_se,
+        precond("NO_SE_TRAITS",
+                function(params, ctx) {
+                  n <- ctx_get(ctx, "traits_se_selected")
+                  !absent(n) && n >= 1
+                },
+                "No traits are selected for the SE workflow.",
+                "Select at least one trait on the phenotype tab.")
+      )
+    ),
+
+    gs4pb_step(
+      id = "se_cv", title = "SE single-trait cross-validation (rrBLUP / BayesB / Bayes LASSO)",
+      class = "compute_heavy", tab = "STCV", cost_minutes = 6,
+      params = list(
+        p_int("k", "Number of folds.", default = 2, min = 2, max = 10, input_id = "k"),
+        p_int("nIter", "Repetitions of the k-fold cycle.", default = 2, min = 2, max = 10,
+              input_id = "nIter")
+      ),
+      notes = "Runs one model set per selected trait; several traits means several fits.",
+      preconditions = list(
+        need_fact("SE_NOT_MERGED", "se_data_ready",
+                  "Genotype and SE phenotype data have not been merged.",
+                  "Run the 'se_merge' step first.")
+      )
+    ),
+
+    gs4pb_step(
+      id = "se_gebv", title = "SE single-trait genomic prediction (GEBVs)",
+      class = "compute_heavy", tab = "STGP", cost_minutes = 6,
+      params = list(
+        p_enum("GPModelST", "Prediction model.",
+               choices = c("rrBLUP (rrBLUP)", "rrBLUP (bWGR)", "BayesB (bWGR)", "BayesLASSO (bWGR)"),
+               default = "rrBLUP (rrBLUP)", input_id = "GPModelST"),
+        p_str("fixed", "Fixed-effect column, or 'NULL' for none.",
+              default = "NULL", input_id = "fixed"),
+        p_enum("TrainSet", "Training set to fit on.",
+               choices = c("Complete Input Genotype Set", "Optimal Train Set from Step 3",
+                           "Random Train Set from Step 3"),
+               default = "Complete Input Genotype Set", input_id = "TrainSet")
+      ),
+      preconditions = list(
+        need_fact("SE_NOT_MERGED", "se_data_ready",
+                  "Genotype and SE phenotype data have not been merged.",
+                  "Run the 'se_merge' step first."),
+        # The training-set choice is read through reactives on the tab.
+        pc_params_on_screen(list(
+          p_enum("TrainSet", "", choices = c("Complete Input Genotype Set", "Optimal Train Set from Step 3",
+                                              "Random Train Set from Step 3"),
+                 input_id = "TrainSet", default = "Complete Input Genotype Set"),
+          p_str("fixed", "", input_id = "fixed", default = "NULL")))
+      )
+    ),
+
+    gs4pb_step(
+      id = "mt_cv", title = "SE multi-trait cross-validation",
+      class = "compute_heavy", tab = "MTCV", cost_minutes = 10,
+      params = list(
+        p_enum("mtCVMet", "CV scheme.", choices = c("CV1", "CV2"), default = "CV1",
+               input_id = "mtCVMet"),
+        p_int("k", "Number of folds.", default = 2, min = 2, max = 10, input_id = "kMT"),
+        p_int("nIter", "Repetitions.", default = 2, min = 2, max = 10, input_id = "nIterMT"),
+        p_enum("kinSource", "Kinship for kernel models: A.mat via rrBLUP, or the G matrix from the Kinship tab.",
+               choices = c("amat", "gmat"), default = "amat", input_id = "mtCVKinSource"),
+        p_int("b_iter", "MCMC iterations.", default = 5000, min = 1000, max = 100000, input_id = "b_Iter_MTCV"),
+        p_int("b_burnin", "MCMC burn-in.", default = 1000, min = 100, max = 50000, input_id = "b_Burnin_MTCV"),
+        p_int("b_thin", "MCMC thinning.", default = 10, min = 1, max = 100, input_id = "b_Thin_MTCV"),
+        p_num("b_R2", "Prior proportion of variance due to genetic effects.",
+              default = 0.5, min = 0, max = 1, input_id = "b_R2_MTCV"),
+        p_int("b_digits", "Digits to report.", default = 4, min = 0, max = 10, input_id = "b_Digits_MTCV")
+      ),
+      preconditions = list(
+        need_fact("MT_NOT_READY", "mt_data_ready",
+                  "Multi-trait CV needs merged SE data with more than one trait selected.",
+                  "Select two or more traits on the phenotype tab and run 'se_merge'.")
+      )
+    ),
+
+    gs4pb_step(
+      id = "mt_gebv", title = "SE multi-trait genomic prediction (GEBVs)",
+      class = "compute_heavy", tab = "MTGP", cost_minutes = 8,
+      params = list(
+        p_enum("GPModelMT", "Multi-trait model.",
+               choices = c("BRR (BGLR)", "RKHS (BGLR)", "Spike-Slab(BGLR)", "Mmer (Sommer)"),
+               default = "BRR (BGLR)", input_id = "GPModelMT"),
+        p_enum("TrainSet", "Training set to fit on.",
+               choices = c("Complete Input Genotype Set", "Optimal Train Set from Step 3",
+                           "Random Train Set from Step 3"),
+               default = "Complete Input Genotype Set", input_id = "TrainSetMT"),
+        p_enum("kinSource", "Kinship for kernel models.",
+               choices = c("amat", "gmat"), default = "amat", input_id = "mtGPKinSource"),
+        p_int("b_iter", "MCMC iterations.", default = 5000, min = 1000, max = 100000, input_id = "b_Iter_MTGP"),
+        p_int("b_burnin", "MCMC burn-in.", default = 1000, min = 100, max = 50000, input_id = "b_Burnin_MTGP"),
+        p_int("b_thin", "MCMC thinning.", default = 10, min = 1, max = 100, input_id = "b_Thin_MTGP"),
+        p_num("b_R2", "Prior proportion of variance due to genetic effects.",
+              default = 0.5, min = 0, max = 1, input_id = "b_R2_MTGP"),
+        p_int("b_digits", "Digits to report.", default = 4, min = 0, max = 10, input_id = "b_Digits_MTGP")
+      ),
+      preconditions = list(
+        need_fact("MT_NOT_READY", "mt_data_ready",
+                  "Multi-trait prediction needs merged SE data with more than one trait selected.",
+                  "Select two or more traits on the phenotype tab and run 'se_merge'."),
+        pc_params_on_screen(list(
+          p_enum("TrainSet", "", choices = c("Complete Input Genotype Set", "Optimal Train Set from Step 3",
+                                              "Random Train Set from Step 3"),
+                 input_id = "TrainSetMT", default = "Complete Input Genotype Set")))
+      )
+    ),
+
+    # -- Contracts without executors (describe / prefill / navigate only) ------
+
+    gs4pb_step(
+      id = "ts_optim", title = "Optimise the training population (STPGA)",
+      class = "compute_heavy", tab = "optimize_training", cost_minutes = 10,
+      params = list(
+        p_int("noCandidates", "Candidate population size.", default = NULL, min = 2, input_id = "noCandidates"),
+        p_int("noToSelect", "Training population size to select.", default = 100, min = 2, input_id = "noToSelect"),
+        p_str("optCriteria", "Optimisation criterion (PEVMEAN2, CDMEAN2, ...).",
+              default = "PEVMEAN2", input_id = "optCriteria")
+      ),
+      notes = "Started from its tab for now; the assistant can set the parameters and take the user there.",
+      preconditions = list(
+        need_fact("SE_NOT_MERGED", "se_data_ready",
+                  "Training-set optimisation needs merged SE data.",
+                  "Run the 'se_merge' step first.")
+      )
+    ),
+
+    gs4pb_step(
+      id = "pc_analysis", title = "Principal component analysis of genotypes",
+      class = "compute_cheap", tab = "pcaGeno", cost_minutes = 2,
+      params = list(
+        p_enum("pcGenoSel", "Genotype table to analyse.",
+               choices = c("Raw", "Filtered 1", "Filtered 2", "Imputed"),
+               default = "Imputed", input_id = "pcGenoSel"),
+        p_int("nPCs", "Number of PCs to compute.", default = 2, min = 2, max = 20, input_id = "nPCsComp")
+      ),
+      notes = "Started from its tab for now.",
       preconditions = list(pc_vcf_loaded)
+    ),
+
+    gs4pb_step(
+      id = "gmat", title = "Estimate the genomic relationship (G) matrix",
+      class = "compute_cheap", tab = "genoKinship", cost_minutes = 2,
+      params = list(
+        p_enum("method", "G matrix method.",
+               choices = c("VanRaden", "Yang", "Legarra", "Price"),
+               default = "VanRaden", input_id = "kinGmethod")
+      ),
+      notes = "Started from its tab for now.",
+      preconditions = list(pc_vcf_loaded)
+    ),
+
+    gs4pb_step(
+      id = "ec_fetch", title = "Fetch environmental covariates (NASA POWER)",
+      class = "external", tab = "EnvrData", cost_minutes = 3,
+      notes = paste("Downloads weather data for the uploaded location coordinates;",
+                    "leaves the machine, so it is always confirmed. Started from its tab for now."),
+      preconditions = list(
+        need_fact("NO_LOC_COORDS", "loc_coords_loaded",
+                  "No location-coordinates file has been uploaded.",
+                  "Upload the coordinates CSV on the 'Enviromics Data' tab.")
+      )
+    ),
+
+    gs4pb_step(
+      id = "env_kernel", title = "Build the environmental kinship (KE) matrix",
+      class = "compute_cheap", tab = "EnvK", cost_minutes = 1,
+      params = list(
+        p_enum("processWth", "EC variables to use.", choices = c("raw", "processed", "both"),
+               default = "raw", input_id = "processWth"),
+        p_bool("GaussKE", "Use a Gaussian kernel.", default = FALSE, input_id = "GaussKE")
+      ),
+      notes = "Started from its tab for now.",
+      preconditions = list(
+        need_fact("NO_EC_DATA", "ec_data_ready",
+                  "No environmental covariates have been fetched yet.",
+                  "Run 'ec_fetch' first.")
+      )
     ),
 
     # -- ME workflow ----------------------------------------------------------
