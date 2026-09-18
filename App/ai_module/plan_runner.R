@@ -12,9 +12,12 @@
 # The level, budget and deadline are re-read each time, so lowering the level
 # mid-plan halts it at the next step rather than being ignored.
 #
-# It halts on anything unexpected and never retries: precondition failures,
-# refusals, job errors, classifier failures, governor denials. Retry with
-# adjusted parameters is L4 (Phase 6).
+# It halts on anything unexpected: precondition failures, refusals, job errors,
+# classifier failures, governor denials. At L4 — and only there — a failed step
+# is first offered for ONE retry: the plan waits in `retry_pending`, the model
+# may call retry_step() with adjusted parameters, or the user may retry as-is
+# or stop. Governor denials (budget, deadline, level) and cancellations are
+# never retried; a second failure halts.
 #
 # Shiny-free. `store` is a pair of closures (get/set) the chat module backs
 # with a reactiveVal; `emit(event, plan, step, extra)` is how the UI and the
@@ -27,7 +30,75 @@ makePlanRunner <- function(actx, store, emit = function(event, plan, step = NULL
   r$emit        <- emit
   r$dispatching <- FALSE     # TRUE only inside pr_run_current()
   r$waiting     <- NULL      # ticket of the job the current step is waiting on
+  r$max_retries <- 1L        # per step, at L4
   r
+}
+
+# May this failure be retried? The governor decides whether the LEVEL allows
+# retrying at all (class "retry": auto at L4, denied below); the runner adds
+# the per-step count and excludes what a parameter change cannot fix.
+pr_can_retry <- function(r, step, code) {
+  never <- c("JOB_CANCELLED", "LEVEL_TOO_LOW", "NEEDS_CONFIRM", "TOO_MANY_JOBS",
+             "BUDGET_EXCEEDED", "DEADLINE_PASSED", "DEADLINE_TOO_CLOSE")
+  if (code %in% never) return(FALSE)
+  if ((step$retries %||% 0L) >= r$max_retries) return(FALSE)
+  world <- tryCatch(r$actx$world(), error = function(e) list())
+  v <- tryCatch(autonomy_check(r$actx$policy(), "retry", 0, world),
+                error = function(e) list(allowed = FALSE))
+  isTRUE(v$allowed) && identical(v$verdict, "auto")
+}
+
+# A step failed. Halt, unless the level permits a retry — then wait.
+pr_fail_step <- function(r, code, reason) {
+  plan <- pr_plan(r)
+  step <- plan_current_step(plan)
+  if (!is.null(step) && pr_can_retry(r, step, code)) {
+    plan <- plan_step_set(plan, plan$current, status = "failed", message = reason,
+                          finished_at = Sys.time())
+    plan <- plan_set(plan, status = "retry_pending", code = code, reason = reason)
+    pr_save(r, plan)
+    pr_log(r, "plan_step_failed", plan_id = plan$id, step_index = plan$current,
+           step = step$step_id, code = code, reason = reason, retryable = TRUE)
+    pr_emit(r, "step_failed", plan, plan$steps[[plan$current]])
+    return(invisible(plan))
+  }
+  pr_halt(r, code, reason)
+}
+
+# Retry the failed step, optionally with adjusted parameters (merged over the
+# frozen ones, so a retry can change k without restating everything).
+pr_retry <- function(r, overrides = list(), by = "user") {
+  plan <- pr_plan(r)
+  if (!identical(plan$status, "retry_pending"))
+    return(list(ok = FALSE, code = "NOT_RETRY_PENDING",
+                message = "No failed step is waiting for a retry."))
+  i    <- plan$current
+  step <- plan$steps[[i]]
+  if ((step$retries %||% 0L) >= r$max_retries)
+    return(list(ok = FALSE, code = "RETRIES_EXHAUSTED",
+                message = paste0("Step ", i, " has already been retried.")))
+  # An agent-initiated retry is re-judged now, not just when the failure was
+  # offered: a level lowered while the plan waited withdraws the permission.
+  # The user's own Retry button is not gated — it is their decision.
+  if (identical(by, "agent")) {
+    world <- tryCatch(r$actx$world(), error = function(e) list())
+    v <- autonomy_check(r$actx$policy(), "retry", 0, world)
+    if (!isTRUE(v$allowed) || !identical(v$verdict, "auto"))
+      return(list(ok = FALSE, code = v$code %||% "LEVEL_TOO_LOW", message = format(v)))
+  }
+  params <- step$params %||% list()
+  for (nm in names(overrides)) params[[nm]] <- overrides[[nm]]
+  plan <- plan_step_set(plan, i, params = params, retries = (step$retries %||% 0L) + 1L,
+                        status = "pending", message = NULL, ticket = NULL,
+                        finished_at = NULL)
+  plan <- plan_set(plan, status = "running", code = NULL, reason = NULL)
+  pr_save(r, plan)
+  pr_log(r, "plan_retry", plan_id = plan$id, step_index = i, step = step$step_id,
+         params = overrides, source = by)
+  pr_emit(r, "retrying", plan, plan$steps[[i]],
+          extra = if (length(overrides)) rl_format_params(overrides) else NULL)
+  pr_run_current(r)
+  list(ok = TRUE, plan = pr_plan(r))
 }
 
 pr_plan   <- function(r) r$store$get()
@@ -104,7 +175,7 @@ pr_run_current <- function(r) {
     error = function(e) step_fail(step$step_id, "RUN_ERROR",
                                   paste0("Could not start: ", conditionMessage(e))))
   if (!isTRUE(res$ok))
-    return(pr_halt(r, res$code, paste0("Step ", i, " (", step$step_id, "): ", format(res))))
+    return(pr_fail_step(r, res$code, paste0("Step ", i, " (", step$step_id, "): ", format(res))))
 
   pr_log(r, "plan_step", plan_id = plan$id, step_index = i, step = step$step_id,
          ticket = res$ticket, message = res$message, source = "plan")
@@ -141,8 +212,8 @@ pr_on_job_settled <- function(r, job) {
     # A partial failure (some CV folds errored) is "unexpected" at L3: report
     # it and halt rather than build the next step on a shaky result.
     if (!is.null(job$reason) && nzchar(job$reason))
-      return(pr_halt(r, "STEP_WARNINGS",
-                     paste0("Step ", i, " (", job$step, ") finished with warnings: ", job$reason)))
+      return(pr_fail_step(r, "STEP_WARNINGS",
+                          paste0("Step ", i, " (", job$step, ") finished with warnings: ", job$reason)))
     return(pr_step_done(r, extra = NULL))
   }
 
@@ -150,9 +221,9 @@ pr_on_job_settled <- function(r, job) {
                         message = job$reason)
   pr_save(r, plan)
   code <- if (identical(job$status, "cancelled")) "JOB_CANCELLED" else "JOB_FAILED"
-  pr_halt(r, code, paste0("Step ", i, " (", job$step, ") ",
-                          if (identical(job$status, "cancelled")) "was cancelled" else "failed",
-                          if (!is.null(job$reason)) paste0(": ", job$reason) else "", "."))
+  pr_fail_step(r, code, paste0("Step ", i, " (", job$step, ") ",
+                               if (identical(job$status, "cancelled")) "was cancelled" else "failed",
+                               if (!is.null(job$reason)) paste0(": ", job$reason) else "", "."))
 }
 
 # ── After a step completes: checkpoint, next, or finish ──────────────────────

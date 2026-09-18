@@ -206,6 +206,11 @@ plan_emit <- function(ps) {
       checkpoint = paste0("⏸ Plan ", plan$id, " paused after step ", step$index, "/", n,
                           " (", step$step_id, ") — review, then Continue or Stop."),
       halted     = paste0("⛔ Plan ", plan$id, " halted: ", dot(plan$reason %||% "stopped")),
+      step_failed = paste0("⚠️ Plan ", plan$id, ": step ", step$index, "/", n, " (",
+                           step$step_id, ") failed — ", dot(step$message %||% "unknown reason"),
+                           " Waiting for a retry decision."),
+      retrying   = paste0("\U0001f501 Plan ", plan$id, ": retrying step ", step$index, "/", n, " (",
+                          step$step_id, ")", if (!is.null(extra) && nzchar(extra)) paste0(" with ", extra) else "", "."),
       done       = paste0("\U0001f3c1 Plan ", plan$id, " complete: all ", n, " steps finished."),
       cancelled  = paste0("❌ Plan ", plan$id, " cancelled",
                           if (!is.null(plan$reason) && nzchar(plan$reason)) paste0(": ", plan$reason) else "", "."),
@@ -214,7 +219,7 @@ plan_emit <- function(ps) {
       paste0("Plan ", plan$id, ": ", event))
     to_model <- switch(mode,
       none        = FALSE,
-      checkpoints = event %in% c("checkpoint", "halted", "done", "declined", "cancelled"),
+      checkpoints = event %in% c("checkpoint", "halted", "done", "declined", "cancelled", "step_failed"),
       TRUE)
     ev <- list(display = display, model_text = plan_event_text(plan, event, step, extra),
                to_model = to_model, kind = event, at = Sys.time())
@@ -657,7 +662,8 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
     face  <- if (identical(p$status, "pending")) "pending" else
              if (plan_is_live(p)) "live" else "final"
     status_cls <- switch(p$status, pending = "panel-warning", running = "panel-info",
-                         paused = "panel-primary", done = "panel-success", "panel-danger")
+                         paused = "panel-primary", retry_pending = "panel-warning",
+                         done = "panel-success", "panel-danger")
 
     step_rows <- lapply(p$steps, function(s) {
       glyph <- switch(s$status, done = "✓", running = "▶", failed = "✗", "·")
@@ -694,6 +700,9 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
           tags$p(class = "text-danger small", tags$strong("Halted: "), p$reason),
         if (identical(p$status, "paused"))
           tags$p(class = "small", "Paused for your review. Continue with the next step, or stop here."),
+        if (identical(p$status, "retry_pending"))
+          tags$p(class = "text-warning small", tags$strong("Step failed: "), p$reason,
+                 " The assistant may retry it with adjusted parameters; you can retry it unchanged, or stop."),
         tags$div(class = "gs4pb-approval-actions",
           switch(face,
             pending = tagList(
@@ -707,7 +716,10 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
               if (identical(p$status, "paused"))
                 tags$button("Continue", class = "btn btn-primary btn-sm",
                             onclick = plan_click("plan_continue", p$id)),
-              tags$button(if (identical(p$status, "paused")) "Stop here" else "Cancel plan",
+              if (identical(p$status, "retry_pending"))
+                tags$button("Retry as-is", class = "btn btn-warning btn-sm",
+                            onclick = plan_click("plan_retry", p$id)),
+              tags$button(if (p$status %in% c("paused", "retry_pending")) "Stop here" else "Cancel plan",
                           class = "btn btn-danger btn-sm",
                           onclick = plan_click("plan_cancel", p$id))),
             final = tags$button("Dismiss", class = "btn btn-default btn-xs",
@@ -743,6 +755,10 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
       },
       plan_continue = {
         res <- pr_continue(r)
+        if (!isTRUE(res$ok)) showNotification(res$message, type = "warning", duration = 6)
+      },
+      plan_retry = {
+        res <- pr_retry(r, list(), by = "user")
         if (!isTRUE(res$ok)) showNotification(res$message, type = "warning", duration = 6)
       },
       plan_cancel = {

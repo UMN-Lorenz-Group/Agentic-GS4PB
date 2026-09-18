@@ -655,3 +655,34 @@ test_that("the prompt section tells the model about plans", {
   skip_unless_tools()
   expect_match(gs4pb_agent_prompt_section(), "propose_plan ONCE")
 })
+
+# ---- retry_step (L4) -----------------------------------------------------------
+
+test_that("retry_step is denied below L4 and passes the gate at L4", {
+  skip_unless_tools()
+  expect_equal(GS4PB_TOOL_CLASSES[["retry_step"]], "retry")
+  for (lvl in c("L2", "L3")) {
+    chat <- fake_chat(); register_gs4pb_tools(chat, plan_actx(level = lvl))
+    expect_error(chat$cb(list(name = "retry_step", arguments = list())),
+                 "does not permit retrying")
+  }
+  chat <- fake_chat(); register_gs4pb_tools(chat, plan_actx(level = "L4"))
+  expect_silent(chat$cb(list(name = "retry_step", arguments = list(parameters = list(k = 3)))))
+})
+
+test_that("the retry_step body reports when nothing is waiting", {
+  skip_unless_tools()
+  actx <- plan_actx(level = "L4")
+  tl <- Filter(function(t) identical(t@name, "retry_step"), gs4pb_agent_tools(actx))[[1]]
+  expect_match(invoke(tl)$error, "No plan runner")
+  st <- new.env(); st$plan <- NULL
+  actx$runner <- makePlanRunner(actx, list(get = function() st$plan, set = function(p) st$plan <- p))
+  tl <- Filter(function(t) identical(t@name, "retry_step"), gs4pb_agent_tools(actx))[[1]]
+  out <- invoke(tl, list(k = 3))
+  expect_false(out$ok); expect_equal(out$code, "NOT_RETRY_PENDING")
+})
+
+test_that("the prompt section covers L4 retries", {
+  skip_unless_tools()
+  expect_match(gs4pb_agent_prompt_section(), "retry_step ONCE")
+})

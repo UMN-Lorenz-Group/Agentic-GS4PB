@@ -694,3 +694,52 @@ test_that("a new proposal supersedes a pending plan card", {
     expect_equal(shiny::isolate(session$userData$ps$plan())$id, "PL2")
   })
 })
+
+# ---- L4 retry card ---------------------------------------------------------------
+
+test_that("at L4 a failed step shows Retry as-is / Stop and retry re-dispatches", {
+  skip_unless_core()
+  shiny::testServer(plans_app(level = "L4"), {
+    ps <- session$userData$ps; sent <- session$userData$sent; jm <- session$userData$jm
+    post_plan(session$userData$actx, steps = list("me_cv", "me_gebv")); session$flushReact()
+    click(session, "PL1", "plan_approve")
+    # fail the CV worker
+    sent$procs[[1]]$alive <- FALSE
+    sent$procs[[1]]$get_result <- function() stop("worker died")
+    jm_poll_once(jm)
+    p <- shiny::isolate(ps$plan())
+    expect_equal(p$status, "retry_pending")
+    session$flushReact()
+    html <- as.character(output$approvals$html)
+    expect_match(html, "Retry as-is"); expect_match(html, "Stop here")
+    expect_match(html, "Step failed:")
+    ev <- events_in_transcript(ps)
+    expect_match(ev[length(ev)], "failed .* Waiting for a retry decision")
+
+    click(session, "PL1", "plan_retry")
+    p <- shiny::isolate(ps$plan())
+    expect_equal(p$status, "running"); expect_equal(p$current, 1L)
+    expect_equal(unlist(sent$runs), c("me_cv", "me_cv"))
+    expect_equal(p$steps[[1]]$retries, 1L)
+
+    sent$procs[[2]]$finish(); jm_poll_once(jm)
+    expect_equal(shiny::isolate(ps$plan())$current, 2L)
+    expect_equal(unlist(sent$runs), c("me_cv", "me_cv", "me_gebv"))
+  })
+})
+
+test_that("at L3 the same failure halts and offers only Dismiss", {
+  skip_unless_core()
+  shiny::testServer(plans_app(level = "L3"), {
+    ps <- session$userData$ps; sent <- session$userData$sent; jm <- session$userData$jm
+    post_plan(session$userData$actx, steps = list("me_cv", "me_gebv")); session$flushReact()
+    click(session, "PL1", "plan_approve")
+    sent$procs[[1]]$alive <- FALSE
+    sent$procs[[1]]$get_result <- function() stop("worker died")
+    jm_poll_once(jm)
+    expect_equal(shiny::isolate(ps$plan())$status, "halted")
+    session$flushReact()
+    html <- as.character(output$approvals$html)
+    expect_match(html, "Dismiss"); expect_false(grepl("Retry as-is", html))
+  })
+})

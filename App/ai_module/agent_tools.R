@@ -142,7 +142,8 @@ GS4PB_TOOL_CLASSES <- c(
   run_step             = "(step)",
   propose_plan         = "plan",
   get_plan_status      = "read",
-  cancel_plan          = "plan_control"
+  cancel_plan          = "plan_control",
+  retry_step           = "retry"
 )
 
 # The class a tool request should be judged by, given its arguments. Returns
@@ -461,8 +462,40 @@ gs4pb_agent_tools <- function(actx) {
     annotations = class_annotations("plan_control", "Cancel the running plan")
   )
 
+  # -- L4: retry a failed plan step --------------------------------------------
+  # Judged by the `retry` class: auto at L4, denied everywhere else, so the
+  # body is only ever reached at L4. One retry per step; the runner enforces
+  # it and re-asks the governor (budget, deadline) before re-dispatching.
+  t_retry <- ellmer::tool(
+    function(parameters = NULL, reason = NULL) {
+      if (is.null(actx$runner))
+        return(list(ok = FALSE, error = "No plan runner in this session."))
+      overrides <- if (is.null(parameters)) list() else as.list(parameters)
+      res <- pr_retry(actx$runner, overrides, by = "agent")
+      if (isTRUE(res$ok))
+        list(ok = TRUE, plan_id = res$plan$id, status = res$plan$status,
+             step = plan_current_step(res$plan)$step_id, adjusted = overrides,
+             note = "Retry dispatched; you will receive a plan event with the outcome.")
+      else list(ok = FALSE, code = res$code, error = res$message)
+    },
+    description = paste(
+      "Retry the plan step that just failed, once, optionally with adjusted",
+      "parameters merged over the approved ones. Only meaningful while a plan is",
+      "waiting after a failure (you will have been told). Give parameters only",
+      "when you can name a specific change likely to fix the cause; omit them to",
+      "retry unchanged after what looks like a transient worker failure."),
+    name = "retry_step",
+    arguments = list(
+      parameters = ellmer::type_object(
+        .description = "Parameter overrides for the retry. Omit to retry unchanged.",
+        .additional_properties = TRUE, .required = FALSE),
+      reason = ellmer::type_string("Why this retry should succeed, in a few words.",
+                                   required = FALSE)),
+    annotations = class_annotations("compute_heavy", "Retry a failed plan step")
+  )
+
   list(t_state, t_steps, t_describe, t_results, t_autonomy,
-       t_navigate, t_prefill, t_run, t_plan, t_plan_status, t_plan_cancel)
+       t_navigate, t_prefill, t_run, t_plan, t_plan_status, t_plan_cancel, t_retry)
 }
 
 # Build and validate a plan from propose_plan's arguments. Shared by the gate
@@ -648,6 +681,9 @@ gs4pb_agent_prompt_section <- function() {
     "  it halts; respond briefly and never call run_step for a step the plan owns.",
     "  Recommend a checkpoint after cross-validation so results are reviewed before",
     "  prediction. cancel_plan stops a running plan and needs no approval.",
+    "- At L4 only: when a plan step fails you receive the failure and may call",
+    "  retry_step ONCE, with adjusted parameters if you can name a specific fix.",
+    "  Never retry a governor refusal (budget, deadline, level); explain it instead.",
     "- A refusal from the governor is final for that level. Explain it plainly and",
     "  tell the user which level would allow it, if any. Never suggest workarounds.",
     "- Never restate every parameter; name only the ones you are changing and why.",

@@ -14,6 +14,7 @@ GS4PB_PLAN_STATUS <- c(
   "declined",   # user said no (or a newer plan replaced it)
   "running",    # a step is executing or about to
   "paused",     # at a checkpoint, waiting for Continue
+  "retry_pending", # L4: a step failed; waiting for retry_step or the user
   "done",       # every step finished
   "halted",     # stopped on a refusal / failure; nothing more will run
   "cancelled",  # user stopped it
@@ -40,6 +41,7 @@ new_plan <- function(id = NULL, goal, steps, created_by = "agent", at = Sys.time
       class            = NULL,
       cost_minutes     = 0,
       status           = "pending",
+      retries          = 0L,            # L4: how many times this step was retried
       ticket           = NULL,
       message          = NULL,
       started_at       = NULL,
@@ -169,7 +171,7 @@ plan_finish <- function(plan, status, code = NULL, reason = NULL, at = Sys.time(
   plan_set(plan, status = status, code = code, reason = reason, finished_at = at)
 
 plan_is_live <- function(plan)
-  !is.null(plan) && plan$status %in% c("running", "paused")
+  !is.null(plan) && plan$status %in% c("running", "paused", "retry_pending")
 
 plan_current_step <- function(plan) {
   if (is.null(plan) || plan$current < 1L || plan$current > length(plan$steps)) return(NULL)
@@ -213,6 +215,12 @@ plan_context_lines <- function(plan) {
   if (identical(plan$status, "pending"))
     return(c(paste0("Plan ", plan$id, " is awaiting the user's approval: ", plan$goal),
              "Do not call propose_plan again for the same goal; wait for the decision."))
+  if (identical(plan$status, "retry_pending")) {
+    cur <- plan_current_step(plan)
+    return(c(paste0("Plan ", plan$id, " is waiting after step ", plan$current, "/",
+                    length(plan$steps), " (", cur$step_id, ") FAILED: ", cur$message %||% ""),
+             "You may call retry_step(parameters) once with a specific fix, or leave it to the user."))
+  }
   if (plan_is_live(plan)) {
     cur <- plan_current_step(plan)
     return(c(paste0("Plan ", plan$id, " is ", plan$status, " at step ", plan$current, "/",
@@ -245,6 +253,18 @@ plan_event_text <- function(plan, event, step = NULL, extra = NULL) {
                         "\n", next_txt, " The user decides whether to continue; you may ",
                         "recommend continuing, stopping, or changing the next step's ",
                         "parameters (they can use the card, or you can set_parameters)."),
+    step_failed = paste0(hdr, ": step ", step$index, "/", length(plan$steps), " (",
+                         step$step_id, ") FAILED: ", step$message %||% plan$reason %||% "unknown reason",
+                         ". At this autonomy level you MAY retry it ONCE with adjusted ",
+                         "parameters by calling retry_step(parameters = {...}) — only if you ",
+                         "can name a specific change likely to fix the cause (e.g. fewer folds, ",
+                         "a different kernel, a smaller masking proportion). If the failure ",
+                         "looks environmental (a crashed worker, memory) retry with no changes. ",
+                         "If you cannot see a fix, say so and let the user decide: the card ",
+                         "offers Retry as-is and Stop. Nothing runs until one of those happens."),
+    retrying  = paste0(hdr, ": step ", step$index, " (", step$step_id, ") is being retried",
+                       if (!is.null(extra) && nzchar(extra)) paste0(" with ", extra) else " unchanged",
+                       ". Acknowledge in one sentence."),
     halted    = paste0(hdr, " HALTED at step ", step$index %||% plan$current, " (",
                        step$step_id %||% "?", "): ", plan$reason %||% "unknown reason",
                        if (!is.null(plan$code)) paste0(" [", plan$code, "]") else "",

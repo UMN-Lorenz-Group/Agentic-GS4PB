@@ -33,6 +33,8 @@ GS4PB_RUN_LOG_KINDS <- c(
   "plan_cancelled", # the user cancelled a running plan
   "plan_abandoned", # the session ended with a plan live
   "plan_declined",  # the user declined a proposed plan
+  "plan_step_failed", # L4: a step failed and is waiting for a retry decision
+  "plan_retry",     # L4: a failed step was retried (by the agent or the user)
   "note"            # anything else worth recording
 )
 
@@ -155,6 +157,12 @@ rl_describe <- function(entry) {
                              if (!is.null(e$reason) && nzchar(e$reason)) paste0(": ", e$reason) else ""),
     plan_abandoned  = paste0("[plan ", e$plan_id %||% "?", "] abandoned at step ", e$step_index %||% "?",
                              " (session ended)"),
+    plan_step_failed = paste0("[plan ", e$plan_id %||% "?", "] step ", e$step_index %||% "?", " (",
+                              e$step %||% "?", ") failed, awaiting retry decision",
+                              if (!is.null(e$code)) paste0(" (", e$code, ")") else ""),
+    plan_retry      = paste0("[plan ", e$plan_id %||% "?", "] ", who, "retried step ", e$step_index %||% "?",
+                             " (", e$step %||% "?", ")",
+                             if (length(e$params)) paste0(" with ", rl_format_params(e$params)) else " unchanged"),
     plan_declined   = paste0("declined plan ", e$plan_id %||% "?", ": ", e$goal %||% "",
                              if (!is.null(e$reason) && nzchar(e$reason)) paste0(" (", e$reason, ")") else ""),
     paste0(e$original_kind %||% "note", ": ", e$message %||% "")

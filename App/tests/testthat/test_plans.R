@@ -367,3 +367,115 @@ test_that("jobs the runner is not waiting on are ignored", {
   w$rec$procs[[1]]$finish(list(ok = TRUE)); jm_poll_once(w$jm)
   expect_equal(rr$st$plan$status, "done")
 })
+
+# ---- L4: retry -------------------------------------------------------------------
+
+test_that("at L3 a failed step halts; at L4 it waits for a retry decision", {
+  skip_unless_plans()
+  for (lvl in c("L3", "L4")) {
+    w <- fake_world(level = lvl); rr <- make_runner(w)
+    pr_start(rr$runner, validated(w, list("me_cv", "me_gebv")))
+    w$rec$procs[[1]]$fail("worker died"); jm_poll_once(w$jm)
+    st <- rr$st$plan
+    if (lvl == "L3") {
+      expect_equal(st$status, "halted")
+    } else {
+      expect_equal(st$status, "retry_pending")
+      expect_equal(st$code, "JOB_FAILED")
+      expect_equal(st$steps[[1]]$status, "failed")
+      expect_equal(rr$st$events[[length(rr$st$events)]]$event, "step_failed")
+      expect_length(w$rec$runs, 1)                   # nothing re-dispatched yet
+    }
+  }
+})
+
+test_that("a retry re-runs the step with merged parameters and then continues", {
+  skip_unless_plans()
+  w <- fake_world(level = "L4"); rr <- make_runner(w)
+  pr_start(rr$runner, validated(w, list(list(step_id = "me_cv", overrides = list(k = 5L)), "me_gebv")))
+  w$rec$procs[[1]]$fail("boom"); jm_poll_once(w$jm)
+  expect_equal(rr$st$plan$status, "retry_pending")
+
+  res <- pr_retry(rr$runner, list(k = 3L), by = "agent")
+  expect_true(res$ok)
+  st <- rr$st$plan
+  expect_equal(st$status, "running"); expect_equal(st$current, 1L)
+  expect_equal(st$steps[[1]]$retries, 1L)
+  expect_equal(st$steps[[1]]$params$k, 3L)           # adjusted
+  expect_equal(st$steps[[1]]$params$nIter, w$rec$runs[[2]]$params$nIter)  # rest kept
+  expect_length(w$rec$runs, 2)
+  expect_equal(w$rec$runs[[2]]$params$k, 3L)
+  ev <- vapply(rr$st$events, `[[`, "", "event")
+  expect_true("retrying" %in% ev)
+
+  w$rec$procs[[2]]$finish(); jm_poll_once(w$jm)
+  st <- rr$st$plan
+  expect_equal(st$status, "running"); expect_equal(st$current, 2L)   # moved on to me_gebv
+  expect_equal(st$steps[[1]]$status, "done")
+  kinds <- vapply(rl_entries(w$log), function(e) e$kind, "")
+  expect_true(all(c("plan_step_failed", "plan_retry") %in% kinds))
+})
+
+test_that("a second failure of the same step halts (one retry per step)", {
+  skip_unless_plans()
+  w <- fake_world(level = "L4"); rr <- make_runner(w)
+  pr_start(rr$runner, validated(w, list("me_cv", "me_gebv")))
+  w$rec$procs[[1]]$fail("boom"); jm_poll_once(w$jm)
+  pr_retry(rr$runner)
+  w$rec$procs[[2]]$fail("boom again"); jm_poll_once(w$jm)
+  expect_equal(rr$st$plan$status, "halted")
+  expect_equal(rr$st$plan$code, "JOB_FAILED")
+  expect_equal(pr_retry(rr$runner)$code, "NOT_RETRY_PENDING")
+})
+
+test_that("governor refusals and cancellations are never retried", {
+  skip_unless_plans()
+  # budget refusal at step 2
+  w <- fake_world(level = "L4"); rr <- make_runner(w)
+  pr_start(rr$runner, validated(w, list("me_cv", "me_gebv")))
+  w$env$world <- list(running_heavy = 2L)
+  w$rec$procs[[1]]$finish(); jm_poll_once(w$jm)
+  expect_equal(rr$st$plan$status, "halted")
+  expect_equal(rr$st$plan$code, "TOO_MANY_JOBS")
+  # user cancels the job from the UI
+  w <- fake_world(level = "L4"); rr <- make_runner(w)
+  pr_start(rr$runner, validated(w, list("me_cv", "me_gebv")))
+  jm_cancel(w$jm, "job_1")
+  expect_equal(rr$st$plan$status, "halted")
+  expect_equal(rr$st$plan$code, "JOB_CANCELLED")
+})
+
+test_that("a retry is itself re-judged by the governor", {
+  skip_unless_plans()
+  w <- fake_world(level = "L4"); rr <- make_runner(w)
+  pr_start(rr$runner, validated(w, list("me_cv")))
+  w$rec$procs[[1]]$fail("boom"); jm_poll_once(w$jm)
+  w$env$level <- "L3"                                 # dropped while waiting
+  res <- pr_retry(rr$runner, list(k = 3L), by = "agent")
+  expect_false(res$ok)                                # the agent may no longer retry
+  expect_equal(res$code, "LEVEL_TOO_LOW")
+  expect_equal(rr$st$plan$status, "retry_pending")    # still the user's call
+  expect_true(pr_retry(rr$runner, by = "user")$ok)    # and the user may
+})
+
+test_that("cancel works from retry_pending and abandon leaves it recorded", {
+  skip_unless_plans()
+  w <- fake_world(level = "L4"); rr <- make_runner(w)
+  pr_start(rr$runner, validated(w, list("me_cv", "me_gebv")))
+  w$rec$procs[[1]]$fail("boom"); jm_poll_once(w$jm)
+  expect_true(pr_cancel(rr$runner, "give up")$ok)
+  expect_equal(rr$st$plan$status, "cancelled")
+})
+
+test_that("retry event text and context lines tell the model its options", {
+  skip_unless_plans()
+  w <- fake_world(level = "L4")
+  p <- plan_approve(validated(w, list("me_cv")))
+  p <- plan_step_set(p, 1, status = "failed", message = "worker died")
+  p <- plan_set(p, status = "retry_pending", code = "JOB_FAILED", reason = "worker died")
+  txt <- plan_event_text(p, "step_failed", p$steps[[1]])
+  expect_match(txt, "MAY retry it ONCE")
+  expect_match(txt, "retry_step")
+  expect_match(plan_context_lines(p)[1], "FAILED: worker died")
+  expect_match(plan_event_text(p, "retrying", p$steps[[1]], extra = "k=3"), "with k=3")
+})
