@@ -2124,7 +2124,18 @@ server <- function(input,output,session){
 
   # Pipeline state (shared between AI chat and MCP server)
   ps <- makePipelineState()
-  observe({ ps$last_updated; writePipelineStateJSON(ps, ps_json_path) })
+  # Rewritten on any pipeline change, and on agent activity (a run-log entry,
+  # a plan transition) so the MCP server's view of the assistant stays current.
+  # step readiness comes from the registry through the same ctx the tools use;
+  # both are defined further down and only dereferenced at flush time.
+  observe({
+    ps$last_updated
+    if (is.function(ps$run_log_tick)) ps$run_log_tick()
+    if (is.function(ps$plan)) ps$plan()
+    steps <- tryCatch(shiny::isolate(steps_status(step_ctx_obj, registry = app_registry)),
+                      error = function(e) NULL)
+    writePipelineStateJSON(ps, ps_json_path, steps = steps)
+  })
 
   # ── Action-registry context ────────────────────────────────────────────────
   # The only channel between ai_module/action_registry.R and this server. The
