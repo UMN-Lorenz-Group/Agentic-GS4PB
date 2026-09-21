@@ -2248,6 +2248,24 @@ server <- function(input,output,session){
   # moves, without depending on the job table itself.
   jobs_tick <- reactiveVal(0)
   jobs      <- makeJobManager(tick = jobs_tick, run_log = run_log)
+
+  # The parameters that actually produced each step's latest result, recorded
+  # when its job settles. The pipeline-state observers below used to read the
+  # widgets at that moment instead — correct only while buttons were the sole
+  # launcher. The registry runs steps at resolved parameters that may differ
+  # from the screen (an L3 plan asked for CV2 while the tab still showed CV1,
+  # and the state then labelled the finished CV2 run "CV1").
+  stepRunParams <- reactiveVal(list())
+  recordRunParams <- function(step_id, params) {
+    cur <- shiny::isolate(stepRunParams())
+    cur[[step_id]] <- params
+    stepRunParams(cur)
+  }
+  # What `step_id` last ran with for `name`, else the widget value.
+  ranWith <- function(step_id, name, fallback) {
+    p <- stepRunParams()[[step_id]]
+    if (!is.null(p) && !is.null(p[[name]])) p[[name]] else fallback
+  }
   jm_start_poller(jobs, session)
 
   # ── Registry with executors attached ───────────────────────────────────────
@@ -2317,6 +2335,7 @@ server <- function(input,output,session){
         on_done = function(job) {
           txt <- jm_log(jobs, job$ticket)
           done_flag(TRUE)
+          recordRunParams(step_id, job$params)
           if (identical(job$status, "done")) {
             on_ok(job$result)
             msg_val(paste(txt, done_msg, sep = "\n"))
@@ -2436,6 +2455,7 @@ server <- function(input,output,session){
         on_done  = function(job) {
           txt <- jm_log(jobs, job$ticket)
           processComplete6(TRUE)
+          recordRunParams("me_cv", job$params)
           if (identical(job$status, "done")) {
             MECV_Out(job$result)
             MECVMssg(paste(txt, "\nCross Validation Completed"))
@@ -2529,6 +2549,7 @@ server <- function(input,output,session){
         on_done  = function(job) {
           txt <- jm_log(jobs, job$ticket)
           processComplete7c(TRUE)
+          recordRunParams("me_gebv", job$params)
           if (identical(job$status, "done")) {
             gpOutputListSTME(job$result)
             STMEGPMssg(paste(txt, "\n Computations completed"))
@@ -2591,7 +2612,14 @@ server <- function(input,output,session){
       level  = shiny::isolate(ps$autonomy_level) %||% "L1",
       budget = autonomy_budget(
         max_concurrent_heavy = 2L,
-        max_total_minutes    = 45,
+        # Session compute budget in minutes. 45 was far too small for real
+        # data: one ME CV at the default 10,000 MCMC iterations took 52 minutes
+        # on 1183 x 494, and the plan's next step was then refused. Tune with
+        # GS4PB_COMPUTE_BUDGET_MIN; the governor refuses, never kills.
+        max_total_minutes    = {
+          b <- suppressWarnings(as.numeric(Sys.getenv("GS4PB_COMPUTE_BUDGET_MIN", unset = "240")))
+          if (is.na(b) || b <= 0) 240 else b
+        },
         # Set GS4PB_SESSION_DEADLINE (ISO 8601) when running under a scheduler,
         # so the agent will not start a job the wallclock limit will kill.
         deadline = {
@@ -7867,8 +7895,8 @@ output$emCVRME <- renderTable({
       error = function(e) "(ST CV results could not be formatted)"
     )
     ps$traits_selected <- tryCatch(unlist(Trait()), error = function(e) NULL)
-    ps$cv_k            <- input$k
-    ps$cv_niter        <- input$nIter
+    ps$cv_k            <- ranWith("se_cv", "k",     input$k)
+    ps$cv_niter        <- ranWith("se_cv", "nIter", input$nIter)
     # gp_model is deliberately NOT set here: SE:ST CV evaluates every bWGR model
     # at once and no prediction model has been chosen yet. It is recorded by the
     # GP observers below, from the model that actually produced the GEBVs.
@@ -7922,12 +7950,12 @@ output$emCVRME <- renderTable({
         capture.output(print(out, row.names = FALSE))
       } else NULL
     }, error = function(e) "(ME CV variance components could not be formatted)")
-    ps$me_cv_scheme  <- tryCatch(CVMet(), error = function(e) NULL)
+    ps$me_cv_scheme  <- ranWith("me_cv", "CVMet", tryCatch(CVMet(), error = function(e) NULL))
     # Record the folds/reps that produced THIS run — the ME workflow shares the
     # cv_k/cv_niter fields with SE, and without these the assistant reports an
     # ME CV whose parameters it cannot name.
-    ps$cv_k          <- input$kME
-    ps$cv_niter      <- input$nIterME
+    ps$cv_k          <- ranWith("me_cv", "k",     input$kME)
+    ps$cv_niter      <- ranWith("me_cv", "nIter", input$nIterME)
     ps$current_stage <- "me_cv_done"
     ps$last_updated  <- Sys.time()
   })
@@ -7939,7 +7967,7 @@ output$emCVRME <- renderTable({
       capture.output(print(as.data.frame(cvrOutputListMT()))),
       error = function(e) "(MT CV results could not be formatted)"
     )
-    ps$mt_cv_scheme  <- tryCatch(mtCVMet(), error = function(e) NULL)
+    ps$mt_cv_scheme  <- ranWith("mt_cv", "mtCVMet", tryCatch(mtCVMet(), error = function(e) NULL))
     ps$current_stage <- "mt_cv_done"
     ps$last_updated  <- Sys.time()
   })
@@ -7952,7 +7980,7 @@ output$emCVRME <- renderTable({
       df  <- if (is.data.frame(res[[2]])) res[[2]] else res[[1]]
       capture.output(print(head(df, 20)))
     }, error = function(e) "(SE:ST GEBV results could not be formatted)")
-    ps$gp_model      <- input$GPModelST
+    ps$gp_model      <- ranWith("se_gebv", "GPModelST", input$GPModelST)
     ps$current_stage <- "gebv_done"
     ps$last_updated  <- Sys.time()
   })
@@ -7965,7 +7993,7 @@ output$emCVRME <- renderTable({
       df  <- if (is.data.frame(res[[2]])) res[[2]] else res[[1]]
       capture.output(print(head(df, 20)))
     }, error = function(e) "(SE:MT GEBV results could not be formatted)")
-    ps$gp_model      <- input$GPModelMT
+    ps$gp_model      <- ranWith("mt_gebv", "GPModelMT", input$GPModelMT)
     ps$current_stage <- "se_mt_gebv_done"
     ps$last_updated  <- Sys.time()
   })

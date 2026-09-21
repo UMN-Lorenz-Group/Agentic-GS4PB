@@ -616,7 +616,7 @@ test_that("an invalid plan is refused with the reason, before any card", {
 
 test_that("a plan that exceeds the compute budget is refused", {
   skip_unless_tools()
-  actx <- plan_actx(level = "L3", world = list(minutes_used = 40))   # 45-min budget
+  actx <- plan_actx(level = "L3", world = list(minutes_used = 230))  # 240-min default budget
   chat <- fake_chat(); register_gs4pb_tools(chat, actx)
   expect_error(chat$cb(plan_req("g", list(list(step_id = "me_cv")))), "session budget")
 })

@@ -664,7 +664,10 @@ gs4pb_registry <- function() {
 
     gs4pb_step(
       id = "me_cv", title = "ME cross-validation",
-      class = "compute_heavy", tab = "MECV", cost_minutes = 12,
+      class = "compute_heavy", tab = "MECV", cost_minutes = 45,
+      # Calibrated on a real run (2026-09-21, Docker): 1183 genotypes x 494 markers,
+      # k=2, 2 reps, three BGGE models at the default 10,000 MCMC iterations took
+      # 52 minutes. The earlier 12 was a guess and made plan budgets meaningless.
       reversible = TRUE,
       params = list(
         p_enum("CVMet", "Cross-validation scheme.",
@@ -759,7 +762,9 @@ gs4pb_registry <- function() {
 
     gs4pb_step(
       id = "me_gebv", title = "ME genomic prediction (GEBVs)",
-      class = "compute_heavy", tab = "MEGP", cost_minutes = 15,
+      class = "compute_heavy", tab = "MEGP", cost_minutes = 25,
+      # Calibrated 2026-09-21 (Docker, 1183 x 494, main-effect model, one masked
+      # location, default MCMC): 26 minutes.
       params = list(
         p_enum("MEModel", "ME model.",
                choices = c("Main Effect (G+E)",

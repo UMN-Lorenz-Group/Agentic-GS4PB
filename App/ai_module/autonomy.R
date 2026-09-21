@@ -94,7 +94,7 @@ GS4PB_HARD_STOPS <- c(
 # They are the hooks Phase 7 needs, present now so multi-user enforcement is a
 # configuration change rather than a refactor.
 autonomy_budget <- function(max_concurrent_heavy = 2L,
-                            max_total_minutes    = 45,
+                            max_total_minutes    = 240,
                             deadline             = NULL,
                             user_id              = NULL,
                             token_budget         = NULL) {
