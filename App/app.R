@@ -2710,13 +2710,14 @@ server <- function(input,output,session){
   # Launch MCP server as background process
   mcp_proc <- tryCatch(
     callr::r_bg(
-      function(script, json_path) {
-        Sys.setenv(GS4PB_STATE_JSON = json_path)
+      function(script, json_path, mcp_dir) {
+        Sys.setenv(GS4PB_STATE_JSON = json_path, GS4PB_MCP_DIR = mcp_dir)
         source(script)
       },
       args = list(
         script    = file.path(getwd(), "mcp_server/start_mcp.R"),
-        json_path = ps_json_path
+        json_path = ps_json_path,
+        mcp_dir   = file.path(getwd(), "mcp_server")
       ),
       supervise = TRUE
     ),

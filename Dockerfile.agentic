@@ -1,0 +1,29 @@
+# Dockerfile.agentic — bake this branch's App/ onto the last full AI build.
+#
+# The full Dockerfile takes the better part of an hour (bWGR from source, JDK,
+# the Python venv). For iterating on the app code that is wasted time: nothing
+# below R packages changes between commits. This overlay starts from the most
+# recent complete AI image and replaces only the application files, so a build
+# is seconds and the result is a real image — not a bind-mount — that can be
+# tagged, pushed and rolled back like any other.
+#
+#   docker build -f Dockerfile.agentic -t gs4pb-ai:agentic .
+#   docker run -d -p 8082:8080 --env-file .Renviron gs4pb-ai:agentic
+#
+# BASE must be an image whose R library already matches renv.lock (ellmer
+# 0.4.1, shinychat 0.3.0, setuptools<81 in the venv). Override with
+# --build-arg BASE=... when a newer full build exists.
+ARG BASE=gs4pb-ai:4.6.0-apiopts
+FROM ${BASE}
+
+# The AI image's layout is flat: app.R at /srv/shiny-server, ai_module/ beside it.
+WORKDIR /srv/shiny-server
+COPY App/app.R App/GS_Pipeline_Jan_2026_FnsApp.R App/harness_agent.R App/renv.lock ./
+COPY App/ai_module  ./ai_module
+COPY App/mcp_server ./mcp_server
+COPY App/www        ./www
+COPY App/tests      ./tests
+
+# Same entry as the base; kept explicit so the overlay does not depend on it.
+EXPOSE 8080 8081
+CMD ["R", "-e", "shiny::runApp('/srv/shiny-server', host = '0.0.0.0', port = 8080)"]

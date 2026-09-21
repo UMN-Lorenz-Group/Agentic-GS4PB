@@ -148,16 +148,25 @@ resource_run_log <- function() {
 
 #* Health check
 #* @get /health
+#* @serializer unboxedJSON
 function() list(status = "ok", server = "gs4pb-genomic-selection")
 
 #* MCP JSON-RPC endpoint
 #* @post /mcp
+#* @serializer unboxedJSON
 #* @param req The request object
 function(req) {
-  body <- tryCatch(
-    jsonlite::fromJSON(rawToChar(req$body), simplifyVector = FALSE),
-    error = function(e) NULL
-  )
+  # plumber >= 1.0 parses a JSON body before the handler runs: req$body is
+  # then already a list and the raw bytes are in req$bodyRaw. Older plumber
+  # handed over raw bytes in req$body. Accept both.
+  body <- tryCatch({
+    if (is.list(req$body) && length(req$body)) req$body
+    else {
+      raw <- if (!is.null(req$bodyRaw)) req$bodyRaw else req$body
+      txt <- if (is.raw(raw)) rawToChar(raw) else as.character(raw)
+      jsonlite::fromJSON(txt, simplifyVector = FALSE)
+    }
+  }, error = function(e) NULL)
   if (is.null(body)) {
     return(list(jsonrpc = "2.0", error = list(code = -32700L, message = "Parse error"), id = NULL))
   }
