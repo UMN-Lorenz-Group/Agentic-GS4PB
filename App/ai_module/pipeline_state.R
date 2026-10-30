@@ -45,7 +45,7 @@ makePipelineState <- function() {
     # sets (*_MECV vs *_MEGP), so a GP run is NOT necessarily described by the
     # CV results on screen. These record what actually produced the predictions.
     me_gp_scenario   = NULL,   # the *_MEGP parameters used for this prediction run
-    me_gp_models     = NULL,   # model labels for this run (MM/MDs/MDe, E*, or RN-*)
+    me_gp_models     = NULL,   # model labels for this run, from getMEModelLabels()
     me_gp_table_path = NULL,   # combined prediction table written to the results folder
     me_gp_plot_dir   = NULL,   # per-run subfolder holding this run's plots
     me_gp_plots      = NULL,   # one predictive-ability PNG per model, in model order
@@ -66,16 +66,24 @@ makePipelineState <- function() {
     se_cv_scheme     = NULL,
     me_cv_scheme     = NULL,
     traits_selected  = NULL,
+    # Last refused step, from the action registry: list(step, code, reason, fix, at).
+    # Previously a blocked step wrote a sentence into a temp file and nothing else,
+    # so neither the assistant nor the MCP state could tell a refusal from a run
+    # that simply produced no output.
+    last_step_error  = NULL,
     last_updated     = Sys.time()
   )
 }
 
-writePipelineStateJSON <- function(ps, path) {
+# `steps` is an optional steps_status() list from the action registry (app.R
+# supplies it; it needs the live ctx), so an MCP client can see what could run.
+writePipelineStateJSON <- function(ps, path, steps = NULL) {
   fmt_vec <- function(x) {
     if (is.null(x)) return(NULL)
     if (is.character(x) && length(x) > 1) paste(x, collapse = "\n") else x
   }
   state <- list(
+    agent             = agentStateForJSON(ps, steps),
     current_stage     = ps$current_stage,
     workflow_selected = ps$workflow_selected,
     output_dir        = ps$output_dir,
@@ -109,6 +117,7 @@ writePipelineStateJSON <- function(ps, path) {
     se_cv_scheme     = ps$se_cv_scheme,
     me_cv_scheme     = ps$me_cv_scheme,
     traits_selected  = ps$traits_selected,
+    last_step_error  = ps$last_step_error,
     se_cv_results    = fmt_vec(ps$se_cv_results),
     me_cv_results    = fmt_vec(ps$me_cv_results),
     me_cv_var_long   = fmt_vec(ps$me_cv_var_long),
@@ -120,3 +129,50 @@ writePipelineStateJSON <- function(ps, path) {
   )
   jsonlite::write_json(state, path, auto_unbox = TRUE, null = "null")
 }
+
+# ── Agentic layer, for the MCP server ────────────────────────────────────────
+# Autonomy level, the current plan, pending L2 proposals, the tail of the run
+# log and (when given) which steps could run right now. Every reader is
+# defensive: the fields exist only once initSharedChat() has run, and the
+# helper functions (plans.R, approvals.R, run_log.R) only when sourced.
+agentStateForJSON <- function(ps, steps = NULL, log_tail = 40L) {
+  rv <- function(x) if (is.function(x)) tryCatch(shiny::isolate(x()), error = function(e) NULL) else x
+  has <- function(f) exists(f, mode = "function")
+
+  plan <- rv(ps$plan)
+  plan_json <- if (is.null(plan)) NULL else list(
+    id = plan$id, status = plan$status, goal = plan$goal, current_step = plan$current,
+    steps = lapply(plan$steps, function(s) list(
+      index = s$index, step = s$step_id, status = s$status,
+      checkpoint_after = isTRUE(s$checkpoint_after), ticket = s$ticket,
+      retries = s$retries %||% 0L, message = s$message)),
+    code = plan$code, reason = plan$reason)
+
+  props <- rv(ps$proposals)
+  pending <- if (is.null(props) || !has("prop_pending")) list() else
+    lapply(unname(prop_pending(props)), function(p) list(
+      id = p$id, step = p$step_id, class = p$class, cost_minutes = p$cost_minutes,
+      overrides = p$overrides, created_at = format(p$created_at, "%Y-%m-%d %H:%M:%S")))
+
+  log <- ps$run_log
+  log_json <- if (is.null(log) || !has("rl_entries")) list() else
+    lapply(rl_entries(log, log_tail), function(e) list(
+      seq = e$seq, at = format(e$at, "%Y-%m-%d %H:%M:%S"), kind = e$kind, what = rl_describe(e)))
+
+  steps_json <- if (is.null(steps)) NULL else
+    lapply(unname(steps), function(s) list(
+      id = s$id, title = s$title, class = s$class, tab = s$tab,
+      estimated_minutes = s$cost_minutes, runnable = isTRUE(s$runnable),
+      blocked_because = s$reason, how_to_unblock = s$fix))
+
+  list(
+    autonomy_level      = ps$autonomy_level,
+    plan                = plan_json,
+    pending_proposals   = pending,
+    run_log             = log_json,
+    steps               = steps_json,
+    compute_minutes_used = ps$compute_minutes_used
+  )
+}
+
+`%||%` <- function(a, b) if (is.null(a)) b else a

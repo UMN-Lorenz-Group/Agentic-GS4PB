@@ -31,6 +31,14 @@ plan(multisession, workers = 4)
 library(jsonlite)
 library(base64enc)
 source("ai_module/pipeline_state.R")
+source("ai_module/action_registry.R")
+source("ai_module/job_manager.R")
+source("ai_module/run_log.R")
+source("ai_module/autonomy.R")
+source("ai_module/approvals.R")
+source("ai_module/plans.R")
+source("ai_module/plan_runner.R")
+source("ai_module/agent_tools.R")
 source("ai_module/system_prompt.R")
 source("ai_module/context_builder.R")
 source("ai_module/chat_module.R")
@@ -511,7 +519,20 @@ ui <- dashboardPage(skin="black",
           column(4, 
                  box(title = "Select Imputation Method", width = 12,solidHeader = TRUE,status="primary",
                      tags$br(),
-                     selectInput(inputId="imputeMet","Select Imputation Method",choices=c("LDKNNI","Numeric","AlphaPlantImpute"),multiple=FALSE,selected="LDKNNI"),
+                     # "Numeric" is temporarily withdrawn from the choices.
+                     # getImputedData_Num() calls rTASSEL::imputeNumeric(), which
+                     # hands a discrete GenotypeTable to TASSEL's
+                     # numericaltransform ImputationPlugin. That plugin operates
+                     # on numeric data and returns its input untouched: measured
+                     # on PYT23, 135,103 missing calls (9.59%) before and after,
+                     # identical under byMean TRUE/FALSE and 5/30 neighbours. The
+                     # missing calls then surfaced much later as
+                     # "eigen(K): infinite or missing values in 'x'" during ME CV.
+                     # An R replacement exists and passes its tests, but stays out
+                     # until it has been validated on more datasets. To re-enable,
+                     # put "Numeric" back in `choices` — the server branch, the
+                     # parameter panels and the pipeline function are all intact.
+                     selectInput(inputId="imputeMet","Select Imputation Method",choices=c("LDKNNI","AlphaPlantImpute"),multiple=FALSE,selected="LDKNNI"),
                      tags$br(),
                      
                      # 
@@ -2103,7 +2124,469 @@ server <- function(input,output,session){
 
   # Pipeline state (shared between AI chat and MCP server)
   ps <- makePipelineState()
-  observe({ ps$last_updated; writePipelineStateJSON(ps, ps_json_path) })
+  # Rewritten on any pipeline change, and on agent activity (a run-log entry,
+  # a plan transition) so the MCP server's view of the assistant stays current.
+  # step readiness comes from the registry through the same ctx the tools use;
+  # both are defined further down and only dereferenced at flush time.
+  observe({
+    ps$last_updated
+    if (is.function(ps$run_log_tick)) ps$run_log_tick()
+    if (is.function(ps$plan)) ps$plan()
+    steps <- tryCatch(shiny::isolate(steps_status(step_ctx_obj, registry = app_registry)),
+                      error = function(e) NULL)
+    writePipelineStateJSON(ps, ps_json_path, steps = steps)
+  })
+
+  # ── Action-registry context ────────────────────────────────────────────────
+  # The only channel between ai_module/action_registry.R and this server. The
+  # accessors close over reactives defined further down; that is fine because
+  # they are only ever called from inside a reactive context at runtime, long
+  # after the whole server body has been evaluated.
+  #
+  # Every fact is read defensively: a precondition that cannot compute its
+  # number treats it as unknown and passes rather than blocking a legitimate
+  # run on a plumbing failure.
+  .fact <- function(expr) tryCatch(expr, error = function(e) NULL)
+
+  # ── Run log ────────────────────────────────────────────────────────────────
+  # The session's audit trail (ai_module/run_log.R). Created before anything
+  # that writes to it: the step dispatcher, the job manager, the tool gate and
+  # the approval flow all append here, and the AI tab shows it.
+  run_log_tick <- reactiveVal(0)
+  run_log      <- makeRunLog(tick = run_log_tick)
+
+  step_ctx_obj <- step_ctx(
+    input  = function(id) input[[id]],
+    notify = function(msg, type = "message")
+      showNotification(msg, type = type, duration = 10, session = session),
+    # run_step() reports each attempt once, after the executor has run, with
+    # kind = step_start | step_refused already decided.
+    log    = function(entry) {
+      kind <- entry$kind %||% if (isTRUE(entry$ok)) "step_start" else "step_refused"
+      entry$kind <- NULL
+      do.call(rl_append, c(list(run_log, kind), entry))
+    },
+    ps     = ps,
+    get    = function(name) switch(name,
+      vcf_loaded         = .fact(!is.null(genoTasObj())),
+      filt1_done         = .fact(!is.null(GenoFilt1_DF())),
+      filt2_done         = .fact(!is.null(GenoFilt2_DF())),
+      impute_done        = .fact(!is.null(GenoImp_DF1())),
+      pheno_me_loaded    = .fact(isTRUE(isPhenoME())),
+      traits_me_selected = .fact({
+        n <- nSelTraitsME(); if (is.null(n)) 0L else as.integer(n)
+      }),
+      me_data_ready      = .fact(isTRUE(checkMEData())),
+      # Rows of the ME genotype matrix are the genotypes available to CV.
+      me_n_ids           = .fact({
+        g <- genoDat_List()
+        if (is.null(g) || !length(g)) NULL else nrow(g[[1]])
+      }),
+      # Environment count: the standardised "Env" column if present, else the
+      # column the user nominated as the environmental factor.
+      me_n_envs          = .fact({
+        d <- DT_Filt_List()
+        if (is.null(d) || !length(d)) return(NULL)
+        tab <- d[[1]]
+        col <- if ("Env" %in% names(tab)) "Env" else input$EnvVarID_MECV
+        if (is.null(col) || !col %in% names(tab)) NULL
+        else length(unique(tab[[col]]))
+      }),
+      env_kernel_ready   = .fact(!is.null(EnvK())),
+      # SE workflow. PhenoSE() is a reactive that req()s its file, so an absent
+      # upload surfaces as a silent error, which .fact turns into "unknown".
+      pheno_se_loaded    = .fact(!is.null(PhenoSE())),
+      traits_se_selected = .fact({
+        n <- nSelTraits(); if (is.null(n)) 0L else as.integer(n)
+      }),
+      se_data_ready      = .fact(isTRUE(checkSTData())),
+      mt_data_ready      = .fact(isTRUE(checkMTData())),
+      # Enviromics
+      ec_data_ready      = .fact(!is.null(envData())),
+      loc_coords_loaded  = .fact(!is.null(LocCoords())),
+      NULL
+    )
+  )
+
+  # Refuse a step out loud. Replaces the previous pattern of sink()-ing a single
+  # sentence into the status temp file, which produced no notification, no state
+  # and no reason — indistinguishable from a run that just returned nothing.
+  # Returns the check result so callers can branch on it.
+  # `result` lets a caller pass an already-computed run_step()/check_step()
+  # verdict instead of re-deriving it.
+  reportStepRefusal <- function(step_id, temp_file_path = NULL,
+                                fallback = "Current data is not suitable for this step.",
+                                result = NULL) {
+    res <- if (!is.null(result)) result else
+      tryCatch(check_step(step_id, step_ctx_obj, registry = app_registry),
+               error = function(e)
+                 step_fail(step_id, "CHECK_FAILED",
+                           paste("Could not evaluate preconditions:",
+                                 conditionMessage(e))))
+    msg <- if (isTRUE(res$ok)) fallback else format(res)
+
+    showNotification(msg, type = "error", duration = 10, session = session)
+    if (!is.null(temp_file_path) && nzchar(temp_file_path) &&
+        !identical(temp_file_path, "none")) {
+      writeLines(msg, temp_file_path)
+    }
+    ps$last_step_error <- list(
+      step   = step_id,
+      code   = if (isTRUE(res$ok)) "BLOCKED_UNSPECIFIED" else res$code,
+      reason = if (isTRUE(res$ok)) fallback else res$reason,
+      fix    = if (isTRUE(res$ok)) NULL else res$fix,
+      at     = format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+    )
+    ps$last_updated <- Sys.time()
+    invisible(res)
+  }
+
+  # ── Background jobs ────────────────────────────────────────────────────────
+  # One poller for every long-running step, replacing the per-step
+  # `reactive({ invalidateLater(1000, session) ... })` pollers. jobs_tick is a
+  # pure change signal: outputs read it so they re-render when a job's state
+  # moves, without depending on the job table itself.
+  jobs_tick <- reactiveVal(0)
+  jobs      <- makeJobManager(tick = jobs_tick, run_log = run_log)
+
+  # The parameters that actually produced each step's latest result, recorded
+  # when its job settles. The pipeline-state observers below used to read the
+  # widgets at that moment instead — correct only while buttons were the sole
+  # launcher. The registry runs steps at resolved parameters that may differ
+  # from the screen (an L3 plan asked for CV2 while the tab still showed CV1,
+  # and the state then labelled the finished CV2 run "CV1").
+  stepRunParams <- reactiveVal(list())
+  recordRunParams <- function(step_id, params) {
+    cur <- shiny::isolate(stepRunParams())
+    cur[[step_id]] <- params
+    stepRunParams(cur)
+  }
+  # What `step_id` last ran with for `name`, else the widget value.
+  ranWith <- function(step_id, name, fallback) {
+    p <- stepRunParams()[[step_id]]
+    if (!is.null(p) && !is.null(p[[name]])) p[[name]] else fallback
+  }
+  jm_start_poller(jobs, session)
+
+  # ── Registry with executors attached ───────────────────────────────────────
+  # ai_module/action_registry.R stays declarative and Shiny-free so it can be
+  # unit-tested; the executors have to live here, where the pipeline reactives
+  # are in scope. Their bodies are not evaluated at this point, so referring to
+  # reactives defined further down is fine.
+  #
+  # Note which arguments come from where. The registry owns the *tunable*
+  # parameters (scheme, folds, kernel settings, MCMC, Loc/Yr filters) and reads
+  # them from the same widgets the old code read. The data and the standardised
+  # covariate names stay app-derived: factVar/fixedME/envVar must be the
+  # stdizeCVCovarNames() output, not the raw widget value, because the pipeline
+  # expects columns already renamed to Strain/Env.
+  app_registry <- local({
+    reg <- gs4pb_registry()
+
+    # -- genotype processing (synchronous; parameters come from the tab) -----
+    reg$filter_sites$run <- function(params, ctx) {
+      ok <- filterSitesStats()
+      if (!isTRUE(ok))
+        return(step_fail("filter_sites", "FILTER_FAILED",
+                         "The site filter produced no table.",
+                         "Check the site-count and MAF values on the Filter tab."))
+      step_ok("filter_sites", params, kind = "sync",
+              message = paste0("Sites filtered (min count ", params$siteMinCnt,
+                               ", MAF ", params$MAF, ")."))
+    }
+    reg$filter_taxa$run <- function(params, ctx) {
+      ok <- filterTaxaStats()
+      if (!isTRUE(ok))
+        return(step_fail("filter_taxa", "FILTER_FAILED",
+                         "The taxa filter produced no table.",
+                         "Check the minimum-not-missing value on the Filter tab."))
+      step_ok("filter_taxa", params, kind = "sync",
+              message = paste0("Taxa filtered (min not missing ", params$minNotMissing, ")."))
+    }
+    reg$impute$run <- function(params, ctx) {
+      GenoImp(imputeGenotypes())
+      if (!isTRUE(publishImputation()))
+        return(step_fail("impute", "IMPUTE_FAILED",
+                         "Imputation produced no genotype table.",
+                         "Check the imputation settings on the Impute tab."))
+      step_ok("impute", params, kind = "sync",
+              message = paste0("Genotypes imputed (", params$method, ")."))
+    }
+
+    # -- SE workflow ----------------------------------------------------------
+    reg$se_merge$run <- function(params, ctx) {
+      res <- mergeSEData()
+      if (!isTRUE(res$ok))
+        return(step_fail("se_merge", "MERGE_FAILED",
+                         paste0("Merging genotypes with SE phenotypes failed: ",
+                                res$reason %||% "unknown error"),
+                         "Check the phenotype file, the ID column and the selected traits."))
+      flagSEData()
+      step_ok("se_merge", params, kind = "sync",
+              message = "Genotypes merged with SE phenotypes.")
+    }
+
+    # Heavy SE/MT steps: the launch functions build the callr worker exactly as
+    # the old eventReactives did, with the tunables taken from `params`.
+    submitSE <- function(step_id, proc, temp_file, params, on_ok, msg_val, done_msg, done_flag, label) {
+      force(proc)   # launch first: it sets the temp file the next argument reads
+      ticket <- jm_submit(
+        jobs, step_id, proc, temp_file, params = params,
+        on_done = function(job) {
+          txt <- jm_log(jobs, job$ticket)
+          done_flag(TRUE)
+          recordRunParams(step_id, job$params)
+          if (identical(job$status, "done")) {
+            on_ok(job$result)
+            msg_val(paste(txt, done_msg, sep = "\n"))
+            showNotification(paste(label, "complete."), type = "message",
+                             duration = 5, session = session)
+          } else {
+            msg_val(paste(txt, paste(label, "failed:", job$reason), sep = "\n"))
+            reportStepRefusal(step_id, result = step_fail(step_id, "JOB_FAILED",
+                              paste(label, "failed:", job$reason)))
+          }
+        })
+      step_ok(step_id, params, kind = "job", ticket = ticket,
+              message = paste0(label, " started."))
+    }
+    reg$se_cv$run <- function(params, ctx)
+      submitSE("se_cv", launchSECV(params), temp_file5a(), params,
+               on_ok = cvrOutputListST, msg_val = STCVMssg,
+               done_msg = "Cross Validation Completed", done_flag = processComplete5a,
+               label = paste0("SE single-trait cross-validation (k=", params$k, ", ", params$nIter, " reps)"))
+    reg$mt_cv$run <- function(params, ctx)
+      submitSE("mt_cv", launchMTCV(params), temp_file5b(), params,
+               on_ok = cvrOutputListMT, msg_val = MTCVMssg,
+               done_msg = "Cross Validation Completed", done_flag = processComplete5b,
+               label = paste0("SE multi-trait cross-validation (", params$mtCVMet, ", k=", params$k, ")"))
+    reg$se_gebv$run <- function(params, ctx)
+      submitSE("se_gebv", launchSEGP(params), temp_file7a(), params,
+               on_ok = gpOutputListST, msg_val = STGPMssg,
+               done_msg = "Computations Completed", done_flag = processComplete7a,
+               label = paste0("SE single-trait genomic prediction (", params$GPModelST, ")"))
+    reg$mt_gebv$run <- function(params, ctx)
+      submitSE("mt_gebv", launchMTGP(params), temp_file7b(), params,
+               on_ok = gpOutputListMT, msg_val = MTGPMssg,
+               done_msg = "Computations completed", done_flag = processComplete7b,
+               label = paste0("SE multi-trait genomic prediction (", params$GPModelMT, ")"))
+
+    # Synchronous: the merge runs in this process in a couple of seconds. The
+    # Merge button's other observers only set tab messages and the ME-ready
+    # flag; both are done here so a plan's next step sees me_data_ready.
+    reg$me_merge$run <- function(params, ctx) {
+      res <- mergeMEData()
+      if (!isTRUE(res$ok))
+        return(step_fail("me_merge", "MERGE_FAILED",
+                         paste0("Merging genotypes with ME phenotypes failed: ",
+                                res$reason %||% "unknown error"),
+                         "Check the ME phenotype file, the ID column and the selected traits."))
+      checkMEData(TRUE)
+      Mssg3CVROK("Data OK for Multi-environmental CV")
+      Mssg3GPOK("Data OK for Multi-environmental GP")
+      Mssg3CVR(NULL); Mssg3GP(NULL)
+      step_ok("me_merge", params, kind = "sync",
+              message = "Genotypes merged with ME phenotypes.")
+    }
+
+    reg$me_cv$run <- function(params, ctx) {
+      temp_file6(tempfile())
+      MECV_Out(NULL)
+      processComplete6(FALSE)
+      # The widget offers Linear/Gaussian; getME_CV wants GB/GK.
+      km <- if (identical(params$KMethod, "Gaussian")) "GK" else "GB"
+
+      proc <- callr::r_bg(
+        function(getME_CV, DT_1_Filt_List, genoDat_List, traits, KG, KE, CVMet,
+                 factVar, k, niter, KMethod, FitEnvModels, Reaction, dimension_KE,
+                 bandwidth, quantil, fixedME, envVar, IDColsME, IDColME, LocME,
+                 YrME, b_Iter, b_Burnin, b_Thin, b_Tol, b_r2, b_digits,
+                 temp_file6_path, FN) {
+          Sys.setenv(RENV_ACTIVATE_PROJECT = "FALSE")  # prevent renv OOM in PSOCK cluster workers
+          library(BGLR); library(BGGE); library(EnvRtype); library(foreach)
+          source(FN)
+          sink(temp_file6_path)
+          result <- getME_CV(DT_1_Filt_List, genoDat_List, traits, KG, KE, CVMet,
+                             factVar, k, niter, KMethod, FitEnvModels, Reaction,
+                             dimension_KE, bandwidth, quantil, fixedME, envVar,
+                             IDColsME, IDColME, LocME, YrME, b_Iter, b_Burnin,
+                             b_Thin, b_Tol, b_r2, b_digits)
+          sink()
+          result
+        },
+        args = list(
+          getME_CV       = getME_CV,
+          DT_1_Filt_List = DT_Filt_List(),
+          genoDat_List   = genoDat_List(),
+          traits         = TraitME(),
+          KG             = GenK_CV(),
+          KE             = EnvK(),
+          CVMet          = params$CVMet,
+          factVar        = factVar_MECV_Mod(),
+          k              = params$k,
+          niter          = params$nIter,
+          KMethod        = km,
+          FitEnvModels   = params$fitEnvModels,
+          Reaction       = params$reaction,
+          dimension_KE   = params$dimension_KE,
+          bandwidth      = params$bandwidth,
+          quantil        = params$quantil,
+          fixedME        = fix_MECV_Mod(),
+          envVar         = varEnv_MECV_Mod(),
+          IDColsME       = IDColsModME(),
+          IDColME        = if (!is.null(stdVarPhData())) stdVarPhData()[[4]] else IDColME(),
+          LocME          = params$LocME,
+          YrME           = params$YrME,
+          b_Iter         = params$b_iter,
+          b_Burnin       = params$b_burnin,
+          b_Thin         = params$b_thin,
+          b_Tol          = params$b_tol,
+          b_r2           = params$b_R2,
+          b_digits       = params$b_digits,
+          temp_file6_path = temp_file6(),
+          FN             = FN
+        ),
+        stdout = temp_file6(), stderr = temp_file6()
+      )
+
+      ticket <- jm_submit(
+        jobs, "me_cv", proc, temp_file6(), params = params,
+        classify = classify_me_cv_result,
+        on_done  = function(job) {
+          txt <- jm_log(jobs, job$ticket)
+          processComplete6(TRUE)
+          recordRunParams("me_cv", job$params)
+          if (identical(job$status, "done")) {
+            MECV_Out(job$result)
+            MECVMssg(paste(txt, "\nCross Validation Completed"))
+            if (!is.null(job$reason))   # partial fold failure
+              showNotification(paste("ME CV finished with warnings:", job$reason),
+                               type = "warning", duration = 10, session = session)
+            else
+              showNotification("ME cross-validation complete.",
+                               type = "message", duration = 5, session = session)
+          } else {
+            MECVMssg(paste(txt, "\nCross Validation failed:", job$reason))
+            reportStepRefusal("me_cv", result = step_fail("me_cv", "JOB_FAILED",
+                              paste("ME cross-validation failed:", job$reason)))
+          }
+        }
+      )
+      step_ok("me_cv", params, kind = "job", ticket = ticket,
+              message = paste0("ME cross-validation started (", params$CVMet,
+                               ", k=", params$k, ", ", params$nIter, " reps)."))
+    }
+
+    reg$me_gebv$run <- function(params, ctx) {
+      temp_file7c(tempfile())
+      processComplete7c(FALSE)
+      km <- if (identical(params$KMethod, "Gaussian")) "GK" else "GB"
+
+      proc <- callr::r_bg(
+        function(fitMEModels_LOFO_Pred, get_kinship_kernels, fit_kernel_models,
+                 DT_Filt_List, genoDat_List, TraitME, KG, EnvK, factrVar,
+                 maskFactrLev, maskProp, nSampleReps, fixME, KGMethod, fitEnvCovs,
+                 reaction, varEnv, IDColsME, IDColME, LocationME, YearME,
+                 dimension_KE, bandwidth, quantil, b_Iter, b_Burnin, b_Thin,
+                 b_Tol, b_r2, b_Digits, FN, temp_file7c_path) {
+          Sys.setenv(RENV_ACTIVATE_PROJECT = "FALSE")
+          library(BGGE); library(EnvRtype); library(NAM); library(sommer)
+          source(FN)
+          sink(temp_file7c_path)
+          cat(paste("Running computations for multi-environment genomic prediction of ",
+                    paste(unlist(TraitME), collapse = ", "), "\n", sep = ""))
+          outputDFList <- fitMEModels_LOFO_Pred(
+            DT_Filt_List, genoDat_List, TraitME, KG = KG, KE = EnvK, factrVar,
+            maskFactrLev, maskProp, nSampleReps, fixedME = fixME, envVar = varEnv,
+            IDColsME, IDColME, LocME = LocationME, YrME = YearME, KMethod = KGMethod,
+            FitEnvModels = fitEnvCovs, Reaction = reaction, dimension_KE, bandwidth,
+            quantil, b_iter = b_Iter, b_burnin = b_Burnin, b_thin = b_Thin,
+            b_tol = b_Tol, b_R2 = b_r2, b_digits = b_Digits)
+          cat("\n")
+          sink()
+          outputDFList
+        },
+        args = list(
+          fitMEModels_LOFO_Pred = fitMEModels_LOFO_Pred,
+          get_kinship_kernels = get_kinship_kernels,
+          fit_kernel_models   = fit_kernel_models,
+          DT_Filt_List = DT_Filt_List(),
+          genoDat_List = genoDat_List(),
+          TraitME      = unlist(TraitME()),
+          KG           = GenK_GP(),
+          EnvK         = EnvK(),
+          factrVar     = mskFactorVar_Mod(),
+          maskFactrLev = params$maskFactrLev,
+          maskProp     = params$maskProp,
+          nSampleReps  = params$nSampleReps,
+          KGMethod     = km,
+          fitEnvCovs   = params$fitEnvModels,
+          reaction     = params$reaction,
+          fixME        = fixMEGP_Mod(),
+          varEnv       = varEnv_MEGP_Mod(),
+          IDColsME     = IDColsModME(),
+          IDColME      = if (!is.null(stdVarPhData())) stdVarPhData()[[4]] else IDColME(),
+          LocationME   = params$LocME,
+          YearME       = params$YrME,
+          dimension_KE = params$dimension_KE,
+          bandwidth    = params$bandwidth,
+          quantil      = params$quantil,
+          b_Iter       = params$b_iter,
+          b_Burnin     = params$b_burnin,
+          b_Thin       = params$b_thin,
+          b_Tol        = params$b_tol,
+          b_r2         = params$b_R2,
+          b_Digits     = params$b_digits,
+          FN           = FN,
+          temp_file7c_path = temp_file7c()
+        ),
+        stdout = temp_file7c(), stderr = temp_file7c()
+      )
+
+      ticket <- jm_submit(
+        jobs, "me_gebv", proc, temp_file7c(), params = params,
+        classify = classify_me_gebv_result,
+        on_done  = function(job) {
+          txt <- jm_log(jobs, job$ticket)
+          processComplete7c(TRUE)
+          recordRunParams("me_gebv", job$params)
+          if (identical(job$status, "done")) {
+            gpOutputListSTME(job$result)
+            STMEGPMssg(paste(txt, "\n Computations completed"))
+            showNotification("ME genomic prediction complete.",
+                             type = "message", duration = 5, session = session)
+          } else {
+            STMEGPMssg(paste(txt, "\n Computations failed:", job$reason))
+            reportStepRefusal("me_gebv", result = step_fail("me_gebv", "JOB_FAILED",
+                              paste("ME genomic prediction failed:", job$reason)))
+          }
+        }
+      )
+      step_ok("me_gebv", params, kind = "job", ticket = ticket,
+              message = "ME genomic prediction started.")
+    }
+
+    reg
+  })
+
+  # Status text for a background step: pure reader over the job manager. It
+  # re-renders on jobs_tick rather than driving the job itself, so the run no
+  # longer depends on this output being visible.
+  renderJobStatus <- function(step_id, idle = "Waiting for output...") {
+    renderText({
+      jobs_tick()
+      ticket <- jm_latest(jobs, step_id)
+      if (is.null(ticket)) return(idle)
+      s   <- jm_status(jobs, ticket)
+      log <- if (nzchar(s$log)) s$log else idle
+      switch(s$status,
+        running   = paste0(log, "\n\n[running, ", s$elapsed_sec, "s]"),
+        done      = log,
+        cancelled = paste0(log, "\n\nCancelled after ", s$elapsed_sec, "s."),
+        error     = paste0(log, "\n\nFailed: ", s$reason),
+        log)
+    })
+  }
 
   observeEvent(input$workflow_select, {
     ps$workflow_selected <- input$workflow_select
@@ -2111,21 +2594,158 @@ server <- function(input,output,session){
   }, ignoreNULL = TRUE)
 
   # Shared chat state — single ellmer client + history for both UIs
-  initSharedChat(ps)
+  initSharedChat(ps, run_log = run_log)
 
-  chatModuleServer("ai_chat_mod",    ps, reactive(input$sidebarMenu))
-  floatingChatServer("ai_float_mod", ps)
+  # ── Agent tools ────────────────────────────────────────────────────────────
+  # The context the tools see. `policy` and `world` are functions, not values,
+  # so each tool call is judged against the level and the job state *now* —
+  # changing the autonomy level mid-conversation takes effect on the next call
+  # rather than at the next app restart.
+  plan_runner <- NULL                          # assigned below, after the context
+  agent_context <- agent_ctx(
+    step_ctx = step_ctx_obj,
+    registry = app_registry,
+    # isolate(): reached from inside the ellmer tool loop via a promise
+    # callback, so reading reactiveValues here must neither require a reactive
+    # consumer nor create a dependency.
+    policy   = function() autonomy_policy(
+      level  = shiny::isolate(ps$autonomy_level) %||% "L1",
+      budget = autonomy_budget(
+        max_concurrent_heavy = 2L,
+        # Session compute budget in minutes. 45 was far too small for real
+        # data: one ME CV at the default 10,000 MCMC iterations took 52 minutes
+        # on 1183 x 494, and the plan's next step was then refused. Tune with
+        # GS4PB_COMPUTE_BUDGET_MIN; the governor refuses, never kills.
+        max_total_minutes    = {
+          b <- suppressWarnings(as.numeric(Sys.getenv("GS4PB_COMPUTE_BUDGET_MIN", unset = "240")))
+          if (is.na(b) || b <= 0) 240 else b
+        },
+        # Set GS4PB_SESSION_DEADLINE (ISO 8601) when running under a scheduler,
+        # so the agent will not start a job the wallclock limit will kill.
+        deadline = {
+          d <- Sys.getenv("GS4PB_SESSION_DEADLINE", unset = "")
+          if (nzchar(d)) tryCatch(as.POSIXct(d, tz = "UTC"),
+                                  error = function(e) NULL) else NULL
+        },
+        user_id = Sys.getenv("SHINYPROXY_USERNAME", unset = NA_character_)
+      )
+    ),
+    world = function() list(
+      # TRUE only while the plan runner itself is dispatching a step of an
+      # approved plan (plan_runner.R); a run_step the model calls on its own
+      # during a plan is still judged as outside one.
+      plan_active   = !is.null(plan_runner) && pr_active(plan_runner),
+      running_heavy = length(jm_running(jobs)),
+      minutes_used  = shiny::isolate(ps$compute_minutes_used) %||% 0,
+      now           = Sys.time()
+    ),
+    request_navigate = function(tab)
+      ps$nav_request(list(tab = tab, at = Sys.time())),
+    request_prefill  = function(step_id, params)
+      ps$prefill_request(list(step_id = step_id, params = params, at = Sys.time())),
+    # L2: a confirm verdict becomes a card in the chat widgets (approvals.R).
+    propose = proposal_sink(ps),
+    # L3: a validated plan becomes a card; the runner executes it (plans.R).
+    plan_store   = plan_store_on(ps),
+    propose_plan = plan_sink(ps),
+    cancel_job   = function(ticket) jm_cancel(jobs, ticket),
+    run_log = run_log,
+    log = function(entry) {
+      ps$last_tool_decision <- entry
+      ps$last_updated       <- Sys.time()
+      # Every gate decision is part of the audit trail. PROPOSED is skipped
+      # here because the gate writes a richer "proposal" entry itself.
+      if (!identical(entry$code, "PROPOSED"))
+        rl_append(run_log, "tool_call", tool = entry$tool, class = entry$class,
+                  verdict = entry$verdict, code = entry$code, level = entry$level,
+                  step = entry$step)
+    }
+  )
+
+  # Compute-minute accounting for the governor's budget: wallclock of every
+  # settled background job. Re-derived from the job table on each tick rather
+  # than accumulated, so a cancelled or failed job is counted exactly once.
+  observe({
+    jobs_tick()
+    used <- 0
+    for (j in jm_list(jobs))
+      if (!identical(j$status, "running")) used <- used + j$elapsed_sec / 60
+    ps$compute_minutes_used <- used
+  })
+
+  # ── Plan runner (L3) ───────────────────────────────────────────────────────
+  # Created after the context (it reads policy/world/registry through it) and
+  # attached to it before the tools are registered, so cancel_plan can reach
+  # it. `plan_runner` is referenced by world() above through the server
+  # environment, which is why it is declared with `<-` here and not passed in.
+  plan_runner <- makePlanRunner(agent_context, plan_store_on(ps), emit = plan_emit(ps))
+  agent_context$runner <- plan_runner
+  jm_on_settle(jobs, function(job) pr_on_job_settled(plan_runner, job))
+  # A session that ends mid-plan: jobs already running keep going and write
+  # their results as they always did; the plan is marked so nothing new starts.
+  session$onSessionEnded(function() tryCatch(pr_abandon(plan_runner), error = function(e) NULL))
+
+  # isolate(): this runs in the server body, which is not a reactive consumer —
+  # reactiveValues permits a write there but not a read.
+  local({
+    client <- shiny::isolate(ps$chat_client)
+    if (!is.null(client))
+      tryCatch(register_gs4pb_tools(client, agent_context),
+               error = function(e)
+                 message("Agent tools not registered: ", conditionMessage(e)))
+  })
+
+  # The chat widgets take the agent context so their approval cards can
+  # execute through the same registry and governor the tools use.
+  chatModuleServer("ai_chat_mod",    ps, reactive(input$sidebarMenu), actx = agent_context)
+  floatingChatServer("ai_float_mod", ps, actx = agent_context)
+
+  # Apply a navigation intent. updateTabItems needs this server's session, which
+  # the chat module does not have — hence the queue.
+  observeEvent(ps$nav_request(), {
+    req(ps$nav_request())
+    updateTabItems(session, "sidebarMenu", ps$nav_request()$tab)
+  }, ignoreNULL = TRUE)
+
+  # Apply a prefill intent. The widget type follows from the registry's declared
+  # parameter type, and the target input id comes from the same spec — including
+  # the function-valued ids that swap to the *_lofo widgets under CV_LOFO.
+  observeEvent(ps$prefill_request(), {
+    r <- ps$prefill_request(); req(r)
+    step <- app_registry[[r$step_id]]
+    if (is.null(step)) return()
+    resolved <- resolve_step_params(step, step_ctx_obj, r$params)
+    for (nm in names(r$params)) {
+      spec <- step$params[[nm]]
+      if (is.null(spec)) next
+      iid <- param_input_id(spec, resolved)
+      if (is.null(iid)) next
+      v <- r$params[[nm]]
+      switch(spec$type,
+        integer = ,
+        number  = updateNumericInput(session, iid, value = v),
+        boolean = updateCheckboxInput(session, iid, value = isTRUE(v)),
+        enum    = updateSelectInput(session, iid, selected = v),
+        updateSelectInput(session, iid, selected = v)
+      )
+    }
+    showNotification(
+      paste0("Assistant filled in ", length(r$params), " parameter(s) for ",
+             step$title, "."),
+      type = "message", duration = 5, session = session)
+  }, ignoreNULL = TRUE)
 
   # Launch MCP server as background process
   mcp_proc <- tryCatch(
     callr::r_bg(
-      function(script, json_path) {
-        Sys.setenv(GS4PB_STATE_JSON = json_path)
+      function(script, json_path, mcp_dir) {
+        Sys.setenv(GS4PB_STATE_JSON = json_path, GS4PB_MCP_DIR = mcp_dir)
         source(script)
       },
       args = list(
         script    = file.path(getwd(), "mcp_server/start_mcp.R"),
-        json_path = ps_json_path
+        json_path = ps_json_path,
+        mcp_dir   = file.path(getwd(), "mcp_server")
       ),
       supervise = TRUE
     ),
@@ -2465,15 +3085,44 @@ server <- function(input,output,session){
   
  
   
-######## 
-  
+########
+
+  # ── Stats publishing helpers ───────────────────────────────────────────────
+  # The genotype QC stats for filter 1, filter 2 and imputation are written to a
+  # temp file *synchronously* inside the observer that the button triggers, so
+  # the file is complete by the time that observer returns and there is nothing
+  # to poll for.
+  #
+  # These used to be read by a `renderText({ invalidateLater(1000) ... })` body
+  # that also assigned the reactiveVal as a side effect. Render bodies are lazy —
+  # Shiny suspends them while their tab is hidden — so the assignment (and hence
+  # ps$filt1_stats / filt2_stats / impute_stats, and the corresponding pipeline
+  # stages) only happened if the user happened to be looking at that tab. That
+  # makes the pipeline state unusable to anything that did not drive the UI.
+  #
+  # publishStatsFile() moves the assignment into the eager observer; the output
+  # becomes a pure reader. Also drops three per-second timers per session.
+  publishStatsFile <- function(path, target) {
+    if (!is.null(path) && nzchar(path) && !identical(path, 'none') &&
+        file.exists(path)) {
+      target(paste(readLines(path, warn = FALSE), collapse = "\n"))
+    }
+  }
+
+  renderStatsText <- function(target) renderText({
+    msg <- target()
+    if (is.null(msg) || !nzchar(msg)) "Waiting for output..." else msg
+  })
+
   temp_file0b <- reactiveVal('none')
-  
-  
+
+
 # Start the process in a separate R process
   
-  observeEvent(input$FilterSites, withStepError("Filter 1 statistics", {
-
+  # The site filter itself is the GenoFilt1() reactive over the tab's widgets;
+  # pressing the button (or the registry's filter_sites executor) forces it and
+  # publishes the statistics. Callable from both, so a plan can run it.
+  filterSitesStats <- function() {
     showNotification("Computing filter 1 stats …",
                      id = "filt1_stats", duration = NULL,
                      type = "message", session = session)
@@ -2483,10 +3132,15 @@ server <- function(input,output,session){
       cat(getGenoQCStatsFilt1(Geno_DF(),GenoFilt1_DF(),siteMinCnt(),MAF()))
       sink()
     }
+    publishStatsFile(temp_file0b(), mssgGenoFilt1StatsOut)
     removeNotification("filt1_stats")
     showNotification("Filter 1 stats ready.", type = "message",
                      duration = 3, session = session)
+    invisible(!is.null(GenoFilt1_DF()))
+  }
 
+  observeEvent(input$FilterSites, withStepError("Filter 1 statistics", {
+    filterSitesStats()
   }))
   
 ### Test output 
@@ -2494,17 +3148,7 @@ server <- function(input,output,session){
 
   mssgGenoFilt1StatsOut <- reactiveVal(NULL)
   
-output$messageGenoFilt1 <- renderText({
-  
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file0b())){
-    lines <- readLines(temp_file0b(), warn = FALSE)
-    mssgGenoFilt1StatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
 
   
   
@@ -2532,8 +3176,7 @@ output$messageGenoFilt1 <- renderText({
   
 # Start the process in a separate R process
   
-  observeEvent(input$FilterTaxa,withStepError("Filter 2 statistics", {
-
+  filterTaxaStats <- function() {
     showNotification("Computing filter 2 stats …",
                      id = "filt2_stats", duration = NULL,
                      type = "message", session = session)
@@ -2543,10 +3186,15 @@ output$messageGenoFilt1 <- renderText({
       cat(getGenoQCStatsFilt2(GenoFilt1_DF(),GenoFilt2_DF(),minNotMissing()))
       sink()
     }
+    publishStatsFile(temp_file0c(), mssgGenoFilt2StatsOut)
     removeNotification("filt2_stats")
     showNotification("Filter 2 stats ready.", type = "message",
                      duration = 3, session = session)
+    invisible(!is.null(GenoFilt2_DF()))
+  }
 
+  observeEvent(input$FilterTaxa,withStepError("Filter 2 statistics", {
+    filterTaxaStats()
   }))
   
 ### Test output 
@@ -2554,17 +3202,7 @@ output$messageGenoFilt1 <- renderText({
   
   mssgGenoFilt2StatsOut <- reactiveVal(NULL)
   
-  output$messageGenoFilt2 <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file0c())){
-      lines <- readLines(temp_file0c(), warn = FALSE)
-      mssgGenoFilt2StatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-  })
+  output$messageGenoFilt2 <- renderStatsText(mssgGenoFilt2StatsOut)
   
   
  
@@ -2595,53 +3233,53 @@ output$messageGenoFilt1 <- renderText({
   })
   
   l<- reactive(input$l)
-  k <- reactive(input$kImpute)
+  # Named kImputeVal, not k: a later `k <- reactive(input$k)` (CV k-fold) in this
+  # same server scope would shadow it, silently feeding the fold count to LD-kNNi.
+  kImputeVal <- reactive(input$kImpute)
 
   nN <- reactive(input$nN)
   Dist <- reactive(input$Dist)
   impMethod <- reactive(input$imputeMet)
   
   
-  GenoImp <-  eventReactive(input$Impute,{
-    
+  # Imputation was an eventReactive on the Impute button, which nothing but the
+  # button could trigger. It is now a plain function storing into a reactiveVal
+  # of the same name, so GenoImp() reads unchanged downstream and the registry's
+  # impute executor can run the same code.
+  GenoImp <- reactiveVal(NULL)
+
+  imputeGenotypes <- function() {
     withProgress(message = 'Imputing Genotypic Scores', value = 0, {
-      
       print(impMethod())
-      if(impMethod()=='Numeric'){ 
-        
-        df<- getImputedData_Num(FiltGeno(),nN(),Dist())
-        
-      }else if(impMethod()=='LDKNNI'){ 
-        df <-  getImputedData_LDKNNI(FiltGeno(),l(),k())
-        
+      df <- NULL
+      if(impMethod()=='Numeric'){
+        df <- getImputedData_Num(FiltGeno(),nN(),Dist())
+      }else if(impMethod()=='LDKNNI'){
+        df <- getImputedData_LDKNNI(FiltGeno(),l(),kImputeVal())
       }
-      
       df
     })
-    
-  },ignoreNULL = TRUE)
-  
-  
+  }
+
+  observeEvent(input$Impute, withStepError("Imputing genotypes", {
+    GenoImp(imputeGenotypes())
+  }), ignoreNULL = TRUE)
+
+
   GenoImp_DF1 <- reactiveVal(NULL)
-  
+
   # GenoImp_DF1 <- eventReactive(input$Impute,{
   #   getGenoTas_to_DF(GenoImp())
   #})
   
   
-   observeEvent(input$Impute,withStepError("Reading imputed genotypes", {
-     GenoImp_DF1(getGenoTas_to_DF(GenoImp()))
-   }))
-  
-  ######## 
-  
-  temp_file0e <- reactiveVal('none')
-  
-  
-  # Start the process in a separate R process
-  
-  observeEvent(input$Impute, withStepError("Imputation statistics", {
+   temp_file0e <- reactiveVal('none')
 
+  # Everything that follows an imputation: the data frame the rest of the
+  # pipeline reads, and the statistics. Shared by the button and the executor.
+  publishImputation <- function() {
+    if (is.null(GenoImp())) return(invisible(FALSE))
+    GenoImp_DF1(getGenoTas_to_DF(GenoImp()))
     showNotification("Computing imputation stats …",
                      id = "imp_stats", duration = NULL,
                      type = "message", session = session)
@@ -2651,10 +3289,15 @@ output$messageGenoFilt1 <- renderText({
       cat(getGenoImp1Stats(Geno_DF(),GenoImp_DF1()))
       sink()
     }
+    publishStatsFile(temp_file0e(), mssgImpGeno1StatsOut)
     removeNotification("imp_stats")
     showNotification("Imputation stats ready.", type = "message",
                      duration = 3, session = session)
+    invisible(TRUE)
+  }
 
+  observeEvent(input$Impute, withStepError("Imputation statistics", {
+    publishImputation()
   }))
   
   ### Test output 
@@ -2662,17 +3305,7 @@ output$messageGenoFilt1 <- renderText({
   
   mssgImpGeno1StatsOut <- reactiveVal(NULL) 
   
-  output$messageImpGeno1 <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file0e())){
-      lines <- readLines(temp_file0e(), warn = FALSE)
-      mssgImpGeno1StatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-  })
+  output$messageImpGeno1 <- renderStatsText(mssgImpGeno1StatsOut)
   
   
   
@@ -3986,93 +4619,122 @@ output$messageGenoFilt1 <- renderText({
 
   mergedData <-  reactiveVal(NULL)
   
-  observeEvent(input$MergeGP,{ 
-       
+  # The SE merge itself, callable from the Merge button and from the registry's
+  # se_merge executor. Returns list(ok, reason). The sibling MergeGP observers
+  # further down only set tab messages and the ST/MT readiness flags; the
+  # executor calls flagSEData() for that part.
+  mergeSEData <- function() {
     print("mergeIn")
-    if(!is.null(dim(GenoPre()))){
-     t_Geno <- reactive(GenoPre())
-    }else{t_Geno <-reactive(NULL)}
-
-    
-     withProgress(message = 'Merging Pheno and Geno Data', value = 0,{
-
-       if(!is.null(t_Geno()) & !is.null(PhenoSE())){
-           
-        mergeOut <-  tryCatch({
-    		    withCallingHandlers({
-      			  getMergedData(t_Geno(),PhenoSE(),TargetIDs())
-      			 }, warning = function(w){
-        			# This function will execute if a warning is issued
-        			# Capture the warning message
-        			warningMessage <- conditionMessage(w)
-        			print(paste("Warning captured:", warningMessage))
-
-        			# Invoke the default warning handler (optional)
-        			invokeRestart("muffleWarning")
-      		   }, error=function(e) {
-               print(paste("Error encountered:", e$message))
-            })
-          })
-        } else if(is.null(t_Geno()) | is.null(PhenoSE())){
-         return(NULL)
-        } 
-         
-         mergedData(mergeOut)
+    t_Geno <- if (!is.null(dim(GenoPre()))) GenoPre() else NULL
+    if (is.null(t_Geno) || is.null(PhenoSE()))
+      return(list(ok = FALSE, reason = "Genotypes or SE phenotypes are not loaded."))
+    err <- NULL
+    mergeOut <- withProgress(message = 'Merging Pheno and Geno Data', value = 0, {
+      tryCatch({
+        withCallingHandlers({
+          getMergedData(t_Geno, PhenoSE(), TargetIDs())
+        }, warning = function(w) {
+          print(paste("Warning captured:", conditionMessage(w)))
+          invokeRestart("muffleWarning")
+        })
+      }, error = function(e) {
+        print(paste("Error encountered:", e$message))
+        err <<- conditionMessage(e)
+        NULL
+      })
     })
-  })
+    mergedData(mergeOut)
+    list(ok = is.null(err) && !is.null(mergeOut),
+         reason = if (!is.null(err)) err else if (is.null(mergeOut)) "The merge returned nothing." else NULL)
+  }
+
+  observeEvent(input$MergeGP, { mergeSEData() })
+
+  # What the other MergeGP observers do after a merge: the ST / MT readiness
+  # flags and their tab messages, and the training-set size widgets. Called by
+  # the se_merge executor; the button path still runs the observers themselves.
+  flagSEData <- function() {
+    n <- nSelTraits()
+    if (isPhenoME() || is.null(n) || n == 0) {
+      checkSTData(FALSE); checkMTData(FALSE)
+      return(invisible(FALSE))
+    }
+    checkSTData(TRUE)
+    Mssg1CVR(NULL); Mssg1GP(NULL); Mssg1MergeOK("")
+    if (n == 1) {
+      Mssg1CVROK("Data OK for single trait CV")
+      Mssg1GPOK("Data OK for single trait GP")
+      Mssg2CVR("Warning! Select more than one trait for cross validation of multi-trait models.\n")
+      Mssg2GP("Warning! Select more than one trait for genomic prediction of multi-trait GP models.\n")
+      Mssg2CVROK(NULL); Mssg2GPOK(NULL)
+      checkMTData(FALSE)
+    } else {
+      Mssg1CVROK("Data OK for cross validation of single trait GP models for multiple traits.\n")
+      Mssg1GPOK("Data OK for single trait genomic prediction of multiple traits.\n")
+      Mssg2CVR(NULL); Mssg2GP(NULL)
+      Mssg2CVROK("Data OK for Multi-trait CV")
+      Mssg2GPOK("Data OK for Multi-trait GP")
+      checkMTData(TRUE)
+    }
+    pd <- tryCatch(processedData(), error = function(e) NULL)
+    if (!is.null(pd) && length(pd) && !is.null(nrow(pd[[1]]))) {
+      updateNumericInput(inputId = "noCandidates", value = nrow(pd[[1]]), min = 2, max = nrow(pd[[1]]))
+      updateNumericInput(inputId = "noToSelect",   value = 100,           min = 2, max = nrow(pd[[1]]))
+    }
+    invisible(TRUE)
+  }
       
 #####   
   checkPhDataME <- reactiveVal(NULL)
 
   temp_file003a <- reactiveVal('none')
   
-  observeEvent(input$MergeGPME,{
-        
-       # browser()
-        print("mergeIn")
-		print(paste("MEData",isPhenoME(),sep="-"))
-        if(!is.null(dim(GenoPre()))){
-          t_Geno <- reactive(GenoPre())
-        }else{t_Geno <-reactive(NULL)}
-        
-		if(!is.null(TraitME())){
-         withProgress(message = 'Merging Pheno and Geno Data', value = 0,{
-             
-          errorMessages3 <- NULL 
-			 
-          if(isPhenoME()){
-             mergeOutME <- tryCatch({
-              withCallingHandlers({
-                getMergedDataME(phenoMEData(),t_Geno(),TargetIDs())
-              }, warning = function(w){
-                # This function will execute if a warning is issued
-                # Capture the warning message
-                warningMessage <- conditionMessage(w)
-                print(paste("Warning captured:", warningMessage))
-                invokeRestart("muffleWarning")
-              })
-			  }, error=function(e) {
-			    errorMessage <- conditionMessage(e)
-                print(paste("Error encountered:", e$message))
-				if(errorMessage!=" "){
-					 errorMessages3 <<- errorMessage
-				}
-				
-              })
-            }
-		  })
-            
-          mergedData(mergeOutME)
-		  sink(temp_file003a())
-	      cat(dim(mergeOutME))
-		  if(length(mergeOutME)==1){
-			cat(mergeOutME)
-		  }
-		  sink()
-		}else if(is.null(TraitME())){ 
-          checkPhDataME("Select trait and merge data")
-        }
-  })
+  # The ME merge itself, callable from the Merge button and from the action
+  # registry (so a plan can run it). Returns list(ok, reason). The sibling
+  # observers on MergeGPME below only update tab messages and checkMEData();
+  # the registry executor does that part itself.
+  mergeMEData <- function() {
+    print("mergeIn")
+    print(paste("MEData", isPhenoME(), sep = "-"))
+    if (is.null(TraitME())) {
+      checkPhDataME("Select trait and merge data")
+      return(list(ok = FALSE, reason = "No ME trait is selected."))
+    }
+    t_Geno <- if (!is.null(dim(GenoPre()))) GenoPre() else NULL
+    errorMessages3 <- NULL
+    mergeOutME     <- NULL
+    withProgress(message = 'Merging Pheno and Geno Data', value = 0, {
+      if (isPhenoME()) {
+        mergeOutME <- tryCatch({
+          withCallingHandlers({
+            getMergedDataME(phenoMEData(), t_Geno, TargetIDs())
+          }, warning = function(w) {
+            print(paste("Warning captured:", conditionMessage(w)))
+            invokeRestart("muffleWarning")
+          })
+        }, error = function(e) {
+          errorMessage <- conditionMessage(e)
+          print(paste("Error encountered:", e$message))
+          if (errorMessage != " ") errorMessages3 <<- errorMessage
+          NULL
+        })
+      }
+    })
+    mergedData(mergeOutME)
+    sink(temp_file003a())
+    cat(dim(mergeOutME))
+    if (length(mergeOutME) == 1) cat(mergeOutME)
+    sink()
+    # getMergedDataME() returns a one-element character on a data problem.
+    bad <- !is.null(errorMessages3) || is.null(mergeOutME) ||
+           (length(mergeOutME) == 1 && is.character(mergeOutME))
+    list(ok = !bad,
+         reason = if (!is.null(errorMessages3)) errorMessages3
+                  else if (length(mergeOutME) == 1 && is.character(mergeOutME)) as.character(mergeOutME)
+                  else if (is.null(mergeOutME)) "No ME phenotype data to merge." else NULL)
+  }
+
+  observeEvent(input$MergeGPME, { mergeMEData() })
   
   output$MssgTrait <- renderText({
     checkPhDataME()
@@ -4275,6 +4937,7 @@ observeEvent(input$trait,{
       cat("\n")
     }
     sink()
+    publishStatsFile(temp_file3e(), mssgMergedPhenoStatsOut)
   }
 })
 
@@ -4283,17 +4946,7 @@ observeEvent(input$trait,{
 
 mssgMergedPhenoStatsOut <- reactiveVal(NULL)
 
-output$messageMergeTrtSE <- renderText({
-  
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file3e())){
-    lines <- readLines(temp_file3e(), warn = FALSE)
-    mssgMergedPhenoStatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageMergeTrtSE <- renderStatsText(mssgMergedPhenoStatsOut)
 
 ####
 
@@ -4325,23 +4978,14 @@ observeEvent(input$traitME,{
       }
     }
     sink()
+    publishStatsFile(temp_file3g(), mssgMergedPhenoStatsOut)
   }
 })
 
 ### Test output 
 # Periodically read the file and update the UI
 
-output$messageMergeTrtME <- renderText({
-  
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file3g())){
-    lines <- readLines(temp_file3g(), warn = FALSE)
-    mssgMergedPhenoStatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageMergeTrtME <- renderStatsText(mssgMergedPhenoStatsOut)
 
 
 #################################################################
@@ -4600,7 +5244,8 @@ observe({
     }
 
     sink()
-    
+    publishStatsFile(temp_file3f(), mssgMergedGenoStatsOut)
+
   }
 
 })
@@ -4613,17 +5258,7 @@ observe({
 
 mssgMergedGenoStatsOut <- reactiveVal(NULL)
 
-output$messageMergedGeno <- renderText({
-
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file3f())){
-    lines <- readLines(temp_file3f(), warn = FALSE)
-    mssgMergedGenoStatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageMergedGeno <- renderStatsText(mssgMergedGenoStatsOut)
 
 
 
@@ -4658,22 +5293,14 @@ observe({
     }else if(mergeStatus()==FALSE){
       cat(paste("Data merge failed.Examine the input files for id match. \n"))
     }
-  
+
     sink()
+    publishStatsFile(temp_file3h(), mssgMergedGenoStatsOut)
   }
 })
 
 
-output$messageMergedGenoME <- renderText({
-  invalidateLater(1000, session) # Update every second
-  if(file.exists(temp_file3h())){
-    lines <- readLines(temp_file3h(), warn = FALSE)
-    mssgMergedGenoStatsOut(paste(lines, collapse = "\n"))
-    return(paste(lines, collapse = "\n"))
-  }else {
-    return("Waiting for output...")
-  }
-})
+output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
 
 
 #########
@@ -5160,15 +5787,17 @@ output$messageMergedGenoME <- renderText({
    processComplete5a <- reactiveVal(FALSE)
    cvrOutputListST <- reactiveVal(NULL)
    
-   # Start the background process and return rProcess
-   
-   rProcess5a <- eventReactive(input$CrossValidationST,{
-     
-     # Path for the temporary file
+   # Launch SE:ST cross-validation through the action registry (validation +
+   # preconditions + job manager). Replaces the eventReactive/poller pair,
+   # which only ran while its status text was visible.
+   observeEvent(input$CrossValidationST, {
+     res <- run_step("se_cv", step_ctx_obj, source = "ui", registry = app_registry)
+     if (!isTRUE(res$ok)) reportStepRefusal("se_cv", temp_file5a(), result = res)
+   })
+
+   launchSECV <- function(params) {
      temp_file5a(tempfile())
-    
-     if(checkSTData()==TRUE){
-       # Start the process in a separate R process
+     processComplete5a(FALSE)
        callr::r_bg(function(getemCVR, predictionData, Trait, nTraits, k, nIter,nSelTraits,temp_file5a_path){
          library(bWGR)
          library(rrBLUP)
@@ -5207,57 +5836,17 @@ output$messageMergedGenoME <- renderText({
          predictionData = predictionData(),
          Trait = unlist(Trait()),
          nTraits = nTraits(),
-         k = k(),
-         nIter = nIter(),
+         k = params$k,
+         nIter = params$nIter,
          nSelTraits=nSelTraits(),
          temp_file5a_path = temp_file5a()
        ), stdout = temp_file5a(), stderr = temp_file5a())
-       
-     }else if(checkSTData()==FALSE){
-       
-       sink(temp_file5a())
-       cat("Current data is not suitable for single trait in single environment CV.\n")
-       sink()
-       
-     }
-     
-   })
-   
+   }
+
    STCVMssg <- reactiveVal(NULL)
-   
-   # Reactive expression to check process status and read temp file
-   processStatus5a <- reactive({
-     invalidateLater(1000, session) # Update every second
-     
-     if (!is.null(rProcess5a()) && rProcess5a()$is_alive()) {
-       if (file.exists(temp_file5a())) {
-         lines <- readLines(temp_file5a(), warn = FALSE)
-         return(paste(lines, collapse = "\n"))
-       } else {
-         return("Waiting for output...")
-       }
-     } else if (!is.null(rProcess5a()) && !rProcess5a()$is_alive()) {
-       if (file.exists(temp_file5a())) {
-         lines <- readLines(temp_file5a(), warn = FALSE)
-         txt <- paste(lines, collapse = "\n")
-         
-         processComplete5a(TRUE)
-         cvrOutputListST(rProcess5a()$get_result()) /
-           STCVMssg(paste(txt, "Cross Validation Completed", sep = "\n"))  
-           return(paste(txt, "Cross Validation Completed", sep = "\n"))
-         
-       }else {
-         return("Waiting for output...")
-       }
-     }else {
-       return("Error")
-     }
-   })
-   
-   # Update the UI with process status
-   output$messageST5 <- renderText({
-     processStatus5a()
-   })
+
+   # Pure reader: the job runs whether or not this output is visible.
+   output$messageST5 <- renderJobStatus("se_cv")
    
    
 ######
@@ -5275,14 +5864,14 @@ output$messageMergedGenoME <- renderText({
   processComplete5b <- reactiveVal(FALSE)
   cvrOutputListMT <- reactiveVal(NULL)
   
-  # Start the background process and return rProcess
-  rProcess5b <- eventReactive(input$CrossValidationMT, {
-    #browser()
-    # Path for the temporary file
+  observeEvent(input$CrossValidationMT, {
+    res <- run_step("mt_cv", step_ctx_obj, source = "ui", registry = app_registry)
+    if (!isTRUE(res$ok)) reportStepRefusal("mt_cv", temp_file5b(), result = res)
+  })
+
+  launchMTCV <- function(params) {
     temp_file5b(tempfile())
-  
-    if(checkMTData()==TRUE){
-    # Start the process in a separate R process
+    processComplete5b(FALSE)
     callr::r_bg(function(getMTCVR, predictionData, Trait, nTraits, k, nIter, mtCVMet, b_Iter, b_Burnin, b_Thin, b_R2, b_Digits, A_ext, temp_file5b_path){
       library(BGLR)
       library(rrBLUP)
@@ -5299,61 +5888,21 @@ output$messageMergedGenoME <- renderText({
       predictionData = predictionData(),
       Trait = unlist(Trait()),
       nTraits = nSelTraits(),
-      k = kMT(),
-      nIter = nIterMT(),
-      mtCVMet = mtCVMet(),
-      b_Iter   = b_Iter_MTCV(),
-      b_Burnin = b_Burnin_MTCV(),
-      b_Thin   = b_Thin_MTCV(),
-      b_R2     = b_R2_MTCV(),
-      b_Digits = b_Digits_MTCV(),
-      A_ext    = if (input$mtCVKinSource == "gmat") mt_kin_matrix() else NULL,
+      k = params$k,
+      nIter = params$nIter,
+      mtCVMet = params$mtCVMet,
+      b_Iter   = params$b_iter,
+      b_Burnin = params$b_burnin,
+      b_Thin   = params$b_thin,
+      b_R2     = params$b_R2,
+      b_Digits = params$b_digits,
+      A_ext    = if (identical(params$kinSource, "gmat")) mt_kin_matrix() else NULL,
       temp_file5b_path = temp_file5b()
     ), stdout = temp_file5b(), stderr = temp_file5b())
-    
-      #result <- getMTCVR(predictionData(),Trait(), nSelTraits(), kMT(), nIterMT(),mtCVMet())
-    }else if(checkMTData()==FALSE){
-      
-      sink(temp_file5b())
-      cat("Current data is not suitable for multi-trait CV.\n")
-      sink()
-      
-    }
-    
- })
-  
+  }
+
   MTCVMssg <- reactiveVal(NULL)
-  # Reactive expression to check process status and read temp file
-  processStatus5b <- reactive({
-    invalidateLater(1000, session) # Update every second
-    
-    if (!is.null(rProcess5b()) && rProcess5b()$is_alive()) {
-      if (file.exists(temp_file5b())) {
-        lines <- readLines(temp_file5b(), warn = FALSE)
-        return(paste(lines, collapse = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else if (!is.null(rProcess5b()) && !rProcess5b()$is_alive()) {
-      if (file.exists(temp_file5b())) {
-        lines <- readLines(temp_file5b(), warn = FALSE)
-        txt <- paste(lines, collapse = "\n")
-        processComplete5b(TRUE)
-        cvrOutputListMT(rProcess5b()$get_result()) /
-        MTCVMssg(paste(txt, "Cross Validation Completed", sep = "\n"))
-        return(paste(txt, "Cross Validation Completed", sep = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else {
-      return("Error")
-    }
-  })
-  
-  # Update the UI with process status
-  output$messageMT5 <- renderText({
-    processStatus5b()
-  })
+  output$messageMT5 <- renderJobStatus("mt_cv")
 
 ###
   
@@ -5602,112 +6151,25 @@ output$messageMergedGenoME <- renderText({
 
 
 
-# Start the background process and return rProcess
- 
- rProcess6 <- eventReactive(input$CrossValidationME,{
+# Launch ME cross-validation.
+#
+# This was `rProcess6 <- eventReactive(input$CrossValidationME, ...)`, evaluated
+# only when processStatus6() was pulled by a renderText bound to the MECV tab —
+# so the job did not actually start unless the user was looking at that tab. It
+# is now an eager observer that dispatches through the action registry, which
+# also validates the parameters and checks the preconditions before a 12-minute
+# job is spawned.
+ observeEvent(input$CrossValidationME, {
+   res <- run_step("me_cv", step_ctx_obj, source = "ui", registry = app_registry)
+   if (!isTRUE(res$ok)) reportStepRefusal("me_cv", temp_file6(), result = res)
+ })
 
-    # Path for the temporary file
-    temp_file6(tempfile())
-
-    if(checkMEData()==TRUE){
-     # Start the process in a separate R process ## fitMEModels_LOF_CV,fitMEModels_CV
-     callr::r_bg(function(getME_CV,DT_1_Filt_List,genoDat_List,traits,KG,KE,CVMet,factVar,k,niter,KMethod,FitEnvModels,Reaction,dimension_KE,bandwidth,quantil,fixedME,envVar,IDColsME,IDColME,LocME,YrME,b_Iter,b_Burnin,b_Thin,b_Tol,b_r2,b_digits,temp_file6_path,FN) {
-      Sys.setenv(RENV_ACTIVATE_PROJECT = "FALSE")  # prevent renv OOM in PSOCK cluster workers
-      library(BGLR)
-      library(BGGE)
-      library(EnvRtype)
-      library(foreach)
-     
-      source(FN)
-      sink(temp_file6_path)
-      result <- getME_CV(DT_1_Filt_List,genoDat_List,traits,KG,KE,CVMet,factVar,k,niter,KMethod,FitEnvModels,Reaction,dimension_KE,bandwidth,quantil,fixedME,envVar,IDColsME,IDColME,LocME,YrME,b_Iter,b_Burnin,b_Thin,b_Tol,b_r2,b_digits)
-      sink()
-      result
-    }, args = list(
-      getME_CV = getME_CV,
-      DT_1_Filt_List = DT_Filt_List(),
-      genoDat_List = genoDat_List(),
-      traits = TraitME(),
-      KG = GenK_CV(),
-      KE= EnvK(), 
-      CVMet= CVMet(),
-      factVar= factVar_MECV_Mod(),
-      k= kCV(),
-      niter=nIterCV(),
-      KMethod= KGMethod_MECV(),
-      FitEnvModels= fitEnvCovs_MECV(),
-	  Reaction = reaction_MECV(),
-	  dimension_KE = dim_KE_MECV(),
-	  bandwidth = bandWdth_MECV(),
-	  quantil = prQntile_MECV(),
-      fixedME= fix_MECV_Mod(),
-      envVar= varEnv_MECV_Mod(),
-      IDColsME= IDColsModME(),
-      IDColME= if(!is.null(stdVarPhData())) stdVarPhData()[[4]] else IDColME(),
-      LocME= LocationMECV(),
-      YrME= YearMECV(), 
-	  b_Iter= b_Iter_MECV(), 
-      b_Burnin=b_Burnin_MECV(),
-      b_Thin = b_Thin_MECV(),
-      b_Tol= b_Tol_MECV(),
-      b_r2= b_R2_MECV(),
-      b_digits= b_Digits_MECV(), 
-      temp_file6_path = temp_file6(),
-      FN=FN
-    ), stdout = temp_file6(), stderr = temp_file6())
-      
-       #result <- getME_CV(DT_Filt_List(),genoDat_List(),TraitME(),NULL,NULL,CVMet(),factVar_MECV(),kCV(),nIterCV(),"GK",fitEnvCovs_MECV(),reaction_MECV(),dim_KE_MECV(),bandWdth_MECV(),prQntile_MECV(),fix_MECV_Mod(),varEnv_MECV_Mod(),IDColsME(),IDColME(),LocationMECV(),YearMECV(),b_Iter_MECV(),b_Burnin_MECV(),b_Thin_MECV(),b_Tol_MECV(),b_R2_MECV(),b_Digits_MECV())
-       
-    }else if(checkMEData()==FALSE){ 
-      
-       sink(temp_file6())
-       cat("Current data is not suitable for multi-environmental CV")
-       sink()
-      
-    }
-  })
-
- 
- 
- 
  MECVMssg <- reactiveVal(NULL)
   
 # Reactive expression to check process status and read temp file
 
-  processStatus6 <- reactive({
-    invalidateLater(1000, session) # Update every second
-    
-    if (!is.null(rProcess6()) && rProcess6()$is_alive()){
-      if (file.exists(temp_file6())) {
-        lines <- readLines(temp_file6(), warn = FALSE)
-        return(paste(lines, collapse = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    }else if (!is.null(rProcess6()) && !rProcess6()$is_alive()) {
-      if (file.exists(temp_file6())) {
-        lines <- readLines(temp_file6(), warn = FALSE)
-        txt <- paste(lines, collapse = "\n")
-        if (!processComplete6()) {
-          processComplete6(TRUE)
-          MECV_Out(rProcess6()$get_result())
-          MECVMssg(paste(txt, "Cross Validation Completed", sep = "\n"))
-        }
-        return(paste(txt, "Cross Validation Completed", sep = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else {
-      return("Error")
-    }
-  })
-  
-  # Update the UI with process status
-  output$messageME6 <- renderText({
-    processStatus6()
-  })
-  
-  
+  # Pure reader: the job runs whether or not this output is visible.
+  output$messageME6 <- renderJobStatus("me_cv")
 
   MECV_Out_List_Init <- reactive({ 
     a <- list() 
@@ -5951,15 +6413,14 @@ output$emCVRME <- renderTable({
   processComplete7a <- reactiveVal(FALSE)
   gpOutputListST <- reactiveVal(NULL)
   
-  # Start the background process and return rProcess
-  
-  rProcess7a <- eventReactive(input$RunPredictionsST,{
-    
-    # Path for the temporary file
-    temp_file7a(tempfile())
+  observeEvent(input$RunPredictionsST, {
+    res <- run_step("se_gebv", step_ctx_obj, source = "ui", registry = app_registry)
+    if (!isTRUE(res$ok)) reportStepRefusal("se_gebv", temp_file7a(), result = res)
+  })
 
-    if(checkSTData()==TRUE){
-      # Start the process in a separate R process
+  launchSEGP <- function(params) {
+    temp_file7a(tempfile())
+    processComplete7a(FALSE)
       callr::r_bg(function(getRankedPredictedValues, predictionData, nTraits, Trait, GPModelST,Fixed,fixedData_List,optTS,temp_file7a_path,nSelTraits,cleanREPV2){
         library(bWGR)
         library(rrBLUP)
@@ -6012,7 +6473,7 @@ output$emCVRME <- renderTable({
         predictionData = predictionData(),
         nTraits = nTraits(),
         Trait = unlist(Trait()),
-        GPModelST=GPModelST(),
+        GPModelST=params$GPModelST,
         Fixed=Fixed(),
         fixedData_List=fixedData_List(),
         optTS=optTS(),
@@ -6020,52 +6481,12 @@ output$emCVRME <- renderTable({
         nSelTraits=nSelTraits(),
         cleanREPV2=cleanREPV2
       ), stdout = temp_file7a(), stderr = temp_file7a())
-      
-    }else if(checkSTData()==FALSE){
-      
-      sink(temp_file7a())
-      cat("Current data is not suitable for single trait in single environment GP.\n")
-      sink()
-      
-    }
-    
-  })
-  
-####  
-  
+  }
+
+####
+
   STGPMssg <- reactiveVal(NULL)
-  
-  # Reactive expression to check process status and read temp file
-  processStatus7a <- reactive({
-    invalidateLater(1000, session) # Update every second
-    
-    if (!is.null(rProcess7a()) && rProcess7a()$is_alive()) {
-      if (file.exists(temp_file7a())) {
-        lines <- readLines(temp_file7a(), warn = FALSE)
-        return(paste(lines, collapse = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else if (!is.null(rProcess7a()) && !rProcess7a()$is_alive()) {
-      if (file.exists(temp_file7a())) {
-        lines <- readLines(temp_file7a(), warn = FALSE)
-        txt <- paste(lines, collapse = "\n")
-        processComplete7a(TRUE)
-        gpOutputListST(rProcess7a()$get_result()) 
-        STGPMssg(paste(txt, "Computations Completed", sep = "\n"))
-          return(paste(txt, "Computations Completed", sep = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else {
-      return("Error")
-    }
-  })
-  
-  # Update the UI with process status
-  output$messageSTGPRun <- renderText({
-    processStatus7a()
-  })
+  output$messageSTGPRun <- renderJobStatus("se_gebv")
   
   
  #########################################################################
@@ -6092,17 +6513,14 @@ output$emCVRME <- renderTable({
   processComplete7b <- reactiveVal(FALSE)
   gpOutputListMT <- reactiveVal(NULL)
   
-  # Start the background process and return rProcess
-  
-  rProcess7b <- eventReactive(input$RunPredictionsMT,{
-    
-    # browser()
-    # Path for the temporary file
+  observeEvent(input$RunPredictionsMT, {
+    res <- run_step("mt_gebv", step_ctx_obj, source = "ui", registry = app_registry)
+    if (!isTRUE(res$ok)) reportStepRefusal("mt_gebv", temp_file7b(), result = res)
+  })
+
+  launchMTGP <- function(params) {
     temp_file7b(tempfile())
-    
-    if(checkMTData()==TRUE){
-      
-      # Start the process in a separate R process
+    processComplete7b(FALSE)
       callr::r_bg(function(getRankedPredictedValuesMT, predictionData, nTraits, Trait, GPModelMT, optTS, temp_file7b_path, nSelTraits, cleanREPV2, b_Iter, b_Burnin, b_Thin, b_R2, b_Digits, A_ext){
 
         library(BGLR)
@@ -6127,62 +6545,23 @@ output$emCVRME <- renderTable({
         predictionData = predictionData(),
         nTraits = nTraits(),
         Trait = unlist(Trait()),
-        GPModelMT = GPModelMT(),
+        GPModelMT = params$GPModelMT,
         optTS = optTS(),
         temp_file7b_path = temp_file7b(),
         nSelTraits = nSelTraits(),
         cleanREPV2 = cleanREPV2,
-        b_Iter   = b_Iter_MTGP(),
-        b_Burnin = b_Burnin_MTGP(),
-        b_Thin   = b_Thin_MTGP(),
-        b_R2     = b_R2_MTGP(),
-        b_Digits = b_Digits_MTGP(),
-        A_ext    = if (input$mtGPKinSource == "gmat") mt_kin_matrix() else NULL
+        b_Iter   = params$b_iter,
+        b_Burnin = params$b_burnin,
+        b_Thin   = params$b_thin,
+        b_R2     = params$b_R2,
+        b_Digits = params$b_digits,
+        A_ext    = if (identical(params$kinSource, "gmat")) mt_kin_matrix() else NULL
       ), stdout = temp_file7b(), stderr = temp_file7b())
-      
-    }else if(checkSTData()==FALSE){
-      
-      sink(temp_file7b())
-      cat("Current data is not suitable for multi-trait genomic prediction.\n")
-      sink()
-      
-    }
-    
-  })
-  
-  
+  }
+
+
   MTGPMssg <- reactiveVal(NULL)
-  # Reactive expression to check process status and read temp file
-  processStatus7b <- reactive({
-    invalidateLater(1000, session) # Update every second
-    
-    if (!is.null(rProcess7b()) && rProcess7b()$is_alive()) {
-      if (file.exists(temp_file7b())) {
-        lines <- readLines(temp_file7b(), warn = FALSE)
-        return(paste(lines, collapse = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else if (!is.null(rProcess7b()) && !rProcess7b()$is_alive()) {
-      if (file.exists(temp_file7b())) {
-        lines <- readLines(temp_file7b(), warn = FALSE)
-        txt <- paste(lines, collapse = "\n")
-        processComplete7b(TRUE)
-        gpOutputListMT(rProcess7b()$get_result()) 
-        MTGPMssg(paste(txt, "Computations completed", sep = "\n"))
-        return(paste(txt, "Computations completed", sep = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else {
-      return("Error")
-    }
-  })
-  
-  # Update the UI with process status
-  output$messageMTGPRun <- renderText({
-    processStatus7b()
-  })
+  output$messageMTGPRun <- renderJobStatus("mt_gebv")
   
 
 ###### GPModel ME #YearME,LocationME,fixedME
@@ -6394,122 +6773,18 @@ output$emCVRME <- renderTable({
   
   # Start the background process and return rProcess
   
-  rProcess7c <- eventReactive(input$RunPredictionsME,{
-    
-    #browser()
-    
-  
- 
-    # Path for the temporary file
-    temp_file7c(tempfile())
-    
-    if(checkMEData()==TRUE){
-      
-      # Start the process in a separate R process
-      callr::r_bg(function(fitMEModels_LOFO_Pred,get_kinship_kernels,fit_kernel_models,DT_Filt_List,genoDat_List,TraitME,KG,EnvK,factrVar, maskFactrLev,maskProp,nSampleReps,fixME,KGMethod,fitEnvCovs,reaction,varEnv,IDColsME,IDColME,LocationME,YearME,dimension_KE,bandwidth,quantil,b_Iter,b_Burnin,b_Thin,b_Tol,b_r2,b_Digits,FN,temp_file7c_path){
-        Sys.setenv(RENV_ACTIVATE_PROJECT = "FALSE")  # prevent renv OOM in PSOCK cluster workers
-        library(BGGE)
-        library(EnvRtype)
-        library(NAM)
-        library(sommer)
-        source(FN)
-        sink(temp_file7c_path)
-        
-        cat(paste("Running computations for multi-environment genomic prediction of ",paste(unlist(TraitME),collapse=", "),"\n",sep=""))    
-  
-        outputDFList <- fitMEModels_LOFO_Pred(DT_Filt_List,genoDat_List,TraitME,KG=KG,KE=EnvK,factrVar, maskFactrLev,maskProp,nSampleReps,fixedME=fixME,envVar=varEnv,IDColsME,IDColME,LocME=LocationME,YrME=YearME,KMethod= KGMethod,FitEnvModels = fitEnvCovs,Reaction= reaction,dimension_KE,bandwidth,quantil,b_iter=b_Iter,b_burnin=b_Burnin,b_thin=b_Thin,b_tol=b_Tol,b_R2=b_r2,b_digits=b_Digits)
-         
-        cat("\n")
-        return(outputDFList)
-        sink()
-	 
-        
-      }, args = list(
-        fitMEModels_LOFO_Pred = fitMEModels_LOFO_Pred,
-        get_kinship_kernels=get_kinship_kernels,
-        fit_kernel_models=fit_kernel_models,
-        DT_Filt_List = DT_Filt_List(),
-        genoDat_List = genoDat_List(),
-        TraitME = unlist(TraitME()),
-        KG=GenK_GP(),
-        EnvK=EnvK(),
-		factrVar = mskFactorVar_Mod(),
-		maskFactrLev = mskFactorLevelME(),
-		maskProp= mskFactorProp(),
-		nSampleReps= mskNsampleReps(),
-        KGMethod=KGMethod_MEGP(),
-	    fitEnvCovs= fitEnvCovs_MEGP(),
-		reaction= reaction_MEGP(),
-        fixME = fixMEGP_Mod(), 
-        varEnv= varEnv_MEGP_Mod(),
-        IDColsME= IDColsModME(),
-		IDColME = if(!is.null(stdVarPhData())) stdVarPhData()[[4]] else IDColME(),
-        LocationME= LocationMEGP(),
-        YearME= YearMEGP(),
-		dimension_KE = dim_KE_MEGP(),
-	    bandwidth = bandWdth_MEGP(),
-	    quantil = prQntile_MEGP(),
-		b_Iter= b_Iter_MEGP(), 
-        b_Burnin= b_Burnin_MEGP(),
-        b_Thin = b_Thin_MEGP(),
-        b_Tol= b_Tol_MEGP(),
-        b_r2 = b_R2_MEGP(),
-        b_Digits=b_Digits_MEGP(),
-		FN=FN,
-        temp_file7c_path = temp_file7c()
-        ), stdout = temp_file7c(), stderr = temp_file7c())
-      
-      # mskFactorLevelME(),
-      # maskProp= mskFactorProp(),
-      # nSampleReps= mskNsampleReps(),
-      
-     # outputDFList <- fitMEModels_LOFO_Pred(DT_Filt_List(),genoDat_List(),TraitME(),KG=GenK(),KE=EnvK(),factVar(), mskFactorLevelME(), mskFactorProp(),mskNsampleReps(),fixedME=fixME(),envVar=varEnv(),IDColsME(),IDColME(),LocME=LocationME(),YrME=YearME(),KMethod= KGMethod(),FitEnvModels = fitEnvCovs(),Reaction= reaction(),dim_KE(),bandWdth(),prQntile(),b_iter=b_IterME(),b_burnin=b_BurninME(),b_thin=b_ThinME(),b_tol=b_Tol(),b_R2=b_R2(),b_digits=b_Digits())
-      
-	  
-   }else if(checkMEData()==FALSE){
-      
-      sink(temp_file7c())      
-      cat("Current data is not suitable for multi-environment genomic prediction.\n")
-      sink()
-      
-    }
-    
+  # Launch ME genomic prediction. Was an eventReactive pulled by a
+  # renderText on the MEGP tab, so the job only started while that tab
+  # was rendering; now an eager observer dispatching through the registry.
+  observeEvent(input$RunPredictionsME, {
+    res <- run_step("me_gebv", step_ctx_obj, source = "ui", registry = app_registry)
+    if (!isTRUE(res$ok)) reportStepRefusal("me_gebv", temp_file7c(), result = res)
   })
-  
-  
+
   STMEGPMssg <- reactiveVal(NULL)
   # Reactive expression to check process status and read temp file
-  processStatus7c <- reactive({
-    invalidateLater(1000, session) # Update every second
-    
-    if (!is.null(rProcess7c()) && rProcess7c()$is_alive()) {
-      if (file.exists(temp_file7c())) {
-        lines <- readLines(temp_file7c(), warn = FALSE)
-        return(paste(lines, collapse = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else if (!is.null(rProcess7c()) && !rProcess7c()$is_alive()) {
-      if (file.exists(temp_file7c())) {
-        lines <- readLines(temp_file7c(), warn = FALSE)
-        txt <- paste(lines, collapse = "\n")
-        processComplete7c(TRUE)
-        gpOutputListSTME(rProcess7c()$get_result()) 
-        STMEGPMssg(paste(txt, "Computations completed", sep = "\n"))
-        return(paste(txt, "Computations completed", sep = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else {
-      return("Error")
-    }
-  })
-  
-  # Update the UI with process status
-  output$messageMEGPRun <- renderText({
-    processStatus7c()
-  })
-  
+  output$messageMEGPRun <- renderJobStatus("me_gebv")
+
   outputListMETab <- reactive({
     if(!is.null(gpOutputListSTME())){
 	 #browser()
@@ -7283,7 +7558,7 @@ output$emCVRME <- renderTable({
     if(impMethod() == "LDKNNI"){ 
       
       impDocOut <-  c( 
-        paste("Imputed geno data using default method : ",impMethod()," with parameters including number of high LD sites : ", l()," and # neighboring samples : ",k(),sep=""),  
+        paste("Imputed geno data using default method : ",impMethod()," with parameters including number of high LD sites : ", l()," and # neighboring samples : ",kImputeVal(),sep=""),
         paste(mssgImpGeno1StatsOut(),"\n",sep="")
       )
     }else if (impMethod() == "Numeric"){
@@ -7447,7 +7722,7 @@ output$emCVRME <- renderTable({
   observe({
     req(mssgGenoFilt1StatsOut())
     ps$filt1_stats   <- mssgGenoFilt1StatsOut()
-    ps$maf_threshold <- tryCatch(input$MAFThresh, error = function(e) NULL)
+    ps$maf_threshold <- input$MAF
     ps$current_stage <- "filtered"
     ps$last_updated  <- Sys.time()
   })
@@ -7456,7 +7731,7 @@ output$emCVRME <- renderTable({
   observe({
     req(mssgGenoFilt2StatsOut())
     ps$filt2_stats     <- mssgGenoFilt2StatsOut()
-    ps$min_not_missing <- tryCatch(input$MinNotMissing, error = function(e) NULL)
+    ps$min_not_missing <- input$minNotMissing
     ps$current_stage   <- "filtered_2"
     ps$last_updated    <- Sys.time()
   })
@@ -7620,10 +7895,12 @@ output$emCVRME <- renderTable({
       error = function(e) "(ST CV results could not be formatted)"
     )
     ps$traits_selected <- tryCatch(unlist(Trait()), error = function(e) NULL)
-    ps$cv_k            <- tryCatch(input$kFold, error = function(e) NULL)
-    ps$cv_niter        <- tryCatch(input$nIter, error = function(e) NULL)
-    ps$gp_model        <- tryCatch(input$GPModel, error = function(e) NULL)
-    ps$se_cv_scheme    <- tryCatch(input$GPModel, error = function(e) NULL)
+    ps$cv_k            <- ranWith("se_cv", "k",     input$k)
+    ps$cv_niter        <- ranWith("se_cv", "nIter", input$nIter)
+    # gp_model is deliberately NOT set here: SE:ST CV evaluates every bWGR model
+    # at once and no prediction model has been chosen yet. It is recorded by the
+    # GP observers below, from the model that actually produced the GEBVs.
+    # se_cv_scheme is likewise left NULL — SE:ST CV has no scheme selector.
     ps$current_stage   <- "cv_done"
     ps$last_updated    <- Sys.time()
   })
@@ -7673,7 +7950,12 @@ output$emCVRME <- renderTable({
         capture.output(print(out, row.names = FALSE))
       } else NULL
     }, error = function(e) "(ME CV variance components could not be formatted)")
-    ps$me_cv_scheme  <- tryCatch(CVMet(), error = function(e) NULL)
+    ps$me_cv_scheme  <- ranWith("me_cv", "CVMet", tryCatch(CVMet(), error = function(e) NULL))
+    # Record the folds/reps that produced THIS run — the ME workflow shares the
+    # cv_k/cv_niter fields with SE, and without these the assistant reports an
+    # ME CV whose parameters it cannot name.
+    ps$cv_k          <- ranWith("me_cv", "k",     input$kME)
+    ps$cv_niter      <- ranWith("me_cv", "nIter", input$nIterME)
     ps$current_stage <- "me_cv_done"
     ps$last_updated  <- Sys.time()
   })
@@ -7685,7 +7967,7 @@ output$emCVRME <- renderTable({
       capture.output(print(as.data.frame(cvrOutputListMT()))),
       error = function(e) "(MT CV results could not be formatted)"
     )
-    ps$mt_cv_scheme  <- tryCatch(mtCVMet(), error = function(e) NULL)
+    ps$mt_cv_scheme  <- ranWith("mt_cv", "mtCVMet", tryCatch(mtCVMet(), error = function(e) NULL))
     ps$current_stage <- "mt_cv_done"
     ps$last_updated  <- Sys.time()
   })
@@ -7698,6 +7980,7 @@ output$emCVRME <- renderTable({
       df  <- if (is.data.frame(res[[2]])) res[[2]] else res[[1]]
       capture.output(print(head(df, 20)))
     }, error = function(e) "(SE:ST GEBV results could not be formatted)")
+    ps$gp_model      <- ranWith("se_gebv", "GPModelST", input$GPModelST)
     ps$current_stage <- "gebv_done"
     ps$last_updated  <- Sys.time()
   })
@@ -7710,6 +7993,7 @@ output$emCVRME <- renderTable({
       df  <- if (is.data.frame(res[[2]])) res[[2]] else res[[1]]
       capture.output(print(head(df, 20)))
     }, error = function(e) "(SE:MT GEBV results could not be formatted)")
+    ps$gp_model      <- ranWith("mt_gebv", "GPModelMT", input$GPModelMT)
     ps$current_stage <- "se_mt_gebv_done"
     ps$last_updated  <- Sys.time()
   })

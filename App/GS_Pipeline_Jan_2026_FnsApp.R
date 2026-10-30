@@ -7640,10 +7640,10 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
   
   DT_2 <- DT_1B
   #dim(DT_2)
-  
+
   DT_2$Loc <- as.factor(DT_2$Loc) 
   Loc <- levels(factor(DT_2$Loc))
-  
+
   #nanInd <-   which(is.nan(DT_2[,trait]))
   nanInd <- which(is.nan(suppressWarnings(as.numeric(DT_2[[trait]])))) 
   if(length(nanInd)>0){DT_2 <- DT_2[-nanInd,]}

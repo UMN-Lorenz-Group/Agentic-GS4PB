@@ -7,6 +7,7 @@
 .env
 *.env
 !.env.example
+.Renviron
 
 # R environment files — these hold ANTHROPIC_API_KEY in plaintext. Never commit.
 # Both .Renviron files at the repo root and under App/ carry a live key and were

@@ -53,12 +53,14 @@ WORKDIR /srv/shiny-server
 
 # Step 1: Install all CRAN packages from the lockfile at latest CRAN versions.
 # renv::deactivate() prevents renv intercepting install.packages with old lockfile versions.
-# Exclude: BiocManager (Step 2), bWGR (HPC binary), EnvRtype/rTASSEL (GitHub-only).
+# Exclude: BiocManager (Step 2), bWGR (HPC binary), EnvRtype/rTASSEL (GitHub-only),
+# ellmer/shinychat (version-pinned in Step 4 — excluded here so the pin is authoritative
+# rather than depending on Step 4 happening to run after this step and downgrading them).
 RUN R -e " \
   lf <- renv::lockfile_read(); \
   all_pkgs <- lf\$Packages; \
   cran_pkgs <- names(Filter(function(p) isTRUE(p\$Source %in% c('Repository','CRAN')), all_pkgs)); \
-  excl <- c('BiocManager','bWGR','EnvRtype','rTASSEL'); \
+  excl <- c('BiocManager','bWGR','EnvRtype','rTASSEL','ellmer','shinychat'); \
   cran_pkgs <- setdiff(cran_pkgs, excl); \
   renv::deactivate(); \
   utils::install.packages(cran_pkgs, repos='https://cloud.r-project.org', Ncpus=2)"
@@ -93,7 +95,9 @@ RUN R -e "renv::deactivate(); \
 # Cached at /root/.cache/R/rTASSEL/java/ and auto-loaded on library(rTASSEL).
 RUN R -e "rTASSEL::setupTASSEL()"
 
-# Step 4: AI/async packages (not in renv.lock).
+# Step 4: AI/async packages. ellmer and shinychat ARE in renv.lock (and the lockfile now
+# records these same pinned versions, so a local renv::restore() gets the working chat stack
+# too — restoring 0.4.x locally silently breaks the chat UI in exactly the way described below).
 # PIN shinychat 0.3.0 + ellmer 0.4.1: shinychat >= 0.4.0 requires Bootstrap 5, but this app is
 # shinydashboard (AdminLTE 2 / Bootstrap 3.4.1), so 0.4.x chat_ui silently won't render — the
 # welcome message and assistant replies never appear (spinner only), even though the R backend

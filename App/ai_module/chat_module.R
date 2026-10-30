@@ -76,7 +76,7 @@ autoAttachPlot <- function(ps) {
 # Creates ps$chat_client (ellmer) and ps$chat_history (reactiveVal)
 # Both chatModuleServer and floatingChatServer read/write these.
 
-initSharedChat <- function(ps) {
+initSharedChat <- function(ps, run_log = NULL) {
   # ellmer resolves credentials lazily inside chat_async, so a missing key
   # would otherwise reach base_request → key_get → cli_abort and crash the
   # observer synchronously (past the %...!% promise handler). Check up front.
@@ -98,7 +98,14 @@ initSharedChat <- function(ps) {
         # Default: claude-opus-4-8. Swap without a code change or rebuild.
         # NOTE: the multimodal (image) path builds its own request — keep the
         # model there in sync with this one.
-        model         = Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8")
+        model         = gs4pb_chat_model(),
+        # Prompt caching. ellmer defaults to "5m" already, so this is explicit
+        # rather than new: the ~8k-token system prompt and the tool schemas are
+        # a stable prefix, read back at ~10% of input price on every turn after
+        # the first. "1h" is NOT a free upgrade — Anthropic bills cache writes
+        # at 125% for 5m and 200% for 1h, so the longer TTL only pays off when a
+        # session reliably has gaps longer than five minutes.
+        cache         = Sys.getenv("GS4PB_CHAT_CACHE", unset = "5m")
       ),
       error = function(e) {
         reason <- paste("AI Assistant init failed:", conditionMessage(e))
@@ -110,7 +117,742 @@ initSharedChat <- function(ps) {
   }
   ps$chat_history  <- reactiveVal(list())
   ps$welcome_sent  <- FALSE          # shared flag — only ONE module sends the welcome
+
+  # Request queue for the one ellmer client (see dispatch() in makeChatCore):
+  # one request in flight at a time, shared by both widgets.
+  q <- new.env(parent = emptyenv()); q$busy <- FALSE; q$pending <- list()
+  ps$chat_queue <- q
+
+  # Autonomy governor. L1 by default: a fresh session can be navigated and
+  # prefilled but cannot start anything.
+  # Validate before writing: reactiveValues permits a write outside a reactive
+  # context but not a read, so `if (!ps$x %in% ...)` here aborts server startup.
+  lvl <- Sys.getenv("GS4PB_AUTONOMY_LEVEL", unset = "L1")
+  if (!lvl %in% GS4PB_AUTONOMY_LEVELS) lvl <- "L1"
+  ps$autonomy_level <- lvl
+
+  # Intent queues. The agent tools never touch Shiny directly — they record what
+  # they want here and app.R applies it with its own session handle. That is
+  # what lets agent_tools.R stay Shiny-free and testable, and avoids threading a
+  # parent session down into this module just so a tool can switch tabs.
+  ps$nav_request     <- reactiveVal(NULL)   # list(tab, at)
+  ps$prefill_request <- reactiveVal(NULL)   # list(step_id, params, at)
+
+  # L2 proposals awaiting the user's decision, keyed by id (approvals.R). One
+  # shared store: a card posted while the floating widget is open is the same
+  # card the full-page tab shows, and either can approve it.
+  ps$proposals <- reactiveVal(list())
+
+  # L3: the one current plan (plans.R), and the queue of events the plan runner
+  # and job manager want the model to hear about. Events are produced from
+  # non-widget code (a job settling), so they cannot pick a widget to speak
+  # through; the full-page tab drains this queue (mount_events) and sends them.
+  ps$plan         <- reactiveVal(NULL)
+  ps$plan_seq     <- 0L
+  ps$agent_events <- reactiveVal(list())
+
+  # The run log. app.R normally creates it earlier (the job manager needs it
+  # before the chat exists) and passes it in; a caller that does not gets one.
+  # The tick is created as a local first: assigning a reactiveVal into ps and
+  # then reading it back here would be a reactiveValues read outside a reactive
+  # context, which aborts server startup.
+  if (is.null(run_log)) run_log <- makeRunLog()
+  if (!is.function(run_log$tick)) run_log$tick <- reactiveVal(0)
+  ps$run_log      <- run_log
+  ps$run_log_tick <- run_log$tick
 }
+
+# ── Plans on ps ──────────────────────────────────────────────────────────────
+# Three small adapters that let plans.R / plan_runner.R stay Shiny-free while
+# the plan itself lives in a reactiveVal the cards can watch.
+#
+# All reads are isolated: these are called from the tool gate (a promise
+# callback) and from the runner (inside the job poller), neither of which is a
+# reactive consumer that should take a dependency.
+plan_store_on <- function(ps) list(
+  get = function() shiny::isolate(ps$plan()),
+  set = function(p) { ps$plan(p); invisible(p) }
+)
+
+# For agent_ctx(propose_plan = ...): assign the id and store. A pending plan the
+# user never decided on is simply replaced — one card, the newest proposal.
+# (A live plan never reaches here: propose_plan_from_args refuses first.)
+plan_sink <- function(ps) {
+  function(p) {
+    n <- shiny::isolate(ps$plan_seq) + 1L
+    ps$plan_seq <- n
+    if (is.null(p$id)) p$id <- paste0("PL", n)
+    ps$plan(p)
+    invisible(p)
+  }
+}
+
+# For makePlanRunner(emit = ...): turn a runner transition into a queued event
+# — a short display line for the transcript, the fuller text for the model,
+# and whether the model should be asked to respond at all. GS4PB_AGENT_EVENTS
+# bounds the cost: "all" (default) sends every event, "checkpoints" only those
+# that need a human or a summary, "none" keeps the transcript record only.
+plan_emit <- function(ps) {
+  # Messages from executors and the runner may or may not end in punctuation.
+  dot <- function(s) if (is.null(s) || !nzchar(s)) "" else if (grepl("[.!?]$", s)) s else paste0(s, ".")
+  function(event, plan, step = NULL, extra = NULL) {
+    mode <- Sys.getenv("GS4PB_AGENT_EVENTS", unset = "all")
+    n    <- length(plan$steps)
+    display <- switch(event,
+      approved   = paste0("\U0001f4cb Plan ", plan$id, " approved — running step 1/", n,
+                          " (", plan$steps[[1]]$step_id, ")."),
+      step_done  = paste0("✅ Plan ", plan$id, ": step ", step$index, "/", n, " (",
+                          step$step_id, ") ", dot(step$message %||% "finished")),
+      checkpoint = paste0("⏸ Plan ", plan$id, " paused after step ", step$index, "/", n,
+                          " (", step$step_id, ") — review, then Continue or Stop."),
+      halted     = paste0("⛔ Plan ", plan$id, " halted: ", dot(plan$reason %||% "stopped")),
+      step_failed = paste0("⚠️ Plan ", plan$id, ": step ", step$index, "/", n, " (",
+                           step$step_id, ") failed — ", dot(step$message %||% "unknown reason"),
+                           " Waiting for a retry decision."),
+      retrying   = paste0("\U0001f501 Plan ", plan$id, ": retrying step ", step$index, "/", n, " (",
+                          step$step_id, ")", if (!is.null(extra) && nzchar(extra)) paste0(" with ", extra) else "", "."),
+      done       = paste0("\U0001f3c1 Plan ", plan$id, " complete: all ", n, " steps finished."),
+      cancelled  = paste0("❌ Plan ", plan$id, " cancelled",
+                          if (!is.null(plan$reason) && nzchar(plan$reason)) paste0(": ", plan$reason) else "", "."),
+      declined   = paste0("❌ Plan ", plan$id, " declined",
+                          if (!is.null(plan$reason) && nzchar(plan$reason)) paste0(": ", plan$reason) else "", "."),
+      paste0("Plan ", plan$id, ": ", event))
+    to_model <- switch(mode,
+      none        = FALSE,
+      checkpoints = event %in% c("checkpoint", "halted", "done", "declined", "cancelled", "step_failed"),
+      TRUE)
+    ev <- list(display = display, model_text = plan_event_text(plan, event, step, extra),
+               to_model = to_model, kind = event, at = Sys.time())
+    ps$agent_events(c(shiny::isolate(ps$agent_events()), list(ev)))
+    invisible(ev)
+  }
+}
+
+# ── Model selection ──────────────────────────────────────────────────────────
+# Two tiers, because the work is not uniform. Interpreting a status line or
+# summarising a results table is routine and runs fine on the cheaper model;
+# drafting a multi-step plan or reading cross-validation output is not.
+#
+# GS4PB_CHAT_MODEL still sets the primary model and remains the single knob for
+# anyone who does not want the split. GS4PB_CHAT_MODEL_ROUTINE opts in to it.
+gs4pb_chat_model <- function()
+  Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8")
+
+gs4pb_routine_model <- function() {
+  m <- Sys.getenv("GS4PB_CHAT_MODEL_ROUTINE", unset = "")
+  if (nzchar(m)) m else gs4pb_chat_model()
+}
+
+# ── API reachability ─────────────────────────────────────────────────────────
+# The pipeline runs fine offline; the assistant does not. Two failure modes are
+# worth separating because they need different messages: no key at all (caught
+# up front in initSharedChat, since ellmer resolves credentials lazily inside
+# chat_async and would otherwise abort past the promise handler), versus a key
+# that is present but the endpoint is unreachable — the HPC compute-node case.
+#
+# This only reports; it does not gate. Phase 5 uses it to refuse to *start* a
+# plan, which is the point at which an unreachable API stops being an
+# inconvenience and starts stranding half-executed work.
+gs4pb_api_reachable <- function(timeout_sec = 5) {
+  if (!nzchar(Sys.getenv("ANTHROPIC_API_KEY")))
+    return(list(ok = FALSE, code = "NO_KEY",
+                reason = "ANTHROPIC_API_KEY is not set."))
+
+  # httr2, not url(). A base::url() connection reports failure for reasons that
+  # have nothing to do with reachability and can take the R process down with
+  # it; httr2 is also what ellmer itself uses, so this tests the same path the
+  # real request will take and adds no dependency.
+  #
+  # ANY HTTP status counts as reachable — including 401. This probe is
+  # deliberately unauthenticated, so a 401 is the *correct* answer and is
+  # positive proof the endpoint answered. Only a connection-level failure
+  # (DNS, refused, timeout) means unreachable.
+  res <- tryCatch({
+    resp <- httr2::req_perform(
+      httr2::req_error(
+        httr2::req_timeout(
+          httr2::request("https://api.anthropic.com/v1/models"), timeout_sec),
+        is_error = function(x) FALSE))
+    list(reached = TRUE, status = httr2::resp_status(resp))
+  }, error = function(e) list(reached = FALSE, msg = conditionMessage(e)))
+
+  if (isTRUE(res$reached))
+    return(list(ok = TRUE, code = "OK", status = res$status, reason = NULL))
+
+  list(ok = FALSE, code = "UNREACHABLE",
+       reason = paste0(
+         "api.anthropic.com could not be reached (", res$msg, "). The pipeline ",
+         "works normally; the AI assistant will not. On HPC this usually means ",
+         "the compute node has no outbound internet."))
+}
+
+
+# ── Shared chat core ─────────────────────────────────────────────────────────
+# chatModuleServer (full-page tab) and floatingChatServer (widget) render the
+# same shared conversation into two different shinychat widgets. Everything
+# below the UI is identical between them, so it lives here once.
+#
+# It was previously copy-pasted into both servers, and the copies drifted: the
+# tab was migrated to the unified ellmer image path while the float kept calling
+# call_claude_multimodal(), a helper that no longer exists anywhere in the
+# codebase. Any float-chat turn carrying an image therefore raised "could not
+# find function" synchronously inside the input observer — and because that call
+# was not wrapped in tryCatch, the widget spun forever with no error shown. That
+# needed no image upload to trigger: autoAttachPlot() attaches the ME GP plot
+# whenever one is on screen.
+#
+# Arguments are the only genuinely per-widget things: the module's own `session`
+# (for ns() and sendCustomMessage) and its local staged-image reactiveVal.
+# `actx` (agent_ctx from agent_tools.R) is needed only for the L2 approval
+# flow; without it the widgets still chat, they just cannot approve anything.
+makeChatCore <- function(session, ps, staged_img, actx = NULL) {
+
+  # Index of the last turn this widget has rendered. Each widget tracks its own,
+  # so the sync observer below can append only what the OTHER widget added.
+  last_shown <- reactiveVal(0L)
+
+  # append_msg: shiny-chat-append-message (non-chunk).
+  #   Creates a fresh bubble even on an empty widget, and reliably re-enables the
+  #   input. When turn$image is set, prepends a thumbnail inside the bubble.
+  #
+  #   Note there is deliberately no chunk-handler counterpart: an earlier
+  #   fill_placeholder() using shiny-chat-append-message-chunk existed in both
+  #   servers but was never called from either.
+  append_msg <- function(turn) {
+    display_content <- if (!is.null(turn$image)) {
+      paste0(
+        '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
+        ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
+        # Say when the app attached the plot rather than the user, so the
+        # thumbnail is not mistaken for something they uploaded.
+        if (isTRUE(turn$image$auto))
+          paste0("\n\n*<small>Attached automatically: the ME prediction plot on screen (",
+                 turn$image$filename, ")</small>*")
+        else "",
+        "\n\n", turn$content
+      )
+    } else {
+      turn$content
+    }
+    session$sendCustomMessage("shinyChatMessage", list(
+      id      = session$ns("chat"),
+      handler = "shiny-chat-append-message",
+      obj     = list(
+        role         = turn$role,
+        content      = display_content,
+        content_type = "markdown",
+        html_deps    = "[]",
+        chunk_type   = NULL,
+        operation    = NULL
+      )
+    ))
+  }
+
+  # Push a turn onto the shared history and render it here, keeping last_shown in
+  # step so this widget's sync observer does not render it a second time.
+  push_turn <- function(turn, render = TRUE) {
+    new_h <- c(shiny::isolate(ps$chat_history()), list(turn))
+    ps$chat_history(new_h)
+    last_shown(length(new_h))
+    if (render) append_msg(turn)
+    invisible(new_h)
+  }
+
+  # ── Sync observer: appends turns added by the OTHER module ─────────────────
+  observe({
+    turns <- ps$chat_history()
+    n     <- length(turns)
+    ls    <- shiny::isolate(last_shown())
+    if (n > ls) {
+      for (turn in turns[(ls + 1):n]) append_msg(turn)
+      last_shown(n)
+    }
+  })
+
+  # Clear widget and replay all turns from shared history.
+  do_full_replay <- function() {
+    turns <- shiny::isolate(ps$chat_history())
+    n     <- length(turns)
+    last_shown(n)                           # advance first — sync observer stays idle
+    shinychat::chat_clear("chat")
+    for (turn in turns) append_msg(turn)
+  }
+
+  # Failsafe: emit an assistant turn so the spinner placeholder resolves and the
+  # input is re-enabled. Returning silently leaves the widget spinning with no
+  # explanation.
+  emit_error <- function(reason) {
+    showNotification(reason, type = "error", duration = 10)
+    push_turn(list(role    = "assistant",
+                   content = paste0("**AI Assistant unavailable.** ", reason)))
+  }
+
+  # ── send_message ───────────────────────────────────────────────────────────
+  # Every turn goes through ellmer. An image is included when one is staged by
+  # the user, or failing that when the ME GP tab has a plot on screen
+  # (autoAttachPlot); the image is also embedded in the user's bubble.
+  send_message <- function(user_text) {
+    if (!client_ready()) return(invisible(NULL))
+    img  <- shiny::isolate(staged_img())
+    # Nothing uploaded → attach the ME GP plot the user is looking at, if any,
+    # so questions about "this plot" are answered from the actual figure.
+    if (is.null(img)) img <- autoAttachPlot(ps)
+    push_turn(list(role = "user", content = user_text, image = img),
+              render = FALSE)   # browser already drew the user bubble
+    staged_img(NULL)            # clear staged image after capture
+    dispatch(paste0("User question: ", user_text), img, kind = "user")
+  }
+
+  # ── send_event ─────────────────────────────────────────────────────────────
+  # An app-originated turn: the user approved or declined a proposal, and the
+  # model needs to know so it can continue. `display` is the short line kept in
+  # the transcript and rendered in the user's column (the browser drew nothing,
+  # so it is rendered here); `model_text` is the fuller instruction the model
+  # receives. Nothing is typed into the input box — that would be putting words
+  # in the user's mouth.
+  send_event <- function(display, model_text, to_model = TRUE) {
+    # Recorded before the client check: the decision happened whether or not
+    # the model is reachable to comment on it.
+    push_turn(list(role = "user", content = display, event = TRUE), render = TRUE)
+    if (!isTRUE(to_model)) return(invisible(NULL))
+    if (!client_ready()) return(invisible(NULL))
+    showNotification("Assistant is responding…", id = session$ns("event_wait"),
+                     duration = NULL, type = "message")
+    dispatch(model_text, NULL, kind = "event",
+             after = function() removeNotification(session$ns("event_wait")))
+  }
+
+  client_ready <- function() {
+    if (!is.null(ps$chat_client)) return(TRUE)
+    reason <- ps$chat_unavailable_reason
+    if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
+    emit_error(reason)
+    FALSE
+  }
+
+  # ── dispatch ───────────────────────────────────────────────────────────────
+  # The one place a request leaves for the model — through a queue, one request
+  # in flight at a time.
+  #
+  # ellmer's Chat is not re-entrant: it appends the user turn, sends the whole
+  # history, then appends the reply. Two chat_async() calls overlapping on the
+  # same client interleave those appends and corrupt the conversation. Before
+  # Phase 5 that needed a user to click Approve while a reply was streaming;
+  # with job completions resuming the model on their own (the trampoline) it
+  # would be routine. So requests wait their turn here.
+  #
+  # `body` is the text after the pipeline context; the context is built when
+  # the request actually leaves, so a queued item sees the freshest state, not
+  # the state at the moment it was queued. Consecutive queued *events* (kind =
+  # "event") coalesce into one request — two jobs finishing while the model is
+  # busy produce one turn about both, not two turns.
+  #
+  # The queue lives on ps (shared by both widgets), so the float and the tab
+  # cannot each believe the line is free. Each item keeps the closures of the
+  # widget that queued it, so its reply renders where the request came from.
+  dispatch <- function(body, img = NULL, after = NULL, kind = "user") {
+    q <- shiny::isolate(ps$chat_queue)
+    if (is.null(q)) {                    # a caller that skipped initSharedChat
+      q <- new.env(parent = emptyenv()); q$busy <- FALSE; q$pending <- list()
+      ps$chat_queue <- q
+    }
+    q$pending[[length(q$pending) + 1L]] <- list(
+      body = body, img = img, after = after, kind = kind, run = run_request)
+    if (!isTRUE(q$busy)) start_next(q)
+    invisible(length(q$pending))
+  }
+
+  start_next <- function(q) {
+    if (!length(q$pending)) { q$busy <- FALSE; return(invisible(NULL)) }
+    item <- q$pending[[1]]; q$pending <- q$pending[-1]
+
+    # Coalesce the run of events at the head of the queue into this one.
+    if (identical(item$kind, "event")) {
+      afters <- list(item$after)
+      while (length(q$pending) && identical(q$pending[[1]]$kind, "event")) {
+        nxt <- q$pending[[1]]; q$pending <- q$pending[-1]
+        item$body <- paste(item$body, nxt$body, sep = "\n\n")
+        afters <- c(afters, list(nxt$after))
+      }
+      item$after <- function() for (f in afters)
+        if (is.function(f)) tryCatch(f(), error = function(e) NULL)
+    }
+
+    q$busy <- TRUE
+    # Whichever widget queued it runs it, with its own push_turn/emit_error.
+    # A synchronous failure before the promise exists (say, the context builder
+    # erroring) must not leave the line busy forever.
+    tryCatch(item$run(item, done = function() start_next(q)),
+             error = function(e) {
+               message("chat dispatch failed: ", conditionMessage(e))
+               start_next(q)
+             })
+  }
+
+  run_request <- function(item, done) {
+    full <- paste0(buildPipelineContext(ps), "\n\n", item$body)
+    img  <- item$img
+    after <- item$after
+    finish <- function() {
+      if (is.function(after)) tryCatch(after(), error = function(e) NULL)
+      done()
+    }
+    on_response <- function(response) {
+      push_turn(list(role = "assistant", content = response))
+      finish()
+    }
+    on_error <- function(e) {
+      showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
+      push_turn(list(role    = "assistant",
+                     content = paste0("*Error communicating with Claude:* ",
+                                      conditionMessage(e))))
+      finish()
+    }
+
+    # One path for text and images alike: ellmer keeps the conversation history,
+    # so an image turn no longer resets the conversation.
+    # Credential checks fire synchronously inside chat_async (before the promise
+    # is constructed), so they bypass %...!%. Wrap in tryCatch.
+    fut <- tryCatch(
+      if (is.null(img)) ps$chat_client$chat_async(full)
+      else              ps$chat_client$chat_async(img_content(img), full),
+      error = function(e) {
+        emit_error(paste0("Could not start request: ", conditionMessage(e)))
+        finish()
+        NULL
+      }
+    )
+    if (!is.null(fut)) {
+      # Timeout. There was none: a hung request left the widget spinning
+      # forever with no way back. Racing against a timer bounds it, and the
+      # loser of the race is discarded — whichever settles first wins, and
+      # `settled` makes sure only one of them writes a turn.
+      settled <- FALSE
+      once <- function(f) function(x) {
+        if (settled) return(invisible(NULL))
+        settled <<- TRUE
+        f(x)
+      }
+      secs <- suppressWarnings(as.numeric(
+        Sys.getenv("GS4PB_CHAT_TIMEOUT_SEC", unset = "180")))
+      if (is.na(secs) || secs <= 0) secs <- 180
+
+      timeout <- promises::promise(function(resolve, reject) {
+        later::later(function() reject(simpleError(paste0(
+          "no response after ", round(secs), " seconds. The request may still ",
+          "be running; try again, or check that api.anthropic.com is reachable."
+        ))), delay = secs)
+      })
+
+      # promises::then(), not the %...>% / %...!% operators: those use
+      # magrittr-style NSE, so `p %...>% once(on_response)` is rewritten to
+      # once(value, on_response) and fails with "unused argument". then() takes
+      # the handlers as plain arguments, which is what is wanted here.
+      promises::then(
+        promises::promise_race(fut, timeout),
+        onFulfilled = once(on_response),
+        onRejected  = once(on_error)
+      )
+    }
+  }
+
+  # ── Approvals (L2) ─────────────────────────────────────────────────────────
+  # Renders every pending proposal as a card with real buttons, and acts on the
+  # clicks. Each widget server mounts this with its own input/output so the
+  # card appears in both places, backed by the single shared store on ps.
+  #
+  # Cards are Shiny UI, not HTML injected into a chat bubble: shinychat's
+  # markdown renderer sanitises what it is given, so a button wired through an
+  # onclick inside a message could not be relied on to survive. A renderUI
+  # above the input box is ordinary Shiny and behaves.
+  #
+  # One click input for all cards (`approval_click` = list(id, action)) rather
+  # than one observer per card: cards come and go, observers would not.
+  decide <- function(id, action, reason = NULL) {
+    if (is.null(actx)) {
+      showNotification("Approvals are not available in this session.",
+                       type = "error", duration = 6)
+      return(invisible(NULL))
+    }
+    store <- shiny::isolate(ps$proposals())
+    p     <- prop_get(store, id)
+    if (is.null(p)) return(invisible(NULL))
+
+    d <- if (identical(action, "approve")) approve_proposal(p, actx)
+         else                              decline_proposal(p, reason)
+    if (identical(d$code, "NOT_PENDING")) {
+      showNotification(d$message, type = "warning", duration = 5)
+      return(invisible(NULL))
+    }
+
+    ps$proposals(prop_set(store, id, status = d$status, decided_at = Sys.time(),
+                          outcome = d, reason = d$reason))
+    if (!is.null(actx$run_log)) {
+      kind <- if (identical(action, "approve")) "approved" else "declined"
+      rl_append(actx$run_log, kind, proposal_id = id, step = p$step_id,
+                status = d$status,
+                message = if (identical(action, "approve")) d$message else NULL,
+                reason = d$reason, code = d$code, ticket = d$ticket)
+    }
+    showNotification(d$message, type = if (isTRUE(d$ok)) "message" else "error",
+                     duration = 8)
+
+    glyph <- switch(d$status, approved = "✅", declined = "❌",
+                    refused = "⛔", failed = "⚠️", "ℹ️")
+    send_event(paste0(glyph, " ", d$message), proposal_event_text(p, d))
+    invisible(d)
+  }
+
+  proposal_card <- function(p) {
+    step    <- if (!is.null(actx)) actx$registry[[p$step_id]] else NULL
+    changes <- if (!is.null(step) && !is.null(actx$step_ctx))
+      tryCatch(proposal_changes(p, step, actx$step_ctx), error = function(e) NULL) else NULL
+    ns <- session$ns
+    click <- function(action) paste0(
+      "Shiny.setInputValue('", ns("approval_click"), "', {id:'", p$id,
+      "', action:'", action, "', nonce: Date.now()}, {priority:'event'});")
+
+    tags$div(class = "gs4pb-approval panel panel-warning",
+      tags$div(class = "panel-heading",
+        icon("clipboard-check"),
+        tags$strong(paste0(" ", p$id, " · Run ", p$step_title)),
+        tags$span(class = "pull-right small",
+                  paste0(if (!is.null(p$cost_minutes) && p$cost_minutes > 0)
+                           paste0("~", p$cost_minutes, " min · ") else "",
+                         p$class))
+      ),
+      tags$div(class = "panel-body",
+        if (!is.null(changes) && nrow(changes)) {
+          tags$table(class = "table table-condensed gs4pb-approval-table",
+            tags$thead(tags$tr(tags$th("Parameter"), tags$th("On screen"),
+                               tags$th("Proposed"))),
+            tags$tbody(lapply(seq_len(nrow(changes)), function(i)
+              tags$tr(tags$td(tags$code(changes$param[i])),
+                      tags$td(changes$current[i]),
+                      tags$td(tags$strong(changes$proposed[i]))))))
+        } else {
+          tags$p(class = "small text-muted",
+                 "Runs with the parameters currently on screen.")
+        },
+        tags$div(class = "gs4pb-approval-actions",
+          textInput(ns(paste0("approval_reason_", p$id)), label = NULL,
+                    placeholder = "Note to the assistant (optional)", width = "100%"),
+          tags$button("Approve & run", class = "btn btn-success btn-sm",
+                      onclick = click("approve")),
+          tags$button("Decline", class = "btn btn-default btn-sm",
+                      onclick = click("decline"))
+        )
+      )
+    )
+  }
+
+  # ── Plans (L3) ─────────────────────────────────────────────────────────────
+  # One card with three faces: a pending plan to approve (with per-step
+  # "pause after" toggles the user can flip first), a live plan's progress
+  # (Cancel), and a paused plan's checkpoint (Continue / Stop). A finished plan
+  # stays visible until dismissed so the outcome is seen.
+  plan_click <- function(action, id, extra = "") paste0(
+    "Shiny.setInputValue('", session$ns("approval_click"), "', {id:'", id,
+    "', action:'", action, "', extra:'", extra, "', nonce: Date.now()}, {priority:'event'});")
+
+  plan_card <- function(p) {
+    if (is.null(p) || isTRUE(p$dismissed)) return(NULL)
+    n     <- length(p$steps)
+    total <- plan_total_minutes(p)
+    face  <- if (identical(p$status, "pending")) "pending" else
+             if (plan_is_live(p)) "live" else "final"
+    status_cls <- switch(p$status, pending = "panel-warning", running = "panel-info",
+                         paused = "panel-primary", retry_pending = "panel-warning",
+                         done = "panel-success", "panel-danger")
+
+    step_rows <- lapply(p$steps, function(s) {
+      glyph <- switch(s$status, done = "✓", running = "▶", failed = "✗", "·")
+      is_cur <- identical(s$index, p$current) && plan_is_live(p)
+      tags$tr(class = if (is_cur) "gs4pb-plan-current" else NULL,
+        tags$td(glyph, " ", s$index),
+        tags$td(tags$strong(s$title %||% s$step_id),
+                if (length(s$overrides)) tags$div(class = "small text-muted",
+                                                  rl_format_params(s$overrides))),
+        tags$td(class = "text-right", if ((s$cost_minutes %||% 0) > 0) paste0("~", s$cost_minutes, " min")),
+        tags$td(
+          if (identical(face, "pending"))
+            tags$input(type = "checkbox", title = "Pause for review after this step",
+                       checked = if (isTRUE(s$checkpoint_after)) "checked" else NULL,
+                       onclick = plan_click("plan_toggle", p$id, s$index))
+          else if (isTRUE(s$checkpoint_after)) tags$span(class = "small text-muted", "⏸")
+        )
+      )
+    })
+
+    tags$div(class = paste("gs4pb-approval gs4pb-plan panel", status_cls),
+      tags$div(class = "panel-heading",
+        icon("list-check"),
+        tags$strong(paste0(" ", p$id, " · Plan: ", p$goal)),
+        tags$span(class = "pull-right small",
+                  paste0(n, " steps · ~", total, " min · ", p$status))
+      ),
+      tags$div(class = "panel-body",
+        tags$table(class = "table table-condensed gs4pb-approval-table",
+          tags$thead(tags$tr(tags$th("#"), tags$th("Step"), tags$th(""),
+                             tags$th(if (identical(face, "pending")) "Pause after" else ""))),
+          tags$tbody(step_rows)),
+        if (identical(p$status, "halted"))
+          tags$p(class = "text-danger small", tags$strong("Halted: "), p$reason),
+        if (identical(p$status, "paused"))
+          tags$p(class = "small", "Paused for your review. Continue with the next step, or stop here."),
+        if (identical(p$status, "retry_pending"))
+          tags$p(class = "text-warning small", tags$strong("Step failed: "), p$reason,
+                 " The assistant may retry it with adjusted parameters; you can retry it unchanged, or stop."),
+        tags$div(class = "gs4pb-approval-actions",
+          switch(face,
+            pending = tagList(
+              textInput(session$ns(paste0("approval_reason_", p$id)), label = NULL,
+                        placeholder = "Note to the assistant (optional)", width = "100%"),
+              tags$button("Approve plan", class = "btn btn-success btn-sm",
+                          onclick = plan_click("plan_approve", p$id)),
+              tags$button("Decline", class = "btn btn-default btn-sm",
+                          onclick = plan_click("plan_decline", p$id))),
+            live = tagList(
+              if (identical(p$status, "paused"))
+                tags$button("Continue", class = "btn btn-primary btn-sm",
+                            onclick = plan_click("plan_continue", p$id)),
+              if (identical(p$status, "retry_pending"))
+                tags$button("Retry as-is", class = "btn btn-warning btn-sm",
+                            onclick = plan_click("plan_retry", p$id)),
+              tags$button(if (p$status %in% c("paused", "retry_pending")) "Stop here" else "Cancel plan",
+                          class = "btn btn-danger btn-sm",
+                          onclick = plan_click("plan_cancel", p$id))),
+            final = tags$button("Dismiss", class = "btn btn-default btn-xs",
+                                onclick = plan_click("plan_dismiss", p$id))
+          )
+        )
+      )
+    )
+  }
+
+  plan_decide <- function(id, action, extra = NULL, reason = NULL) {
+    p <- shiny::isolate(ps$plan())
+    if (is.null(p) || !identical(p$id, id)) return(invisible(NULL))
+    if (is.null(actx) || is.null(actx$runner)) {
+      showNotification("Plans are not available in this session.", type = "error", duration = 6)
+      return(invisible(NULL))
+    }
+    r <- actx$runner
+    switch(action,
+      plan_toggle = {
+        i <- suppressWarnings(as.integer(extra))
+        if (!is.na(i) && identical(p$status, "pending")) ps$plan(plan_toggle_checkpoint(p, i))
+      },
+      plan_approve = {
+        res <- pr_start(r, p)
+        if (!isTRUE(res$ok)) showNotification(res$message, type = "error", duration = 8)
+      },
+      plan_decline = {
+        p <- plan_decline(p, reason); ps$plan(p)
+        if (!is.null(actx$run_log))
+          rl_append(actx$run_log, "plan_declined", plan_id = p$id, goal = p$goal, reason = reason)
+        plan_emit(ps)("declined", p)
+      },
+      plan_continue = {
+        res <- pr_continue(r)
+        if (!isTRUE(res$ok)) showNotification(res$message, type = "warning", duration = 6)
+      },
+      plan_retry = {
+        res <- pr_retry(r, list(), by = "user")
+        if (!isTRUE(res$ok)) showNotification(res$message, type = "warning", duration = 6)
+      },
+      plan_cancel = {
+        res <- pr_cancel(r, reason, cancel_job = actx$cancel_job)
+        if (!isTRUE(res$ok)) showNotification(res$message, type = "warning", duration = 6)
+      },
+      plan_dismiss = ps$plan(plan_set(p, dismissed = TRUE)),
+      NULL)
+    invisible(NULL)
+  }
+
+  mount_approvals <- function(input, output, out_id = "approvals") {
+    output[[out_id]] <- renderUI({
+      pend  <- prop_pending(ps$proposals())
+      cards <- lapply(unname(pend), proposal_card)
+      pc    <- if (is.function(ps$plan)) plan_card(ps$plan()) else NULL
+      if (!length(cards) && is.null(pc)) return(NULL)
+      tagList(pc, cards)
+    })
+    observeEvent(input$approval_click, {
+      ev <- input$approval_click
+      req(is.list(ev), !is.null(ev$id), !is.null(ev$action))
+      reason <- input[[paste0("approval_reason_", ev$id)]]
+      if (!is.null(reason) && !nzchar(trimws(reason))) reason <- NULL
+      if (startsWith(ev$action, "plan_")) plan_decide(ev$id, ev$action, ev$extra, reason)
+      else decide(ev$id, ev$action, reason)
+    })
+    invisible(NULL)
+  }
+
+  # ── Event drain ────────────────────────────────────────────────────────────
+  # Runner / job events land on ps$agent_events (see plan_emit). Exactly one
+  # widget should mount this — the full-page tab does — or every event would be
+  # spoken twice. Each event becomes a transcript turn and, when to_model is
+  # set, a request; the dispatch queue coalesces bursts.
+  mount_events <- function() {
+    observeEvent(ps$agent_events(), {
+      evs <- ps$agent_events()
+      if (!length(evs)) return()
+      ps$agent_events(list())
+      # Events drained together (a sync step finishing in the same flush as
+      # the approval, say) become one request, not one reply each: every
+      # display line goes into the transcript, the model texts are joined.
+      for (ev in evs) {
+        showNotification(ev$display, type = if (ev$kind %in% c("halted", "cancelled")) "error"
+                                            else if (identical(ev$kind, "checkpoint")) "warning"
+                                            else "message", duration = 8)
+        push_turn(list(role = "user", content = ev$display, event = TRUE), render = TRUE)
+      }
+      to_model <- Filter(function(ev) isTRUE(ev$to_model), evs)
+      if (length(to_model) && client_ready()) {
+        showNotification("Assistant is responding…", id = session$ns("event_wait"),
+                         duration = NULL, type = "message")
+        dispatch(paste(vapply(to_model, `[[`, "", "model_text"), collapse = "\n\n"),
+                 NULL, kind = "event",
+                 after = function() removeNotification(session$ns("event_wait")))
+      }
+    }, ignoreNULL = TRUE)
+    invisible(NULL)
+  }
+
+  list(
+    append_msg      = append_msg,
+    push_turn       = push_turn,
+    do_full_replay  = do_full_replay,
+    emit_error      = emit_error,
+    send_message    = send_message,
+    send_event      = send_event,
+    decide          = decide,
+    plan_decide     = plan_decide,
+    mount_approvals = mount_approvals,
+    mount_events    = mount_events,
+    last_shown      = last_shown
+  )
+}
+
+# Styles for the approval cards and the run-log table; included by both chat
+# UIs so the harness (which has none of app.R's CSS) renders them too.
+gs4pb_agent_css <- function() tags$style(HTML("
+  .gs4pb-approval { margin: 6px 0 4px 0; }
+  .gs4pb-approval .panel-heading { padding: 6px 10px; font-size: 13px; }
+  .gs4pb-approval .panel-body { padding: 8px 10px; }
+  .gs4pb-approval-table { margin-bottom: 6px; }
+  .gs4pb-approval-table th, .gs4pb-approval-table td {
+    padding: 2px 6px !important; font-size: 12px; }
+  .gs4pb-approval-actions { display: flex; gap: 6px; align-items: center; }
+  .gs4pb-approval-actions .form-group { margin: 0; flex: 1; }
+  .gs4pb-approval-actions input { height: 28px; font-size: 12px; }
+  .gs4pb-float-approvals { max-height: 220px; overflow-y: auto; padding: 0 6px; }
+  .gs4pb-plan-current td { background: #fff8e1; }
+  .gs4pb-plan .panel-heading strong { font-weight: 600; }
+  .gs4pb-runlog table { font-size: 11px; margin-bottom: 4px; }
+  .gs4pb-runlog td, .gs4pb-runlog th { padding: 2px 4px !important; }
+"))
 
 
 # ── Full-page AI Assistant tab ────────────────────────────────────────────────
@@ -121,9 +863,29 @@ chatModuleUI <- function(id) {
     fluidRow(
       column(4,
         box(
+          width = 12, title = "Assistant Autonomy",
+          solidHeader = TRUE, status = "warning", collapsible = TRUE,
+          selectInput(
+            ns("autonomy_level"), label = NULL,
+            choices  = setNames(GS4PB_AUTONOMY_LEVELS,
+                                unname(GS4PB_AUTONOMY_LABELS[GS4PB_AUTONOMY_LEVELS])),
+            selected = "L1", width = "100%"
+          ),
+          uiOutput(ns("autonomy_note"))
+        ),
+        box(
           width = 12, title = "Pipeline Status",
           solidHeader = TRUE, status = "primary",
           uiOutput(ns("status_card"))
+        ),
+        # What the assistant and the user actually did this session — the
+        # answer to "what just ran?" without scrolling the transcript.
+        box(
+          width = 12, title = "Run Log",
+          solidHeader = TRUE, status = "info", collapsible = TRUE,
+          tags$div(class = "gs4pb-runlog", tableOutput(ns("run_log_table"))),
+          actionButton(ns("export_log"), icon("file-export"),
+                       label = "Export run log", class = "btn-xs btn-default")
         )
       ),
       column(8,
@@ -144,6 +906,9 @@ chatModuleUI <- function(id) {
             )
           ),
           shinychat::chat_ui(ns("chat"), height = "520px"),
+          # L2 proposals awaiting a decision (empty when there are none)
+          gs4pb_agent_css(),
+          uiOutput(ns("approvals")),
           # ── Image upload strip ──────────────────────────────────────────
           tags$div(
             style = "display:flex; align-items:flex-start; gap:6px; margin-top:4px;",
@@ -209,7 +974,7 @@ chatModuleUI <- function(id) {
   )
 }
 
-chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
+chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
   moduleServer(id, function(input, output, session) {
 
     # ── Staged image reactive ────────────────────────────────────────────────
@@ -238,80 +1003,79 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
       )
     })
 
-    # ── Message helpers ──────────────────────────────────────────────────────
-    # append_msg: shiny-chat-append-message (non-chunk).
-    #   Creates a fresh bubble even on an empty widget.
-    #   When turn$image is set, prepends a thumbnail inside the bubble.
-    #   Used by: sync observer, do_full_replay.
-    append_msg <- function(turn) {
-      display_content <- if (!is.null(turn$image)) {
-        paste0(
-          '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
-          ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
-          # Say when the app attached the plot rather than the user, so the
-          # thumbnail is not mistaken for something they uploaded.
-          if (isTRUE(turn$image$auto))
-            paste0("\n\n*<small>Attached automatically: the ME prediction plot on screen (",
-                   turn$image$filename, ")</small>*")
-          else "",
-          "\n\n", turn$content
-        )
-      } else {
-        turn$content
-      }
-      session$sendCustomMessage("shinyChatMessage", list(
-        id      = session$ns("chat"),
-        handler = "shiny-chat-append-message",
-        obj     = list(
-          role         = turn$role,
-          content      = display_content,
-          content_type = "markdown",
-          html_deps    = "[]",
-          chunk_type   = NULL,
-          operation    = NULL
-        )
-      ))
-    }
+    # ── Shared chat core ─────────────────────────────────────────────────────
+    # Conversation state, rendering and dispatch are identical in both chat
+    # widgets and live in makeChatCore(). Aliased locally so the observers
+    # below read the same as they did when the code was inline.
+    core           <- makeChatCore(session, ps, staged_img, actx)
+    do_full_replay <- core$do_full_replay
+    send_message   <- core$send_message
+    core$mount_approvals(input, output)
+    core$mount_events()                 # this widget only: see mount_events()
 
-    # fill_placeholder: shiny-chat-append-message-chunk (chunk handler).
-    #   Fills the empty assistant spinner placeholder that the browser creates
-    #   when the user presses Enter (shiny-chat-input-sent).
-    #   Used by: send_message async callback ONLY (placeholder always exists).
-    fill_placeholder <- function(turn) {
-      session$sendCustomMessage("shinyChatMessage", list(
-        id      = session$ns("chat"),
-        handler = "shiny-chat-append-message-chunk",
-        obj     = list(
-          role         = turn$role,
-          content      = turn$content,
-          content_type = "markdown",
-          html_deps    = "[]",
-          chunk_type   = NULL,
-          operation    = NULL
-        )
+    # ── Autonomy level ────────────────────────────────────────────────────────
+    # Announced in the transcript rather than changed silently, so the record
+    # always shows what the assistant was permitted to do at each point.
+    observeEvent(input$autonomy_level, {
+      lvl  <- input$autonomy_level
+      if (!lvl %in% GS4PB_AUTONOMY_LEVELS) return()
+      prev <- ps$autonomy_level
+      if (identical(lvl, prev)) return()
+      ps$autonomy_level <- lvl
+      ps$last_updated   <- Sys.time()
+      if (!is.null(ps$run_log))
+        rl_append(ps$run_log, "level_change", from = prev, to = lvl)
+      core$push_turn(list(
+        role    = "assistant",
+        content = paste0("*Autonomy set to **", GS4PB_AUTONOMY_LABELS[[lvl]],
+                         "**. ", GS4PB_AUTONOMY_DESCRIPTIONS[[lvl]], "*")
       ))
-    }
+    }, ignoreInit = TRUE)
 
-    # ── Sync observer: appends turns added by the OTHER module ───────────────
-    last_shown <- reactiveVal(0L)
-    observe({
-      turns <- ps$chat_history()
-      n     <- length(turns)
-      ls    <- shiny::isolate(last_shown())
-      if (n > ls) {
-        for (turn in turns[(ls + 1):n]) append_msg(turn)
-        last_shown(n)
+    # ── Run log ───────────────────────────────────────────────────────────────
+    output$run_log_table <- renderTable({
+      if (!is.null(ps$run_log_tick)) ps$run_log_tick()
+      log <- ps$run_log
+      if (is.null(log) || rl_length(log) == 0)
+        return(data.frame(what = "Nothing yet.", stringsAsFactors = FALSE))
+      df <- rl_as_df(log, n = 15)
+      df[rev(seq_len(nrow(df))), c("time", "kind", "what")]   # newest first
+    }, striped = TRUE, spacing = "xs", width = "100%", rownames = FALSE,
+       colnames = TRUE)
+
+    observeEvent(input$export_log, {
+      out_dir <- ps$output_dir
+      if (is.null(out_dir) || !nzchar(out_dir) || !dir.exists(out_dir)) {
+        showNotification("Set an output directory first (Home tab).",
+                         type = "warning", duration = 5)
+        return()
       }
+      if (is.null(ps$run_log) || rl_length(ps$run_log) == 0) {
+        showNotification("The run log is empty.", type = "warning", duration = 4)
+        return()
+      }
+      path <- file.path(out_dir, paste0("gs4pb_run_log_",
+                                        format(Sys.time(), "%Y%m%d_%H%M%S"), ".md"))
+      tryCatch({
+        rl_export(ps$run_log, path, output_dir = out_dir,
+                  autonomy_level = ps$autonomy_level)
+        showNotification(paste0("Run log saved: ", basename(path)),
+                         type = "message", duration = 6)
+      }, error = function(e)
+        showNotification(paste("Could not save the run log:", conditionMessage(e)),
+                         type = "error", duration = 8))
     })
 
-    # Helper: clear widget and replay all turns from shared history.
-    do_full_replay <- function() {
-      turns <- shiny::isolate(ps$chat_history())
-      n     <- length(turns)
-      last_shown(n)                           # advance first — sync observer stays idle
-      shinychat::chat_clear("chat")
-      for (turn in turns) append_msg(turn)
-    }
+    output$autonomy_note <- renderUI({
+      lvl <- ps$autonomy_level %||% "L1"
+      reach <- gs4pb_api_reachable()
+      tagList(
+        tags$p(tags$small(GS4PB_AUTONOMY_DESCRIPTIONS[[lvl]])),
+        if (!isTRUE(reach$ok))
+          tags$p(tags$small(class = "text-danger",
+                            tags$strong("Assistant unavailable: "), reach$reason))
+      )
+    })
 
     # Status card
     output$status_card <- renderUI({
@@ -359,73 +1123,6 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
           tags$p(tags$strong("Output dir: "), tags$small(ps$output_dir))
       )
     })
-
-    # ── send_message ─────────────────────────────────────────────────────────
-    # Branches on whether an image is staged:
-    #   • No image → existing ellmer text-only path (unchanged)
-    #   • Image    → direct httr2 multimodal call; image embedded in bubble
-    send_message <- function(user_text) {
-      # Failsafe: emit an assistant turn so the spinner placeholder resolves and
-      # the input is re-enabled. Returning silently leaves the widget spinning
-      # with no explanation.
-      emit_error <- function(reason) {
-        showNotification(reason, type = "error", duration = 10)
-        err_turn <- list(role = "assistant",
-                         content = paste0("**AI Assistant unavailable.** ", reason))
-        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
-        ps$chat_history(new_h_err)
-        last_shown(length(new_h_err))
-        append_msg(err_turn)
-      }
-      if (is.null(ps$chat_client)) {
-        reason <- ps$chat_unavailable_reason
-        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
-        emit_error(reason)
-        return(invisible(NULL))
-      }
-      ctx       <- buildPipelineContext(ps)
-      full      <- paste0(ctx, "\n\nUser question: ", user_text)
-      img       <- shiny::isolate(staged_img())
-      # Nothing uploaded → attach the ME GP plot the user is looking at, if any,
-      # so questions about "this plot" are answered from the actual figure.
-      if (is.null(img)) img <- autoAttachPlot(ps)
-      user_turn <- list(role = "user", content = user_text, image = img)
-      new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
-      ps$chat_history(new_h)
-      last_shown(length(new_h))
-      staged_img(NULL)   # clear staged image after capture
-
-      on_response <- function(response) {
-        resp_turn <- list(role = "assistant", content = response)
-        new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
-        ps$chat_history(new_h2)
-        last_shown(length(new_h2))
-        append_msg(resp_turn)
-      }
-      on_error <- function(e) {
-        showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
-        err_turn <- list(role = "assistant",
-                         content = paste0("*Error communicating with Claude:* ", conditionMessage(e)))
-        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
-        ps$chat_history(new_h_err)
-        last_shown(length(new_h_err))
-        append_msg(err_turn)
-      }
-
-      # One path for text and images alike: ellmer keeps the conversation
-      # history, so an image turn no longer resets the conversation.
-      # Credential checks fire synchronously inside chat_async (before the
-      # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
-      fut <- tryCatch(
-        if (is.null(img)) ps$chat_client$chat_async(full)
-        else              ps$chat_client$chat_async(img_content(img), full),
-        error = function(e) {
-          emit_error(paste0("Could not start request: ", conditionMessage(e)))
-          NULL
-        }
-      )
-      if (!is.null(fut)) fut %...>% on_response %...!% on_error
-    }
 
     # ── Navigate to AI tab: replay history then trigger welcome if first time ─
     tab_welcome_done <- FALSE
@@ -507,7 +1204,11 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL)) {
       )
       body <- character(0)
       for (turn in turns) {
-        if (turn$role == "user") {
+        if (isTRUE(turn$event)) {
+          # An approval event: app-originated, shown on the user's side of the
+          # transcript but not something they typed.
+          body <- c(body, "## ⚙ Event", "", turn$content, "", "---", "")
+        } else if (turn$role == "user") {
           body <- c(body, "## \U0001f464 User", "", turn$content, "", "---", "")
         } else {
           body <- c(body, "## \U0001f916 Assistant", "", turn$content, "", "---", "")
@@ -656,6 +1357,9 @@ floatingChatUI <- function(id) {
         class = "gs4pb-float-body",
         shinychat::chat_ui(ns("chat"), height = "360px")
       ),
+      # L2 proposals awaiting a decision (empty when there are none)
+      gs4pb_agent_css(),
+      uiOutput(ns("approvals"), class = "gs4pb-float-approvals"),
       # Shortcut bar
       tags$div(
         class = "gs4pb-float-shortcuts",
@@ -681,7 +1385,7 @@ floatingChatUI <- function(id) {
   )
 }
 
-floatingChatServer <- function(id, ps) {
+floatingChatServer <- function(id, ps, actx = NULL) {
   moduleServer(id, function(input, output, session) {
 
     # ── Staged image reactive (floating) ────────────────────────────────────
@@ -710,137 +1414,14 @@ floatingChatServer <- function(id, ps) {
       )
     })
 
-    # ── Message helpers (same pattern as chatModuleServer) ───────────────────
-    append_msg <- function(turn) {
-      display_content <- if (!is.null(turn$image)) {
-        paste0(
-          '<img class="gs4pb-chat-img" src="data:', turn$image$mime,
-          ';base64,', turn$image$b64, '" alt="', turn$image$filename, '">',
-          # Say when the app attached the plot rather than the user, so the
-          # thumbnail is not mistaken for something they uploaded.
-          if (isTRUE(turn$image$auto))
-            paste0("\n\n*<small>Attached automatically: the ME prediction plot on screen (",
-                   turn$image$filename, ")</small>*")
-          else "",
-          "\n\n", turn$content
-        )
-      } else {
-        turn$content
-      }
-      session$sendCustomMessage("shinyChatMessage", list(
-        id      = session$ns("chat"),
-        handler = "shiny-chat-append-message",
-        obj     = list(
-          role         = turn$role,
-          content      = display_content,
-          content_type = "markdown",
-          html_deps    = "[]",
-          chunk_type   = NULL,
-          operation    = NULL
-        )
-      ))
-    }
-
-    fill_placeholder <- function(turn) {
-      session$sendCustomMessage("shinyChatMessage", list(
-        id      = session$ns("chat"),
-        handler = "shiny-chat-append-message-chunk",
-        obj     = list(
-          role         = turn$role,
-          content      = turn$content,
-          content_type = "markdown",
-          html_deps    = "[]",
-          chunk_type   = NULL,
-          operation    = NULL
-        )
-      ))
-    }
-
-    # ── Sync observer: appends turns added by the OTHER module ───────────────
-    last_shown <- reactiveVal(0L)
-    observe({
-      turns <- ps$chat_history()
-      n     <- length(turns)
-      ls    <- shiny::isolate(last_shown())
-      if (n > ls) {
-        for (turn in turns[(ls + 1):n]) append_msg(turn)
-        last_shown(n)
-      }
-    })
-
-    # Helper: clear widget and replay all turns from shared history.
-    do_full_replay <- function() {
-      turns <- shiny::isolate(ps$chat_history())
-      n     <- length(turns)
-      last_shown(n)
-      shinychat::chat_clear("chat")
-      for (turn in turns) append_msg(turn)
-    }
-
-    # ── send_message ─────────────────────────────────────────────────────────
-    send_message <- function(user_text) {
-      # Failsafe: emit an assistant turn so the spinner placeholder resolves and
-      # the input is re-enabled. Returning silently leaves the widget spinning
-      # with no explanation.
-      emit_error <- function(reason) {
-        showNotification(reason, type = "error", duration = 10)
-        err_turn <- list(role = "assistant",
-                         content = paste0("**AI Assistant unavailable.** ", reason))
-        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
-        ps$chat_history(new_h_err)
-        last_shown(length(new_h_err))
-        append_msg(err_turn)
-      }
-      if (is.null(ps$chat_client)) {
-        reason <- ps$chat_unavailable_reason
-        if (is.null(reason) || !nzchar(reason)) reason <- "AI Assistant is not initialised."
-        emit_error(reason)
-        return(invisible(NULL))
-      }
-      ctx       <- buildPipelineContext(ps)
-      full      <- paste0(ctx, "\n\nUser question: ", user_text)
-      img       <- shiny::isolate(staged_img())
-      # Nothing uploaded → attach the ME GP plot the user is looking at, if any,
-      # so questions about "this plot" are answered from the actual figure.
-      if (is.null(img)) img <- autoAttachPlot(ps)
-      user_turn <- list(role = "user", content = user_text, image = img)
-      new_h     <- c(shiny::isolate(ps$chat_history()), list(user_turn))
-      ps$chat_history(new_h)
-      last_shown(length(new_h))
-      staged_img(NULL)   # clear staged image after capture
-
-      on_response <- function(response) {
-        resp_turn <- list(role = "assistant", content = response)
-        new_h2    <- c(shiny::isolate(ps$chat_history()), list(resp_turn))
-        ps$chat_history(new_h2)
-        last_shown(length(new_h2))
-        append_msg(resp_turn)
-      }
-      on_error <- function(e) {
-        showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
-        err_turn <- list(role = "assistant",
-                         content = paste0("*Error communicating with Claude:* ", conditionMessage(e)))
-        new_h_err <- c(shiny::isolate(ps$chat_history()), list(err_turn))
-        ps$chat_history(new_h_err)
-        last_shown(length(new_h_err))
-        append_msg(err_turn)
-      }
-
-      if (is.null(img)) {
-        # Credential checks fire synchronously inside chat_async (before the
-        # promise is constructed), so they bypass %...!%. Wrap in tryCatch.
-        fut <- tryCatch(
-          ps$chat_client$chat_async(full),
-          error = function(e) {
-            emit_error(paste0("Could not start request: ", conditionMessage(e)))
-            NULL
-          }
-        )
-        if (!is.null(fut)) fut %...>% on_response %...!% on_error
-      } else {
-        call_claude_multimodal(full, img) %...>% on_response %...!% on_error
-      }
-    }
+    # ── Shared chat core ─────────────────────────────────────────────────────
+    # Conversation state, rendering and dispatch are identical in both chat
+    # widgets and live in makeChatCore(). Aliased locally so the observers
+    # below read the same as they did when the code was inline.
+    core           <- makeChatCore(session, ps, staged_img, actx)
+    do_full_replay <- core$do_full_replay
+    send_message   <- core$send_message
+    core$mount_approvals(input, output)
 
     # ── On float open: replay history then trigger welcome if first time ──────
     float_welcome_done <- FALSE

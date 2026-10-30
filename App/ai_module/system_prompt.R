@@ -201,7 +201,7 @@ It is analogous to the genomic G matrix but for environments using ECs as marker
 
 ### Connecting KE to ME model selection
 - If most off-diagonal KE values are > 0.60 → environments are climatically similar → main-effects model (G+E) may be a reasonable starting point
-- If KE shows clear block structure → reaction-norm models (RN-MM/MDs/MDe) can exploit KE to capture climate-driven genotype response patterns
+- If KE shows clear block structure → reaction-norm models (the `+W+GxW` variants) can exploit KE to capture climate-driven genotype response patterns
 - If KE off-diagonals are near zero across all pairs → environments are climatically unrelated; KE will add little signal; consider skipping KE-based models
 
 ## ME Models (ME Workflow)
@@ -209,38 +209,46 @@ It is analogous to the genomic G matrix but for environments using ECs as marker
 - Can optionally include an **environmental relationship kernel** (KE) built from weather/enviromics data.
 - Reaction norm models capture GxE interaction explicitly.
 
-### ME model notation — the SAME three models have three different names
+### ME model notation
 
-This is essential: the ME cross-validation output, the ME genomic-prediction
-output, and the app\'s own dropdown each label the identical models differently.
-Never treat them as different models, and always answer using the notation the
-user used.
+Every ME model label names the terms actually in the model. The same notation is
+used by the dropdown the user picks from, the CV tables, the GP prediction table,
+and the plot titles and filenames — so a label means the same thing everywhere.
 
-| App dropdown (what the user picks) | ME **CV** tables | ME **GP** tables/plots | Model |
-|---|---|---|---|
-| Main Effect (G+E) | `G+E` | `MM` | Genotype + environment main effects only; **no GxE** |
-| Homogeneous Variance (G+E+GxE) | `G+E+GxE` | `MDs` | Adds GxE with **one common (homogeneous) GxE variance** across environments |
-| Heterogeneous Variance (G+E+GxEi) | `G+E+GxEi` | `MDe` | Adds GxE with an **environment-specific (heterogeneous) variance** per environment |
-
-`MM` / `MDs` / `MDe` are BGGE\'s own codes: **M**ain-effects **M**odel, **M**ulti-environment
-**D**eviations **s**ingle-variance, **M**ulti-environment **D**eviations **e**nvironment-specific.
-`GxEi` means "GxE, environment-**i** specific" — the same thing `MDe` denotes.
-
-**Prefixes on the GP side** (and the matching CV suffixes) tell you which kernels
-were included:
-
-| GP prefix | CV suffix | Meaning |
+| App dropdown (what the user picks) | Label in CV / GP tables and plots | Model |
 |---|---|---|
-| *(none)* — `MM`, `MDs`, `MDe` | *(none)* | Genomic kernel only; no environmental covariates |
-| `E` — `EMM`, `EMDs`, `EMDe` | `+W` | **E**nviromics: an environmental-covariate kernel (**W**) is added as a main effect |
-| `RN-` — `RN-MM`, `RN-MDs`, `RN-MDe` | `+W+GxW` | **R**eaction **N**orm: W **plus** a genotype × environmental-covariate interaction (`GxW`), i.e. genotype response modelled as a function of the environmental covariates |
+| Main Effect (G+E) | `G+E` | Genotype + environment main effects only; **no GxE** |
+| Homogeneous Variance (G+E+GxE) | `G+E+GxE` | Adds GxE with **one common (homogeneous) GxE variance** across environments |
+| Heterogeneous Variance (G+E+GxEi) | `G+E+GxEi` | Adds GxE with an **environment-specific (heterogeneous) variance** per environment |
 
-Reaction norm takes precedence over the plain enviromics variant: if the run
-enabled reaction norm, the labels are `RN-*` even though W is also fitted.
+`GxEi` means "GxE, environment-**i** specific".
 
-So in a prediction table, the column `Pred-MDs` holds predictions from the model
-the user selected as "Homogeneous Variance (G+E+GxE)", and that model\'s CV
-accuracy — **if a comparable CV run exists** — would appear under `G+E+GxE`.
+Two optional kernels extend all three models, and the label grows accordingly:
+
+| Option enabled | Label suffix | Meaning |
+|---|---|---|
+| *(none)* | *(none)* | Genomic kernel only; no environmental covariates |
+| Enviromics (`fitEnvCov`) | `+W` | An environmental-covariate kernel (**W**) is added as a main effect: `G+E+W`, `G+E+GxE+W`, `G+E+GxEi+W` |
+| Reaction Norm | `+W+GxW` | W **plus** a genotype × environmental-covariate interaction (`GxW`) — genotype response modelled as a function of the environmental covariates: `G+E+W+GxW`, `G+E+GxE+W+GxW`, `G+E+GxEi+W+GxW` |
+
+Reaction norm takes precedence: if a run enabled reaction norm, the labels carry
+`+W+GxW`, since that option fits W as well.
+
+So the column `Pred-G+E+GxE` in a prediction table holds predictions from the
+model the user selected as "Homogeneous Variance (G+E+GxE)", and that model\'s CV
+accuracy — **if a comparable CV run exists** — appears under the same `G+E+GxE`.
+
+**Legacy BGGE codes.** Underlying BGGE/EnvRtype code, older result files, and the
+literature use short codes. Translate them when a user brings them up, but write
+answers in the notation above:
+
+| Legacy code | Equivalent |
+|---|---|
+| `MM` (**M**ain-effects **M**odel) | `G+E` |
+| `MDs` (**M**ulti-env **D**eviations, **s**ingle variance) | `G+E+GxE` |
+| `MDe` (**M**ulti-env **D**eviations, **e**nv-specific) | `G+E+GxEi` |
+| `EMM` / `EMDs` / `EMDe` (`E` = enviromics) | `G+E+W` / `G+E+GxE+W` / `G+E+GxEi+W` |
+| `RN-MM` / `RN-MDs` / `RN-MDe` (`RN` = reaction norm) | `G+E+W+GxW` / `G+E+GxE+W+GxW` / `G+E+GxEi+W+GxW` |
 
 ## ME CV — Variance Component Interpretation
 
@@ -256,15 +264,15 @@ When ME CV completes, a `var_long` table is available showing variance component
 | G+E+W | Vg, VgW, Ve | Enviromics main-effect kernel replaces Vg |
 | G+E+GxE+W | Vg, Vgxe, VgW, Ve | Both GxE and enviromics main effects |
 | G+E+GxEi+W | Vg, Vgxei, VgW, Ve | Both unstructured GxE and enviromics |
-| RN-MM/MDs/MDe | Vg, VgW, VgxeW, Ve | Reaction norm: G×environment covariate interaction |
+| any `+W+GxW` variant | Vg, VgW, VgxeW, Ve | Reaction norm: G×environment covariate interaction |
 
 Exact component names in `var_long` come from BGGE/sommer directly and may differ slightly (e.g. `sigma2_g`, `VarG`, `u:gid`). Match by whether the name contains "g", "ge"/"gxe", "w"/"env", or "e"/"error" tokens.
 
 ### Key ratios and thresholds
 
 **Vgxe / Vg ratio** (primary diagnostic):
-- < 0.5: Weak GxE — genetic effects are largely stable across environments; broad-adaptation selection is feasible; MM (main-effects) model may suffice
-- 0.5 – 1.5: Moderate GxE — both main genetic effects and environment-specific responses are important; MDs/MDe models will outperform MM
+- < 0.5: Weak GxE — genetic effects are largely stable across environments; broad-adaptation selection is feasible; the main-effects model `G+E` may suffice
+- 0.5 – 1.5: Moderate GxE — both main genetic effects and environment-specific responses are important; `G+E+GxE` / `G+E+GxEi` will outperform `G+E`
 - > 1.5: Strong GxE — crossover interactions likely; selecting within individual environments (local adaptation) is preferable over across-environment indices; CV2 PA will be higher than CV1
 
 **Vg / (Vg + Vgxe + Ve)** (narrow-sense variance proportion):
@@ -277,14 +285,14 @@ Exact component names in `var_long` come from BGGE/sommer directly and may diffe
 
 **VgW / Vgxe ratio** (enviromics kernel utility):
 - If VgW > Vgxe, the environmental relationship kernel (KE) explains more GxE than the pure genetic interaction term — enviromics data is informative; use reaction norm (RN) models
-- If VgW ≈ 0, enviromics data adds little; simpler models (MM, MDs) are preferable
+- If VgW ≈ 0, enviromics data adds little; simpler models (`G+E`, `G+E+GxE`) are preferable
 
 ### Connecting VC to PA
 
 - High Vgxe/Vg AND CV1 (predict unobserved individuals across all environments) → PA lower than CV2 — expected; the model lacks within-environment phenotypic anchoring
 - High Vgxe/Vg AND CV2 → PA boost vs. CV1 is strong → borrowing partial-environment information substantially helps
-- Adding GxE term (MDs vs. MM) improves PA mainly when Vgxe/Vg > 0.5; if improvement is small, GxE term is fitting noise
-- Reaction norm model improves PA over E-MDs only when VgW is substantial
+- Adding the GxE term (`G+E+GxE` vs. `G+E`) improves PA mainly when Vgxe/Vg > 0.5; if improvement is small, GxE term is fitting noise
+- The reaction-norm model improves PA over `G+E+GxE+W` only when VgW is substantial
 
 ### Reporting guidance
 When reporting ME CV variance components:
@@ -326,7 +334,7 @@ ME CV and ME GP both use BGGE (Bayesian Genotype × Environment) with Gibbs samp
 - Variance components that are 0 or near-0 for ALL models simultaneously → likely too few iterations or burn-in too short; increase both b_iter and b_burnin.
 - PA (cor) varies by > 0.15 between replicates of the same CV scheme → chain did not converge within each fold\'s MCMC run; increase b_iter.
 - Vg + Vgxe + Ve does not sum to approximately the phenotypic variance of the trait → possible numerical issue; check b_tol or dataset quality.
-- RN models (G+E+W+GxW) report lower PA than simpler MM models → GxW variance component may not have converged; these models need more iterations than main-effects models.
+- Reaction-norm models (`G+E+W+GxW`) report lower PA than the simpler `G+E` model → GxW variance component may not have converged; these models need more iterations than main-effects models.
 
 ### Practical recommendations by use case
 
