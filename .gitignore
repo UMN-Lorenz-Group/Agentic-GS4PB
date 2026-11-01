@@ -55,3 +55,12 @@ lib.phase
 # only on the local machine and are not backed up by this repository.
 AGENTIC_BIOINFORMATICS_LIT_REVIEW.md
 GS4PB_AGENTIC_AI_ARCHITECTURE.md
+
+# Internal notes and agent instructions kept out of the remote by request,
+# removed there in 3217a69 and d492667. Both files stay in the working tree.
+# CLAUDE.md is Claude Code's project-instruction file, so ignoring it means a
+# fresh clone gets no project instructions; the copy in GS4PBAppDockCyVAI is
+# identical and still tracked there.
+BUGS_AND_FIXES_multimodal_chat.md
+BUGS_AND_FIXES_*.md
+CLAUDE.md
