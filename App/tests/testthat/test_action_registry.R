@@ -342,7 +342,9 @@ test_that("app.R's ctx supplies every fact the registry can ask for", {
 
   from <- grep("step_ctx_obj <- step_ctx\\(", src)
   skip_if(length(from) == 0, "step_ctx_obj not wired in app.R yet")
-  block <- paste(src[from[1]:min(from[1] + 60L, length(src))], collapse = "\n")
+  # Window large enough to hold the whole get = switch(...) body; it grows by a
+  # line or two every time a fact is added.
+  block <- paste(src[from[1]:min(from[1] + 90L, length(src))], collapse = "\n")
 
   unhandled <- GS4PB_CTX_FACTS[!vapply(GS4PB_CTX_FACTS,
     function(f) grepl(paste0("\\b", f, "\\b\\s*="), block), logical(1))]
@@ -465,4 +467,24 @@ test_that("enviromics steps chain on their facts", {
   ctx2 <- fake_ctx(facts = list(loc_coords_loaded = TRUE, ec_data_ready = TRUE))
   expect_true(check_step("ec_fetch", ctx2)$ok)
   expect_true(check_step("env_kernel", ctx2)$ok)
+})
+
+test_that("app.R attaches an executor to every step except load_vcf", {
+  # `reg$typo$run <- f` adds a new list element instead of failing, so a
+  # mistyped id leaves the real step unwired and the assistant refuses it with
+  # NOT_WIRED. app.R asserts this at server start too; here it fails at test
+  # time instead of on the next boot.
+  skip_unless_registry()
+  app <- file.path(APP_ROOT, "app.R")
+  skip_if_not(file.exists(app), "app.R not found")
+  src <- paste(readLines(app, warn = FALSE), collapse = "\n")
+
+  wired <- vapply(names(gs4pb_registry()), function(id)
+    grepl(paste0("reg$", id, "$run <-"), src, fixed = TRUE), logical(1))
+
+  # load_vcf needs the browser file chooser, which is why it is declared
+  # agent_runnable = FALSE rather than left to fail at run time.
+  expect_equal(names(wired)[!wired], "load_vcf",
+               info = paste("steps with no executor in app.R:",
+                            paste(names(wired)[!wired], collapse = ", ")))
 })

@@ -525,7 +525,10 @@ propose_plan_from_args <- function(args, actx) {
 
   plan_validate(new_plan(NULL, args$goal %||% "", steps),
                 actx$step_ctx, actx$registry,
-                budget_left = budget_left, deadline_left = deadline_left)
+                budget_left = budget_left, deadline_left = deadline_left,
+                # So a step whose class always needs its own approval is
+                # refused here rather than halting the plan it is inside.
+                policy = pol)
 }
 
 # ── Registration + governor enforcement ──────────────────────────────────────
