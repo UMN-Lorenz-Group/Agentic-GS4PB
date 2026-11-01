@@ -319,12 +319,32 @@ run_step <- function(step_id, ctx, overrides = list(),
                             paste0("Step '", step_id, "' has no executor yet."),
                             "Ask the user to run it from its tab.",
                             chk$params)))
+  # A step whose executor reads a reactive that is not ready yet signals
+  # shiny.silent.error, whose message is the empty string. Caught by a bare
+  # `error =` handler that reported "could not be started: " with nothing after
+  # the colon, which told nobody anything and halted the plan. The silent case
+  # is "not ready", not a failure, so it gets its own handler and its own code.
+  # It is listed first because shiny.silent.error inherits from error and
+  # tryCatch takes the first matching handler.
   res <- tryCatch(step$run(chk$params, ctx),
-                  error = function(e)
+                  shiny.silent.error = function(e)
+                    step_fail(step_id, "NOT_READY",
+                              paste0("The step's tab is still waiting on data: ",
+                                     "a required input or an upstream result is ",
+                                     "not available yet."),
+                              "Open the step's tab, check its inputs, then run it again.",
+                              chk$params),
+                  error = function(e) {
+                    msg <- conditionMessage(e)
                     step_fail(step_id, "RUN_ERROR",
-                              paste0("The step could not be started: ",
-                                     conditionMessage(e)),
-                              NULL, chk$params))
+                              if (nzchar(msg))
+                                paste0("The step could not be started: ", msg)
+                              else
+                                paste0("The step could not be started and gave no ",
+                                       "reason, which usually means a missing input ",
+                                       "or an upstream result the tab needs."),
+                              NULL, chk$params)
+                  })
   record(res)
 }
 

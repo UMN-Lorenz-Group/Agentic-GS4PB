@@ -4,6 +4,86 @@
 # installed_packages <- renv::dependencies()$Package
 # lapply(installed_packages, library, character.only = TRUE)
  
+
+### Parallel backend ######################################################
+#
+# FORK on Linux/macOS; PSOCK on Windows, which has no fork.
+#
+# PSOCK workers start as fresh R processes with the DEFAULT library path. Inside
+# a callr worker — whose .libPaths() points at the project/renv library — they
+# therefore cannot load doParallel, and foreach fails with
+# "object '.doSnowGlobals' not found". That is why Windows used to fall back to
+# registerDoSEQ() and run cross-validation on a single core.
+#
+# Exporting .libPaths() to each worker and loading the backend packages there
+# fixes it, so Windows now runs in parallel too. Verified on Windows R 4.6.0
+# inside callr: a PSOCK child does not inherit the parent's project library,
+# and does once these clusterCall()s have run.
+#
+# Every failure path degrades to sequential rather than erroring, so a machine
+# that cannot start a cluster still completes the run.
+#
+# Returns a zero-argument teardown function; register it with on.exit().
+registerGSParallel <- function(n_cores = NULL,
+                               packages = c("foreach", "doParallel")) {
+  if (!requireNamespace("doParallel", quietly = TRUE) ||
+      !requireNamespace("foreach", quietly = TRUE)) {
+    foreach::registerDoSEQ()
+    return(invisible(function() NULL))
+  }
+
+  if (is.null(n_cores))
+    n_cores <- min(max(parallel::detectCores() - 1L, 1L), 10L)
+  n_cores <- max(as.integer(n_cores), 1L)
+  if (n_cores == 1L) {
+    foreach::registerDoSEQ()
+    return(invisible(function() NULL))
+  }
+
+  if (.Platform$OS.type == "unix") {
+    doParallel::registerDoParallel(n_cores)
+    return(invisible(function() {
+      doParallel::stopImplicitCluster()
+      # stopImplicitCluster() stops the workers but leaves foreach registered
+      # against them: getDoParWorkers() keeps reporting the old count and the
+      # next %dopar% in this process dispatches to a dead cluster. The old
+      # on.exit(stopImplicitCluster()) had the same gap. Both platforms now end
+      # up sequential-but-usable, so teardown means the same thing either way.
+      foreach::registerDoSEQ()
+    }))
+  }
+
+  # Windows and any other platform without fork.
+  libs <- .libPaths()
+  cl <- tryCatch(parallel::makePSOCKcluster(n_cores), error = function(e) NULL)
+  if (is.null(cl)) {
+    foreach::registerDoSEQ()
+    return(invisible(function() NULL))
+  }
+
+  ok <- tryCatch({
+    parallel::clusterCall(cl, function(p) .libPaths(p), libs)
+    parallel::clusterCall(cl, function(pkgs) {
+      for (p in pkgs)
+        suppressPackageStartupMessages(requireNamespace(p, quietly = TRUE))
+      TRUE
+    }, packages)
+    TRUE
+  }, error = function(e) FALSE)
+
+  if (!isTRUE(ok)) {
+    tryCatch(parallel::stopCluster(cl), error = function(e) NULL)
+    foreach::registerDoSEQ()
+    return(invisible(function() NULL))
+  }
+
+  doParallel::registerDoParallel(cl)
+  invisible(function() {
+    tryCatch(parallel::stopCluster(cl), error = function(e) NULL)
+    foreach::registerDoSEQ()
+  })
+}
+
 ### Genotypic Data Loading Functions 
   
 ###########################################################################################  
@@ -2273,16 +2353,11 @@ getMTCVR <- function(Data_Table_Num_Filt_List, trait, nTraits, k, nIter, CVMet,
     stop("CVMet must be 'CV1' or 'CV2'.")
   }
 
-  # Parallel backend — FORK on Linux (numeric registerDoParallel works inside callr);
-  # PSOCK inside callr on Windows causes .doSnowGlobals errors, so fall back to sequential.
+  # Parallel backend: FORK on Linux, PSOCK with the parent's libraries exported
+  # on Windows. See registerGSParallel() at the top of this file.
   library(doParallel); library(foreach)
-  n_cores <- min(max(detectCores() - 1, 1), 10)
-  if (.Platform$OS.type == "unix") {
-    registerDoParallel(n_cores)
-    on.exit(stopImplicitCluster(), add = TRUE)
-  } else {
-    registerDoSEQ()   # sequential on Windows — PSOCK inside callr hits .doSnowGlobals
-  }
+  stop_parallel <- registerGSParallel()
+  on.exit(stop_parallel(), add = TRUE)
 
   task_results <- foreach(
     j        = seq_len(nrow(idx)),
@@ -8218,15 +8293,10 @@ getME_CV <- function(DT_1_Filt_List,genoDat_List,traits,KG=NULL,KE=NULL,CVMet,fa
 library(doParallel)
  library(foreach)
 
-# Parallel backend — FORK on Linux (numeric registerDoParallel works inside callr);
-# PSOCK inside callr on Windows causes .doSnowGlobals errors, so fall back to sequential.
-n_cores <- min(max(detectCores() - 1, 1), 10)
-if (.Platform$OS.type == "unix") {
-  registerDoParallel(n_cores)
-  on.exit(stopImplicitCluster(), add = TRUE)
-} else {
-  registerDoSEQ()   # sequential on Windows — PSOCK inside callr hits .doSnowGlobals
-}
+# Parallel backend: FORK on Linux, PSOCK with the parent's libraries exported
+# on Windows. See registerGSParallel() at the top of this file.
+stop_parallel <- registerGSParallel()
+on.exit(stop_parallel(), add = TRUE)
 
 # figure out folds per replication (robust even if they vary)
 nFolds_by_rep <- vapply(Dat_Out$DT_masked, length, integer(1))

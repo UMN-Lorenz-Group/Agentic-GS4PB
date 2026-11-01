@@ -2249,6 +2249,58 @@ server <- function(input,output,session){
   jobs_tick <- reactiveVal(0)
   jobs      <- makeJobManager(tick = jobs_tick, run_log = run_log)
 
+  # ── Completion signals for UI-gated steps ──────────────────────────────────
+  # The filter / impute chain computes inside eventReactive(input$<Button>), so
+  # the agent runs those steps by clicking the button (see runUIStep() below)
+  # and then has to be told when the work finished.
+  #
+  # Deliberately a plain environment and not a reactiveVal: these are read from
+  # the job poller, which must neither take a reactive dependency on them nor
+  # need a reactive context to look at them.
+  uiStepSignals <- new.env(parent = emptyenv())
+
+  uiStepSeq <- function(step_id) {
+    cur <- uiStepSignals[[step_id]]
+    if (is.null(cur)) 0L else cur$n
+  }
+
+  # Called by a button observer once its work has finished, either way.
+  uiStepDone <- function(step_id, ok = TRUE, reason = NULL) {
+    uiStepSignals[[step_id]] <- list(n = uiStepSeq(step_id) + 1L,
+                                     ok = isTRUE(ok), reason = reason)
+    invisible(NULL)
+  }
+
+  # A stand-in for a callr process, for work that runs in the Shiny session
+  # rather than in a worker. jm_poll_once() only ever calls is_alive() and
+  # get_result() on a job's process, so the job manager carries one of these
+  # without needing to know it is not a real process.
+  #
+  # "Still alive" means the sequence number has not moved since the click. A
+  # deadline is enforced so a step whose observer never reports — because an
+  # upstream req() stopped it quietly — fails with a timeout the user can read,
+  # instead of leaving the plan waiting forever.
+  uiStepProc <- function(step_id, from, timeout_s = 600) {
+    started <- Sys.time()
+    list(
+      is_alive = function() {
+        if (!identical(uiStepSeq(step_id), from)) return(FALSE)
+        as.numeric(difftime(Sys.time(), started, units = "secs")) < timeout_s
+      },
+      get_result = function() {
+        sig <- uiStepSignals[[step_id]]
+        if (is.null(sig) || identical(uiStepSeq(step_id), from))
+          stop("the step did not report completion within ", timeout_s,
+               " seconds; open its tab to see where it stopped")
+        if (!isTRUE(sig$ok))
+          stop(if (is.null(sig$reason)) "the step reported a failure" else sig$reason)
+        TRUE
+      },
+      kill = function() invisible(NULL),
+      get_exit_status = function() 0L
+    )
+  }
+
   # The parameters that actually produced each step's latest result, recorded
   # when its job settles. The pipeline-state observers below used to read the
   # widgets at that moment instead — correct only while buttons were the sole
@@ -2283,35 +2335,50 @@ server <- function(input,output,session){
   app_registry <- local({
     reg <- gs4pb_registry()
 
-    # -- genotype processing (synchronous; parameters come from the tab) -----
-    reg$filter_sites$run <- function(params, ctx) {
-      ok <- filterSitesStats()
-      if (!isTRUE(ok))
-        return(step_fail("filter_sites", "FILTER_FAILED",
-                         "The site filter produced no table.",
-                         "Check the site-count and MAF values on the Filter tab."))
-      step_ok("filter_sites", params, kind = "sync",
-              message = paste0("Sites filtered (min count ", params$siteMinCnt,
-                               ", MAF ", params$MAF, ")."))
+    # -- genotype processing: UI-gated steps ----------------------------------
+    #
+    # filter_sites, filter_taxa and impute are driven by
+    # eventReactive(input$<Button>), so their work only happens when the button
+    # is actually clicked. The executors used to call the downstream stats
+    # function directly, which read an eventReactive that had never fired: that
+    # signals a Shiny silent error whose message is empty, so a plan halted at
+    # step 1 with "could not be started: " and nothing after the colon.
+    #
+    # So the executor clicks the tab's own button instead. The button remains
+    # the single code path that does the work, whether a person or the agent
+    # pressed it. Because the click only queues an input event, the step cannot
+    # report "done" on return — it hands back a job ticket, and the observer
+    # signals completion through uiStepDone() below. That is what makes the plan
+    # runner wait for the step, since it waits only on kind = "job".
+    runUIStep <- function(step_id, input_id, params, message, timeout_s = 600) {
+      from <- uiStepSeq(step_id)
+      shinyjs::click(input_id)
+      ticket <- jm_submit(
+        jobs, step_id, uiStepProc(step_id, from, timeout_s), params = params,
+        on_done = function(job) {
+          recordRunParams(step_id, job$params)
+          if (!identical(job$status, "done"))
+            reportStepRefusal(step_id,
+                              result = step_fail(step_id, "STEP_FAILED", job$reason))
+        })
+      step_ok(step_id, params, kind = "job", ticket = ticket, message = message)
     }
-    reg$filter_taxa$run <- function(params, ctx) {
-      ok <- filterTaxaStats()
-      if (!isTRUE(ok))
-        return(step_fail("filter_taxa", "FILTER_FAILED",
-                         "The taxa filter produced no table.",
-                         "Check the minimum-not-missing value on the Filter tab."))
-      step_ok("filter_taxa", params, kind = "sync",
-              message = paste0("Taxa filtered (min not missing ", params$minNotMissing, ")."))
-    }
-    reg$impute$run <- function(params, ctx) {
-      GenoImp(imputeGenotypes())
-      if (!isTRUE(publishImputation()))
-        return(step_fail("impute", "IMPUTE_FAILED",
-                         "Imputation produced no genotype table.",
-                         "Check the imputation settings on the Impute tab."))
-      step_ok("impute", params, kind = "sync",
-              message = paste0("Genotypes imputed (", params$method, ")."))
-    }
+
+    reg$filter_sites$run <- function(params, ctx)
+      runUIStep("filter_sites", "FilterSites", params,
+                paste0("Filtering sites (min count ", params$siteMinCnt,
+                       ", MAF ", params$MAF, ")."))
+    reg$filter_taxa$run <- function(params, ctx)
+      runUIStep("filter_taxa", "FilterTaxa", params,
+                paste0("Filtering taxa (min not missing ",
+                       params$minNotMissing, ")."))
+
+    # Imputation is the slow one of the three, and AlphaPlantImpute slower than
+    # LDKNNI, so it gets a longer deadline before the ticket is called lost.
+    reg$impute$run <- function(params, ctx)
+      runUIStep("impute", "Impute", params,
+                paste0("Imputing genotypes (", params$method, ")."),
+                timeout_s = 3600)
 
     # -- SE workflow ----------------------------------------------------------
     reg$se_merge$run <- function(params, ctx) {
@@ -3139,9 +3206,19 @@ server <- function(input,output,session){
     invisible(!is.null(GenoFilt1_DF()))
   }
 
-  observeEvent(input$FilterSites, withStepError("Filter 1 statistics", {
-    filterSitesStats()
-  }))
+  # The signal is registered with on.exit so it fires however the body leaves,
+  # including the quiet stop withStepError() re-raises for a req() that is not
+  # satisfied. Without that, an agent-clicked step would wait out its full
+  # deadline instead of failing as soon as the button gave up.
+  observeEvent(input$FilterSites, {
+    ok <- FALSE
+    on.exit(uiStepDone("filter_sites", ok,
+                       if (isTRUE(ok)) NULL else
+                         "the site filter produced no table"), add = TRUE)
+    ok <- isTRUE(withStepError("Filter 1 statistics", {
+      filterSitesStats()
+    }))
+  })
   
 ### Test output 
 # Periodically read the file and update the UI
@@ -3193,9 +3270,15 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
     invisible(!is.null(GenoFilt2_DF()))
   }
 
-  observeEvent(input$FilterTaxa,withStepError("Filter 2 statistics", {
-    filterTaxaStats()
-  }))
+  observeEvent(input$FilterTaxa, {
+    ok <- FALSE
+    on.exit(uiStepDone("filter_taxa", ok,
+                       if (isTRUE(ok)) NULL else
+                         "the taxa filter produced no table"), add = TRUE)
+    ok <- isTRUE(withStepError("Filter 2 statistics", {
+      filterTaxaStats()
+    }))
+  })
   
 ### Test output 
 # Periodically read the file and update the UI
@@ -3296,9 +3379,20 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
     invisible(TRUE)
   }
 
-  observeEvent(input$Impute, withStepError("Imputation statistics", {
-    publishImputation()
-  }))
+  # Completion for the agent's `impute` step is signalled here rather than in
+  # the observer above: imputation counts as finished once the genotype table
+  # has actually been published, which is what publishImputation() reports.
+  # Both observers watch the same button and Shiny runs them in creation order,
+  # so this one sees the genotypes the earlier one produced.
+  observeEvent(input$Impute, {
+    ok <- FALSE
+    on.exit(uiStepDone("impute", ok,
+                       if (isTRUE(ok)) NULL else
+                         "imputation produced no genotype table"), add = TRUE)
+    ok <- isTRUE(withStepError("Imputation statistics", {
+      publishImputation()
+    }))
+  })
   
   ### Test output 
   ## Periodically read the file and update the UI
