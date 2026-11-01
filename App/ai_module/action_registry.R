@@ -123,7 +123,10 @@ GS4PB_CTX_FACTS <- c(
   "se_data_ready",     # logical  — checkSTData(): merged and SE-shaped
   "mt_data_ready",     # logical  — checkMTData(): merged with >1 trait
   "ec_data_ready",     # logical  — enviromics covariates have been fetched
-  "loc_coords_loaded"  # logical  — a location-coordinates file is loaded
+  "loc_coords_loaded", # logical  — a location-coordinates file is loaded
+  "kin_qc_done",       # logical  — the Kinship tab's QC filter has been run
+  "kin_table_ready",   # logical  — the genotype table the Kinship tab will filter exists
+  "pc_table_ready"     # logical  — the genotype table PCA is set to analyse exists
 )
 
 ctx_get <- function(ctx, name) {
@@ -319,12 +322,32 @@ run_step <- function(step_id, ctx, overrides = list(),
                             paste0("Step '", step_id, "' has no executor yet."),
                             "Ask the user to run it from its tab.",
                             chk$params)))
+  # A step whose executor reads a reactive that is not ready yet signals
+  # shiny.silent.error, whose message is the empty string. Caught by a bare
+  # `error =` handler that reported "could not be started: " with nothing after
+  # the colon, which told nobody anything and halted the plan. The silent case
+  # is "not ready", not a failure, so it gets its own handler and its own code.
+  # It is listed first because shiny.silent.error inherits from error and
+  # tryCatch takes the first matching handler.
   res <- tryCatch(step$run(chk$params, ctx),
-                  error = function(e)
+                  shiny.silent.error = function(e)
+                    step_fail(step_id, "NOT_READY",
+                              paste0("The step's tab is still waiting on data: ",
+                                     "a required input or an upstream result is ",
+                                     "not available yet."),
+                              "Open the step's tab, check its inputs, then run it again.",
+                              chk$params),
+                  error = function(e) {
+                    msg <- conditionMessage(e)
                     step_fail(step_id, "RUN_ERROR",
-                              paste0("The step could not be started: ",
-                                     conditionMessage(e)),
-                              NULL, chk$params))
+                              if (nzchar(msg))
+                                paste0("The step could not be started: ", msg)
+                              else
+                                paste0("The step could not be started and gave no ",
+                                       "reason, which usually means a missing input ",
+                                       "or an upstream result the tab needs."),
+                              NULL, chk$params)
+                  })
   record(res)
 }
 
@@ -375,11 +398,34 @@ pc_pheno_se <- need_fact(
 )
 
 # ── The registry ─────────────────────────────────────────────────────────────
-# Genotype processing, the SE:ST / SE:MT / ME workflows, and — as contracts
-# without executors for now — training-set optimisation, PCA, the G matrix and
-# enviromics. A contract without an executor still gives the assistant its
-# parameters, preconditions and tab, for describe / prefill / navigate.
+# Genotype processing, the SE:ST / SE:MT / ME workflows, training-set
+# optimisation, PCA, the G matrix and enviromics. Every step here is now
+# executable except load_vcf, which needs the browser's own file chooser: it
+# keeps its contract so the assistant can describe it, check it and send the
+# user to the right tab, and is declared agent_runnable = FALSE so a plan that
+# names it is turned down with that reason rather than "no executor".
 gs4pb_registry <- function() {
+  # Declared once and used both as kin_qc's parameters and as its
+  # params-on-screen contract, so the two cannot drift apart. Seven widgets is
+  # enough for a copy to go stale unnoticed.
+  kin_qc_params <- list(
+    p_enum("kinGenoSel", "Genotype table to QC-filter.",
+           choices = c("Raw", "Filtered 1", "Filtered 2", "Imputed"),
+           default = "Imputed", input_id = "kinGenoSel"),
+    p_num("maf", "Minimum minor allele frequency.",
+          default = 0.02, min = 0, max = 0.5, input_id = "kinMAF"),
+    p_num("markerCallRate", "Maximum missing proportion for a marker.",
+          default = 0.2, min = 0, max = 1, input_id = "kinMarkerCR"),
+    p_num("indCallRate", "Maximum missing proportion for an individual.",
+          default = 0.20, min = 0, max = 1, input_id = "kinIndCR"),
+    p_num("heterozygosity", "Maximum observed heterozygosity.",
+          default = 0.7, min = 0, max = 1, input_id = "kinHetero"),
+    p_num("Fis", "Maximum absolute inbreeding coefficient.",
+          default = 1, min = 0, max = 1, input_id = "kinFis"),
+    p_bool("impute", "Impute the genotypes still missing after filtering.",
+           default = TRUE, input_id = "kinImpute")
+  )
+
   steps <- list(
 
     # -- Genotype processing ---------------------------------------------------
@@ -570,7 +616,7 @@ gs4pb_registry <- function() {
       )
     ),
 
-    # -- Contracts without executors (describe / prefill / navigate only) ------
+    # -- Training-set optimisation, PCA, kinship, enviromics -------------------
 
     gs4pb_step(
       id = "ts_optim", title = "Optimise the training population (STPGA)",
@@ -581,11 +627,34 @@ gs4pb_registry <- function() {
         p_str("optCriteria", "Optimisation criterion (PEVMEAN2, CDMEAN2, ...).",
               default = "PEVMEAN2", input_id = "optCriteria")
       ),
-      notes = "Started from its tab for now; the assistant can set the parameters and take the user there.",
+      notes = paste("The candidate population is drawn by a reactive over the tab's",
+                    "own widget, so this step runs with the values on screen; set",
+                    "them with set_parameters first."),
       preconditions = list(
-        need_fact("SE_NOT_MERGED", "se_data_ready",
-                  "Training-set optimisation needs merged SE data.",
-                  "Run the 'se_merge' step first.")
+        # Either SE shape will do: the single-trait comparison for one trait,
+        # the multi-trait one for several. This is what the tab's own
+        # checkSEData() guard tested, with a reason attached.
+        precond("SE_NOT_MERGED",
+                function(params, ctx)
+                  isTRUE(ctx_get(ctx, "se_data_ready")) ||
+                  isTRUE(ctx_get(ctx, "mt_data_ready")),
+                "Training-set optimisation needs merged SE data.",
+                "Run the 'se_merge' step first."),
+        precond("SELECT_EXCEEDS_CANDIDATES",
+                function(params, ctx) {
+                  if (absent(params$noCandidates) || absent(params$noToSelect))
+                    return(TRUE)
+                  if (params$noToSelect < params$noCandidates) return(TRUE)
+                  paste0("The training population to select is ", params$noToSelect,
+                         " but the candidate population is only ", params$noCandidates,
+                         "; there would be nothing left to predict.")
+                },
+                "The training population must be smaller than the candidate population.",
+                "Lower 'Training Population Size', or raise 'Candidate Population Size'."),
+        pc_params_on_screen(list(
+          p_int("noCandidates", "", input_id = "noCandidates", default = NULL),
+          p_int("noToSelect", "", input_id = "noToSelect", default = 100),
+          p_str("optCriteria", "", input_id = "optCriteria", default = "PEVMEAN2")))
       )
     ),
 
@@ -598,8 +667,39 @@ gs4pb_registry <- function() {
                default = "Imputed", input_id = "pcGenoSel"),
         p_int("nPCs", "Number of PCs to compute.", default = 2, min = 2, max = 20, input_id = "nPCsComp")
       ),
-      notes = "Started from its tab for now.",
-      preconditions = list(pc_vcf_loaded)
+      notes = "Runs with the values on the PC Analysis tab; set them with set_parameters first.",
+      preconditions = list(
+        pc_vcf_loaded,
+        # The tab analyses whichever table pcGenoSel names, and defaults to
+        # "Imputed" — which does not exist until the impute step has run. Left
+        # unchecked the observer's req() stops quietly and the step reports only
+        # that something upstream was missing.
+        need_fact("NO_PC_TABLE", "pc_table_ready",
+                  "The genotype table selected for PC analysis has not been produced yet.",
+                  "Pick a table that exists in 'Select Genotype Table', or run the step that makes it."),
+        pc_params_on_screen(list(
+          p_enum("pcGenoSel", "", choices = c("Raw", "Filtered 1", "Filtered 2", "Imputed"),
+                 input_id = "pcGenoSel", default = "Imputed"),
+          p_int("nPCs", "", input_id = "nPCsComp", default = 2)))
+      )
+    ),
+
+    gs4pb_step(
+      id = "kin_qc", title = "QC-filter markers for the kinship matrix",
+      class = "compute_cheap", tab = "genoKinship", cost_minutes = 2,
+      params = kin_qc_params,
+      notes = paste("Step 1 of the Genomic Kinship tab. Produces the cleaned marker",
+                    "matrix the G matrix is estimated from, so it is not an optional",
+                    "extra: run it before 'gmat'. Runs with the values on the tab."),
+      preconditions = list(
+        pc_vcf_loaded,
+        # Same shape as pc_analysis: the tab filters whichever table kinGenoSel
+        # names, and defaults to "Imputed", which only exists after imputation.
+        need_fact("NO_KIN_TABLE", "kin_table_ready",
+                  "The genotype table selected for kinship QC has not been produced yet.",
+                  "Pick a table that exists in 'Select Genotype Table', or run the step that makes it."),
+        pc_params_on_screen(kin_qc_params)
+      )
     ),
 
     gs4pb_step(
@@ -610,19 +710,49 @@ gs4pb_registry <- function() {
                choices = c("VanRaden", "Yang", "Legarra", "Price"),
                default = "VanRaden", input_id = "kinGmethod")
       ),
-      notes = "Started from its tab for now.",
-      preconditions = list(pc_vcf_loaded)
+      notes = paste("Runs with the method on the Kinship tab; set it with set_parameters",
+                    "first. Re-estimating G discards any deduplicated or fine-tuned G."),
+      preconditions = list(
+        pc_vcf_loaded,
+        # getGmat() is given kinQCResult()$M.clean, so QC filtering is not
+        # optional — it is where the marker matrix comes from.
+        need_fact("NO_KIN_QC", "kin_qc_done",
+                  "The kinship QC filter has not been run, so there is no cleaned marker matrix.",
+                  "Run the 'kin_qc' step first."),
+        pc_params_on_screen(list(
+          p_enum("method", "", choices = c("VanRaden", "Yang", "Legarra", "Price"),
+                 input_id = "kinGmethod", default = "VanRaden")))
+      )
     ),
 
     gs4pb_step(
       id = "ec_fetch", title = "Fetch environmental covariates (NASA POWER)",
       class = "external", tab = "EnvrData", cost_minutes = 3,
-      notes = paste("Downloads weather data for the uploaded location coordinates;",
-                    "leaves the machine, so it is always confirmed. Started from its tab for now."),
+      notes = paste("Downloads weather data for the uploaded location coordinates.",
+                    "It leaves the machine, so it is confirmed with the user at every",
+                    "autonomy level and cannot be part of a plan: run it on its own",
+                    "first, then plan the steps that follow. The date range comes from",
+                    "the two date pickers on the tab, which the assistant cannot set —",
+                    "ask the user to choose them."),
       preconditions = list(
         need_fact("NO_LOC_COORDS", "loc_coords_loaded",
                   "No location-coordinates file has been uploaded.",
-                  "Upload the coordinates CSV on the 'Enviromics Data' tab.")
+                  "Upload the coordinates CSV on the 'Enviromics Data' tab."),
+        # Both pickers default to today, so an untouched tab would fetch a single
+        # day for every location — a request to NASA POWER that costs real time
+        # and returns nothing a kernel can use.
+        precond("BAD_DATE_RANGE",
+                function(params, ctx) {
+                  from <- ctx$input("startDate"); to <- ctx$input("endDate")
+                  if (absent(from) || absent(to)) return(TRUE)
+                  from <- as.Date(from); to <- as.Date(to)
+                  if (is.na(from) || is.na(to)) return(TRUE)
+                  if (to > from) return(TRUE)
+                  paste0("The weather window starts on ", from, " and ends on ", to,
+                         ", so there is no growing season to download.")
+                },
+                "The end date is not after the start date.",
+                "Set the start and end dates on the 'Enviromics Data' tab to span the season.")
       )
     ),
 
@@ -634,11 +764,15 @@ gs4pb_registry <- function() {
                default = "raw", input_id = "processWth"),
         p_bool("GaussKE", "Use a Gaussian kernel.", default = FALSE, input_id = "GaussKE")
       ),
-      notes = "Started from its tab for now.",
+      notes = "Runs with the values on the Env. Kinship tab; set them with set_parameters first.",
       preconditions = list(
         need_fact("NO_EC_DATA", "ec_data_ready",
                   "No environmental covariates have been fetched yet.",
-                  "Run 'ec_fetch' first.")
+                  "Run 'ec_fetch' first."),
+        pc_params_on_screen(list(
+          p_enum("processWth", "", choices = c("raw", "processed", "both"),
+                 input_id = "processWth", default = "raw"),
+          p_bool("GaussKE", "", input_id = "GaussKE", default = FALSE)))
       )
     ),
 

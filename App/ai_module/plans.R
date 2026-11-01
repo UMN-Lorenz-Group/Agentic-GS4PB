@@ -74,7 +74,16 @@ plan_fail <- function(code, reason, fix = NULL, step_index = NULL)
 #
 # `budget_left` (minutes) and `deadline_left` (minutes) come from the governor's
 # world; NULL means unlimited.
-plan_validate <- function(plan, ctx, registry, budget_left = NULL, deadline_left = NULL) {
+#
+# `policy` is the governor's current policy. When supplied, each step's action
+# class is judged as it will be judged inside a running plan, and a class that
+# cannot reach `auto` there is refused now. Without this a plan containing
+# ec_fetch became a card the user approved and then halted at that step with
+# "now needs per-action approval", which reads as though the level had been
+# lowered — `external` is never auto at any level, by design, because the
+# request leaves the machine.
+plan_validate <- function(plan, ctx, registry, budget_left = NULL, deadline_left = NULL,
+                          policy = NULL) {
   n <- length(plan$steps)
   if (n == 0L) return(plan_fail("EMPTY_PLAN", "The plan has no steps."))
   if (n > GS4PB_PLAN_MAX_STEPS)
@@ -100,6 +109,23 @@ plan_validate <- function(plan, ctx, registry, budget_left = NULL, deadline_left
       return(plan_fail("NOT_WIRED",
                        paste0("Step ", i, " (", step$id, ") cannot be started by the assistant in this version."),
                        "Leave it out and ask the user to run it from its tab.", i))
+    if (!is.null(policy) && exists("autonomy_check", mode = "function")) {
+      cls <- step$class %||% "compute_heavy"
+      av  <- autonomy_check(policy, cls, step$cost_minutes %||% 0,
+                            list(plan_active = TRUE))
+      if (!identical(av$verdict, "auto")) {
+        # A `confirm` verdict carries no reason of its own — nothing is wrong,
+        # the class simply always asks. Say that rather than ending on a colon.
+        why <- if (!is.null(av$reason) && nzchar(av$reason)) av$reason
+               else paste0("at autonomy ", av$level %||% "this level", ", ",
+                           class_phrase(cls), " is always confirmed with the user.")
+        return(plan_fail("NEEDS_OWN_APPROVAL",
+                         paste0("Step ", i, " (", step$title,
+                                ") cannot run as part of a plan: ", why),
+                         paste0("Leave it out of the plan and run it on its own with run_step('",
+                                step$id, "'), which asks the user directly."), i))
+      }
+    }
     if (identical(step$class, "compute_heavy")) {
       if (step$id %in% seen_heavy)
         return(plan_fail("DUPLICATE_HEAVY",

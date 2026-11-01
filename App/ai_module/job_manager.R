@@ -285,3 +285,23 @@ classify_me_gebv_result <- function(result) {
     return(list(ok = FALSE, reason = "Prediction produced an empty table."))
   list(ok = TRUE)
 }
+
+# Training-set optimisation returns list(comparisons, Train_STPGA, Train_Random).
+# The worker returns NULL instead whenever STPGA or the random draw came back
+# empty, and it reaches that point having exited cleanly — so without this the
+# job settles as "done" and the tab then subscripts NULL.
+classify_ts_optim_result <- function(result) {
+  if (is.null(result))
+    return(list(ok = FALSE,
+                reason = paste("Optimisation produced no training sets. STPGA or the",
+                               "random draw returned nothing, usually because the",
+                               "candidate population is too small for the requested",
+                               "training population size.")))
+  if (!is.list(result) || length(result) < 3L)
+    return(list(ok = FALSE,
+                reason = "Optimisation did not return the comparison table and both training sets."))
+  if (is.null(result[[1]]))
+    return(list(ok = FALSE,
+                reason = "Optimisation returned no cross-validation comparison."))
+  list(ok = TRUE)
+}

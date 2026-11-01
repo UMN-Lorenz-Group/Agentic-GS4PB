@@ -479,3 +479,35 @@ test_that("retry event text and context lines tell the model its options", {
   expect_match(plan_context_lines(p)[1], "FAILED: worker died")
   expect_match(plan_event_text(p, "retrying", p$steps[[1]], extra = "k=3"), "with k=3")
 })
+
+test_that("a step that always needs its own approval is kept out of plans up front", {
+  skip_unless_plans()
+  # `external` is "confirm" at every level, by design: the request leaves the
+  # machine. The runner only ever accepts "auto", so before this check a plan
+  # containing ec_fetch became a card the user approved and then halted at that
+  # step saying it "now needs per-action approval" — as though the autonomy
+  # level had been lowered underneath them.
+  w   <- fake_world(facts = me_ready(loc_coords_loaded = TRUE))
+  reg <- w$actx$registry
+  reg$ec_fetch$run <- function(params, ctx)
+    step_ok("ec_fetch", params, kind = "sync", message = "fetched")
+  chk <- function(steps, policy = autonomy_policy("L4"))
+    plan_validate(new_plan("P", "g", steps), w$actx$step_ctx, reg, policy = policy)
+
+  res <- chk(list("ec_fetch"))
+  expect_identical(res$code, "NEEDS_OWN_APPROVAL")
+  expect_false(grepl(": *$", res$reason))
+  expect_match(res$reason, "always confirmed with the user")
+  expect_match(res$fix, "run_step('ec_fetch')", fixed = TRUE)
+  expect_identical(res$step_index, 1L)
+
+  # Caught wherever it sits, not only at step 1.
+  expect_identical(chk(list("me_cv", "ec_fetch"))$code, "NEEDS_OWN_APPROVAL")
+
+  # Heavy compute is auto *inside* a plan, which is the whole point of L3, so
+  # this check must not catch it.
+  expect_true(chk(list("me_cv"))$ok)
+
+  # Callers that pass no policy keep the previous behaviour.
+  expect_true(chk(list("ec_fetch"), policy = NULL)$ok)
+})

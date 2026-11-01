@@ -2204,6 +2204,12 @@ server <- function(input,output,session){
       # Enviromics
       ec_data_ready      = .fact(!is.null(envData())),
       loc_coords_loaded  = .fact(!is.null(LocCoords())),
+      # Genetic data analysis. The G matrix is estimated from the QC-filtered
+      # marker matrix, and PCA from whichever table pcGenoSel names — so both
+      # depend on a result the tab produced earlier, not just on the VCF.
+      kin_qc_done        = .fact(!is.null(kinQCResult())),
+      kin_table_ready    = .fact(!is.null(kinGenoTable())),
+      pc_table_ready     = .fact(!is.null(pcGenoTable())),
       NULL
     )
   )
@@ -2249,6 +2255,58 @@ server <- function(input,output,session){
   jobs_tick <- reactiveVal(0)
   jobs      <- makeJobManager(tick = jobs_tick, run_log = run_log)
 
+  # ── Completion signals for UI-gated steps ──────────────────────────────────
+  # The filter / impute chain computes inside eventReactive(input$<Button>), so
+  # the agent runs those steps by clicking the button (see runUIStep() below)
+  # and then has to be told when the work finished.
+  #
+  # Deliberately a plain environment and not a reactiveVal: these are read from
+  # the job poller, which must neither take a reactive dependency on them nor
+  # need a reactive context to look at them.
+  uiStepSignals <- new.env(parent = emptyenv())
+
+  uiStepSeq <- function(step_id) {
+    cur <- uiStepSignals[[step_id]]
+    if (is.null(cur)) 0L else cur$n
+  }
+
+  # Called by a button observer once its work has finished, either way.
+  uiStepDone <- function(step_id, ok = TRUE, reason = NULL) {
+    uiStepSignals[[step_id]] <- list(n = uiStepSeq(step_id) + 1L,
+                                     ok = isTRUE(ok), reason = reason)
+    invisible(NULL)
+  }
+
+  # A stand-in for a callr process, for work that runs in the Shiny session
+  # rather than in a worker. jm_poll_once() only ever calls is_alive() and
+  # get_result() on a job's process, so the job manager carries one of these
+  # without needing to know it is not a real process.
+  #
+  # "Still alive" means the sequence number has not moved since the click. A
+  # deadline is enforced so a step whose observer never reports — because an
+  # upstream req() stopped it quietly — fails with a timeout the user can read,
+  # instead of leaving the plan waiting forever.
+  uiStepProc <- function(step_id, from, timeout_s = 600) {
+    started <- Sys.time()
+    list(
+      is_alive = function() {
+        if (!identical(uiStepSeq(step_id), from)) return(FALSE)
+        as.numeric(difftime(Sys.time(), started, units = "secs")) < timeout_s
+      },
+      get_result = function() {
+        sig <- uiStepSignals[[step_id]]
+        if (is.null(sig) || identical(uiStepSeq(step_id), from))
+          stop("the step did not report completion within ", timeout_s,
+               " seconds; open its tab to see where it stopped")
+        if (!isTRUE(sig$ok))
+          stop(if (is.null(sig$reason)) "the step reported a failure" else sig$reason)
+        TRUE
+      },
+      kill = function() invisible(NULL),
+      get_exit_status = function() 0L
+    )
+  }
+
   # The parameters that actually produced each step's latest result, recorded
   # when its job settles. The pipeline-state observers below used to read the
   # widgets at that moment instead — correct only while buttons were the sole
@@ -2283,35 +2341,88 @@ server <- function(input,output,session){
   app_registry <- local({
     reg <- gs4pb_registry()
 
-    # -- genotype processing (synchronous; parameters come from the tab) -----
-    reg$filter_sites$run <- function(params, ctx) {
-      ok <- filterSitesStats()
-      if (!isTRUE(ok))
-        return(step_fail("filter_sites", "FILTER_FAILED",
-                         "The site filter produced no table.",
-                         "Check the site-count and MAF values on the Filter tab."))
-      step_ok("filter_sites", params, kind = "sync",
-              message = paste0("Sites filtered (min count ", params$siteMinCnt,
-                               ", MAF ", params$MAF, ")."))
+    # -- genotype processing: UI-gated steps ----------------------------------
+    #
+    # filter_sites, filter_taxa and impute are driven by
+    # eventReactive(input$<Button>), so their work only happens when the button
+    # is actually clicked. The executors used to call the downstream stats
+    # function directly, which read an eventReactive that had never fired: that
+    # signals a Shiny silent error whose message is empty, so a plan halted at
+    # step 1 with "could not be started: " and nothing after the colon.
+    #
+    # So the executor clicks the tab's own button instead. The button remains
+    # the single code path that does the work, whether a person or the agent
+    # pressed it. Because the click only queues an input event, the step cannot
+    # report "done" on return — it hands back a job ticket, and the observer
+    # signals completion through uiStepDone() below. That is what makes the plan
+    # runner wait for the step, since it waits only on kind = "job".
+    runUIStep <- function(step_id, input_id, params, message, timeout_s = 600) {
+      from <- uiStepSeq(step_id)
+      shinyjs::click(input_id)
+      ticket <- jm_submit(
+        jobs, step_id, uiStepProc(step_id, from, timeout_s), params = params,
+        on_done = function(job) {
+          recordRunParams(step_id, job$params)
+          if (!identical(job$status, "done"))
+            reportStepRefusal(step_id,
+                              result = step_fail(step_id, "STEP_FAILED", job$reason))
+        })
+      step_ok(step_id, params, kind = "job", ticket = ticket, message = message)
     }
-    reg$filter_taxa$run <- function(params, ctx) {
-      ok <- filterTaxaStats()
-      if (!isTRUE(ok))
-        return(step_fail("filter_taxa", "FILTER_FAILED",
-                         "The taxa filter produced no table.",
-                         "Check the minimum-not-missing value on the Filter tab."))
-      step_ok("filter_taxa", params, kind = "sync",
-              message = paste0("Taxa filtered (min not missing ", params$minNotMissing, ")."))
-    }
-    reg$impute$run <- function(params, ctx) {
-      GenoImp(imputeGenotypes())
-      if (!isTRUE(publishImputation()))
-        return(step_fail("impute", "IMPUTE_FAILED",
-                         "Imputation produced no genotype table.",
-                         "Check the imputation settings on the Impute tab."))
-      step_ok("impute", params, kind = "sync",
-              message = paste0("Genotypes imputed (", params$method, ")."))
-    }
+
+    reg$filter_sites$run <- function(params, ctx)
+      runUIStep("filter_sites", "FilterSites", params,
+                paste0("Filtering sites (min count ", params$siteMinCnt,
+                       ", MAF ", params$MAF, ")."))
+    reg$filter_taxa$run <- function(params, ctx)
+      runUIStep("filter_taxa", "FilterTaxa", params,
+                paste0("Filtering taxa (min not missing ",
+                       params$minNotMissing, ")."))
+
+    # Imputation is the slow one of the three, and AlphaPlantImpute slower than
+    # LDKNNI, so it gets a longer deadline before the ticket is called lost.
+    reg$impute$run <- function(params, ctx)
+      runUIStep("impute", "Impute", params,
+                paste0("Imputing genotypes (", params$method, ")."),
+                timeout_s = 3600)
+
+    # -- Genetic data analysis and enviromics: more UI-gated steps ------------
+    #
+    # PCA, the G matrix, the weather download and the environmental kernel all
+    # compute inside observeEvent(input$<Button>) over the tab's own widgets,
+    # with no callr worker and no reactive the executor could force. So they go
+    # through the same click-and-wait contract as the filter chain: the button
+    # stays the only code path, and the observer reports back with uiStepDone().
+    reg$pc_analysis$run <- function(params, ctx)
+      runUIStep("pc_analysis", "RunPCA", params,
+                paste0("Running PC analysis on the ", params$pcGenoSel,
+                       " table (", params$nPCs, " PCs)."))
+
+    # kin_qc produces the cleaned marker matrix gmat is estimated from, so
+    # wiring gmat without it would leave the chain needing a human click
+    # anyway.
+    reg$kin_qc$run <- function(params, ctx)
+      runUIStep("kin_qc", "RunKinQC", params,
+                paste0("QC-filtering the ", params$kinGenoSel,
+                       " table for kinship (MAF ", params$maf, ")."))
+
+    reg$gmat$run <- function(params, ctx)
+      runUIStep("gmat", "RunGmat", params,
+                paste0("Estimating the G matrix (", params$method, ")."))
+
+    # NASA POWER is a network round trip for every location, and a long season
+    # over many sites is minutes rather than seconds, so this gets its own
+    # deadline. `external` means the governor confirms it at every level.
+    reg$ec_fetch$run <- function(params, ctx)
+      runUIStep("ec_fetch", "getEnvData", params,
+                "Downloading environmental covariates from NASA POWER.",
+                timeout_s = 1800)
+
+    reg$env_kernel$run <- function(params, ctx)
+      runUIStep("env_kernel", "getEnvK", params,
+                paste0("Building the environmental kinship matrix (",
+                       if (isTRUE(params$GaussKE)) "Gaussian" else "linear",
+                       " kernel, ", params$processWth, " covariates)."))
 
     # -- SE workflow ----------------------------------------------------------
     reg$se_merge$run <- function(params, ctx) {
@@ -2328,10 +2439,11 @@ server <- function(input,output,session){
 
     # Heavy SE/MT steps: the launch functions build the callr worker exactly as
     # the old eventReactives did, with the tunables taken from `params`.
-    submitSE <- function(step_id, proc, temp_file, params, on_ok, msg_val, done_msg, done_flag, label) {
+    submitSE <- function(step_id, proc, temp_file, params, on_ok, msg_val, done_msg,
+                         done_flag, label, classify = NULL) {
       force(proc)   # launch first: it sets the temp file the next argument reads
       ticket <- jm_submit(
-        jobs, step_id, proc, temp_file, params = params,
+        jobs, step_id, proc, temp_file, params = params, classify = classify,
         on_done = function(job) {
           txt <- jm_log(jobs, job$ticket)
           done_flag(TRUE)
@@ -2370,6 +2482,22 @@ server <- function(input,output,session){
                on_ok = gpOutputListMT, msg_val = MTGPMssg,
                done_msg = "Computations completed", done_flag = processComplete7b,
                label = paste0("SE multi-trait genomic prediction (", params$GPModelMT, ")"))
+
+    # Training-set optimisation returns three things, so its on_ok fans the
+    # worker's list out into the reactiveVals the tab reads. The worker returns
+    # NULL when STPGA or the random draw came back empty — a run that exited
+    # cleanly having produced nothing — which classify_ts_optim_result() turns
+    # into a failure with a reason instead of an error inside the poller.
+    reg$ts_optim$run <- function(params, ctx)
+      submitSE("ts_optim", launchTSOptim(params), temp_file4b(), params,
+               on_ok = function(res) {
+                 TSOptOutputTab(res[[1]]); Train_STPGA(res[[2]]); Train_Random(res[[3]])
+               },
+               msg_val = SEOptTSMssg, done_msg = "Computations completed",
+               done_flag = processComplete4b, classify = classify_ts_optim_result,
+               label = paste0("Training-population optimisation (select ",
+                              params$noToSelect, " of ", params$noCandidates,
+                              ", ", paste(params$optCriteria, collapse = "/"), ")"))
 
     # Synchronous: the merge runs in this process in a couple of seconds. The
     # Merge button's other observers only set tab messages and the ME-ready
@@ -2565,6 +2693,22 @@ server <- function(input,output,session){
       step_ok("me_gebv", params, kind = "job", ticket = ticket,
               message = "ME genomic prediction started.")
     }
+
+    # `reg$typo$run <- f` adds a new element rather than failing, so a mistyped
+    # step id above would leave the real step unwired and show up only as the
+    # assistant refusing it with NOT_WIRED at run time. Fail here instead.
+    declared <- names(gs4pb_registry())
+    stray <- setdiff(names(reg), declared)
+    if (length(stray))
+      stop("executors attached to unknown step id(s): ",
+           paste(stray, collapse = ", "), call. = FALSE)
+    # load_vcf is the deliberate exception: it needs the browser file chooser.
+    unwired <- setdiff(declared[vapply(reg[declared],
+                                       function(s) is.null(s$run), logical(1))],
+                       "load_vcf")
+    if (length(unwired))
+      stop("pipeline step(s) with no executor: ",
+           paste(unwired, collapse = ", "), call. = FALSE)
 
     reg
   })
@@ -3139,9 +3283,19 @@ server <- function(input,output,session){
     invisible(!is.null(GenoFilt1_DF()))
   }
 
-  observeEvent(input$FilterSites, withStepError("Filter 1 statistics", {
-    filterSitesStats()
-  }))
+  # The signal is registered with on.exit so it fires however the body leaves,
+  # including the quiet stop withStepError() re-raises for a req() that is not
+  # satisfied. Without that, an agent-clicked step would wait out its full
+  # deadline instead of failing as soon as the button gave up.
+  observeEvent(input$FilterSites, {
+    ok <- FALSE
+    on.exit(uiStepDone("filter_sites", ok,
+                       if (isTRUE(ok)) NULL else
+                         "the site filter produced no table"), add = TRUE)
+    ok <- isTRUE(withStepError("Filter 1 statistics", {
+      filterSitesStats()
+    }))
+  })
   
 ### Test output 
 # Periodically read the file and update the UI
@@ -3193,9 +3347,15 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
     invisible(!is.null(GenoFilt2_DF()))
   }
 
-  observeEvent(input$FilterTaxa,withStepError("Filter 2 statistics", {
-    filterTaxaStats()
-  }))
+  observeEvent(input$FilterTaxa, {
+    ok <- FALSE
+    on.exit(uiStepDone("filter_taxa", ok,
+                       if (isTRUE(ok)) NULL else
+                         "the taxa filter produced no table"), add = TRUE)
+    ok <- isTRUE(withStepError("Filter 2 statistics", {
+      filterTaxaStats()
+    }))
+  })
   
 ### Test output 
 # Periodically read the file and update the UI
@@ -3296,9 +3456,20 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
     invisible(TRUE)
   }
 
-  observeEvent(input$Impute, withStepError("Imputation statistics", {
-    publishImputation()
-  }))
+  # Completion for the agent's `impute` step is signalled here rather than in
+  # the observer above: imputation counts as finished once the genotype table
+  # has actually been published, which is what publishImputation() reports.
+  # Both observers watch the same button and Shiny runs them in creation order,
+  # so this one sees the genotypes the earlier one produced.
+  observeEvent(input$Impute, {
+    ok <- FALSE
+    on.exit(uiStepDone("impute", ok,
+                       if (isTRUE(ok)) NULL else
+                         "imputation produced no genotype table"), add = TRUE)
+    ok <- isTRUE(withStepError("Imputation statistics", {
+      publishImputation()
+    }))
+  })
   
   ### Test output 
   ## Periodically read the file and update the UI
@@ -4032,21 +4203,32 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
 
   pcaResult <- reactiveVal(NULL)
 
-  observeEvent(input$RunPCA, withStepError("PC analysis", {
-    req(pcGenoTable())
-    withProgress(message="Running PC Analysis...", value=0, {
-      pcaResult(getGenoPC(pcGenoTable(), input$nPCsComp))
-    })
-    res <- pcaResult()
-    d   <- res$d
-    pct <- round(100 * d^2 / sum(d^2), 1)
-    ps$pc_results <- paste(
-      c(paste0("Individuals: ", nrow(res$pcDF)),
-        paste0("PCs computed: ", length(d)),
-        paste0("Variance explained (%) by PC: ",
-               paste(paste0("PC", seq_along(pct), "=", pct, "%"), collapse=", "))
-      ), collapse="\n")
-  }))
+  # The agent's pc_analysis executor clicks this button, so the observer has to
+  # report the outcome. Registered with on.exit for the same reason as the
+  # filter chain: a req() that is not satisfied leaves the body by a quiet stop,
+  # and a ticket that is never settled waits out its whole deadline.
+  observeEvent(input$RunPCA, {
+    ok <- FALSE
+    on.exit(uiStepDone("pc_analysis", ok,
+                       if (isTRUE(ok)) NULL else
+                         "PC analysis produced no components"), add = TRUE)
+    ok <- isTRUE(withStepError("PC analysis", {
+      req(pcGenoTable())
+      withProgress(message="Running PC Analysis...", value=0, {
+        pcaResult(getGenoPC(pcGenoTable(), input$nPCsComp))
+      })
+      res <- pcaResult()
+      d   <- res$d
+      pct <- round(100 * d^2 / sum(d^2), 1)
+      ps$pc_results <- paste(
+        c(paste0("Individuals: ", nrow(res$pcDF)),
+          paste0("PCs computed: ", length(d)),
+          paste0("Variance explained (%) by PC: ",
+                 paste(paste0("PC", seq_along(pct), "=", pct, "%"), collapse=", "))
+        ), collapse="\n")
+      !is.null(res) && length(d) > 0
+    }))
+  })
 
   pcaDF <- reactive({
     req(pcaResult())
@@ -5010,17 +5192,41 @@ temp_file4 <- reactiveVal('none')
 envData <- reactiveVal(NULL)
 
 
+# Clicked by the agent's ec_fetch executor. Every exit from this body is an
+# early return() — a missing coordinates file, a download that errored — so the
+# signal goes in on.exit and carries the reason the ticket should fail with.
 observeEvent(input$getEnvData,{
+  fail <- "no weather data was returned"
+  on.exit(uiStepDone("ec_fetch", is.null(fail), fail), add = TRUE)
   if (is.null(input$inFileLocCoord) ||
-      tools::file_ext(input$inFileLocCoord$datapath) != "csv") return()
+      tools::file_ext(input$inFileLocCoord$datapath) != "csv") {
+    fail <- "no location-coordinates CSV has been uploaded"
+    return()
+  }
   # Path for the temporary file
 # browser()
   temp_file4(tempfile())
-  if(!is.null(LocCoords())){
+  # Read the coordinates once, and survive a malformed CSV: LocCoords() calls
+  # read.csv(), which throws, and an unhandled error in an observer ends the
+  # whole Shiny session. The agent clicks this button now, so that path is
+  # reachable from a plan rather than only from a hand-picked bad file.
+  # shiny.silent.error first: it inherits from error, so listing it second would
+  # let the error handler claim an unmet req() and notify with an empty message.
+  coords <- tryCatch(LocCoords(),
+                     shiny.silent.error = function(e) NULL,
+                     error = function(e) {
+                       showNotification(
+                         paste0("Could not read the coordinates file: ",
+                                conditionMessage(e)),
+                         type = "error", duration = 15)
+                       NULL
+                     })
+  if(is.null(coords)) fail <- "the coordinates file could not be read"
+  if(!is.null(coords)){
     sink(temp_file4())
     envDat <- tryCatch({
       withProgress(message = 'Collecting Weather Data', value = 0, {
-        getEnvData(LocCoords(), startDate(), endDate())
+        getEnvData(coords, startDate(), endDate())
       })
     }, error = function(e) {
       showNotification(
@@ -5034,6 +5240,7 @@ observeEvent(input$getEnvData,{
 
     if (is.null(envDat)) return()
     envData(envDat)
+    fail <- NULL   # from here on the fetch succeeded; the summary below is cosmetic
     tryCatch({
       ec      <- envDat
       envs    <- unique(as.character(ec[["env"]]))
@@ -5091,8 +5298,14 @@ processWthDat <- reactive(input$processWth)
 
  
  EnvK <- reactiveVal(NULL)
+ # Clicked by the agent's env_kernel executor; the body already decides `ok`
+ # for itself, so the signal only has to be registered for both exits.
  observeEvent(input$getEnvK,{
    #browser()
+   ok <- FALSE
+   on.exit(uiStepDone("env_kernel", ok,
+                      if (isTRUE(ok)) NULL else
+                        "the environmental kernel could not be estimated"), add = TRUE)
    ok <- tryCatch({
      withProgress(message='Estimating Environmental Relationships',value=0,{
        EnvK(getEnvKernel(envData(), varSelect = processWthDat(), Gaussian = gaussVar()))
@@ -5337,17 +5550,22 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
 ###
  
   temp_file4b <- reactiveVal(NULL)
-  
-  rProcess4b <- eventReactive(input$Optimize,{
-    
-   # browser()
+
+  # Launch training-population optimisation through the action registry, as the
+  # SE and ME steps already do. Was an eventReactive paired with a per-second
+  # processStatus4b() poller that *also* assigned the result reactiveVals as a
+  # side effect, so the run only registered while its status text was on screen,
+  # and checkSEData() == FALSE produced one sentence sink()-ed into a temp file:
+  # no notification, no state, indistinguishable from a run that did nothing.
+  observeEvent(input$Optimize, {
+    res <- run_step("ts_optim", step_ctx_obj, source = "ui", registry = app_registry)
+    if (!isTRUE(res$ok)) reportStepRefusal("ts_optim", temp_file4b(), result = res)
+  })
+
+  launchTSOptim <- function(params) {
     temp_file4b(tempfile())
-    
-    
-    if(checkSEData()==TRUE){
-      
-    # Start the process in a separate R process
-    b <- callr::r_bg(function(getOptimalTS,getRandomTS,getTSComparisons,getTSComparisonsMT,predictionData,Trait,nTraits,noCandidates,nTrainToSelect,GAParameters,nSelTraits,TargetIDs,temp_file4b_path){
+    processComplete4b(FALSE)
+    callr::r_bg(function(getOptimalTS,getRandomTS,getTSComparisons,getTSComparisonsMT,predictionData,Trait,nTraits,noCandidates,nTrainToSelect,GAParameters,nSelTraits,TargetIDs,temp_file4b_path){
         
         library(bWGR)
         library(NAM)
@@ -5432,72 +5650,38 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
         predictionData = predictionData(),
         Trait=unlist(Trait()),
         nTraits= nTraits(),
-        noCandidates= noCandidates(),
-        nTrainToSelect = nTrainToSelect(),
-        GAParameters = reactiveValuesToList(GAParameters),
+        noCandidates= params$noCandidates,
+        nTrainToSelect = params$noToSelect,
+        # The tab's optimisation-criteria dropdown was read into a reactive and
+        # then never used: GAParameters$errorstat stayed at its hard-coded
+        # "PEVMEAN2" whatever the user chose, and the registry's optCriteria
+        # parameter would have been just as inert. errorstat is scalar, so the
+        # first selection wins. The default is PEVMEAN2 on both sides, so this
+        # changes nothing unless someone actually picked another criterion.
+        GAParameters = local({
+          ga <- reactiveValuesToList(GAParameters)
+          if (!is.null(params$optCriteria) && length(params$optCriteria))
+            ga$errorstat <- as.character(params$optCriteria)[1]
+          ga
+        }),
         nSelTraits=nSelTraits(),
         TargetIDs=TargetIDs(),
         temp_file4b_path = temp_file4b()
        ), stdout = temp_file4b(), stderr = temp_file4b())
- 
-    }else if(checkSEData()==FALSE){
-      
-      sink(temp_file4b())      
-      cat("Current data is not suitable for optimization of training sets.\n")
-      sink()
-      
-    }
-    
-  })
-  
-  
+  }
+
+
   SEOptTSMssg <- reactiveVal(NULL)
   TSOptOutputTab <- reactiveVal(NULL)
   Train_STPGA <- reactiveVal(NULL)
   Train_Random <- reactiveVal(NULL)
   processComplete4b <- reactiveVal(FALSE)
   
-  # Reactive expression to check process status and read temp file
-  processStatus4b <- reactive({
-    invalidateLater(1000, session) # Update every second
-    
-    if (!is.null(rProcess4b()) && rProcess4b()$is_alive()) {
-      if (file.exists(temp_file4b())) {
-        lines <- readLines(temp_file4b(), warn = FALSE)
-        return(paste(lines, collapse = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else if (!is.null(rProcess4b()) && !rProcess4b()$is_alive()) {
-      if (file.exists(temp_file4b())) {
-        lines <- readLines(temp_file4b(), warn = FALSE)
-        txt <- paste(lines, collapse = "\n")
-        processComplete4b(TRUE)
-		TSOptOutput <- rProcess4b()$get_result()
-        #TSOptOutputTab(rProcess4b()$get_result()) 
-		TSOptOutputTab(TSOptOutput[[1]]) 
-        Train_STPGA(TSOptOutput[[2]])
-		Train_Random(TSOptOutput[[3]])
-		SEOptTSMssg(paste(txt, "Computations completed", sep = "\n"))
-        return(paste(txt, "Computations completed", sep = "\n"))
-      } else {
-        return("Waiting for output...")
-      }
-    } else {
-      return("Error")
-    }
-  })
- 
-  
-  output$messageOptTS <- renderText({
-    processStatus4b()
-  })
-
-  # As with the AlphaPlantImpute panels: SEOptTSMssg() and processComplete4b()
-  # are written inside processStatus4b(), which only runs while this output
-  # renders. Hidden outputs are suspended, so an optimisation that finished
-  # while the user was on another tab was never registered.
-  outputOptions(output, "messageOptTS", suspendWhenHidden = FALSE)
+  # Pure reader: the job settles in the job manager's own poller, so the three
+  # result reactiveVals are set whether or not this tab is on screen. That also
+  # retires the suspendWhenHidden workaround this output needed, and one
+  # per-second timer per session.
+  output$messageOptTS <- renderJobStatus("ts_optim")
 
   # Training-population optimisation → AI state.
   #
@@ -5521,15 +5705,24 @@ output$messageMergedGenoME <- renderStatsText(mssgMergedGenoStatsOut)
                "The difference is what optimisation bought."))
     }, error = function(e) capture.output(print(tab)))
 
+    # ranWith(), not the widgets: the run that produced this table is the one to
+    # describe, and the tab may have been retuned since it was launched.
     ps$ts_opt_params <- tryCatch({
-      ga <- GAParameters
-      c(paste0("Candidate population size: ", noCandidates()),
-        paste0("Training population size selected: ", nTrainToSelect()),
+      ga  <- GAParameters
+      crit <- ranWith("ts_optim", "optCriteria",
+                      tryCatch(optimCriteria(), error = function(e) NULL))
+      c(paste0("Candidate population size: ",
+               ranWith("ts_optim", "noCandidates", noCandidates())),
+        paste0("Training population size selected: ",
+               ranWith("ts_optim", "noToSelect", nTrainToSelect())),
         paste0("Optimisation criterion: ",
-               tryCatch(optimCriteria(), error = function(e) "not recorded")),
+               if (is.null(crit) || !length(crit)) "not recorded"
+               else paste(crit, collapse = ", ")),
         paste0("GA: npop=", ga$npop, ", nelite=", ga$nelite,
                ", mutprob=", ga$mutprob, ", niterations=", ga$niterations,
-               ", errorstat=", ga$errorstat))
+               ", errorstat=",
+               if (is.null(crit) || !length(crit)) ga$errorstat
+               else as.character(crit)[1]))
     }, error = function(e) NULL)
 
     if (!is.null(SEOptTSMssg())) ps$ts_opt_status <- SEOptTSMssg()
@@ -7150,20 +7343,28 @@ output$emCVRME <- renderTable({
   })
 
   # Step 1: QC Filtering
-  observeEvent(input$RunKinQC, withStepError("Kinship QC filtering", {
-    req(kinGenoTable())
-    withProgress(message = "Running QC Filtering...", value = 0, {
-      kinQCResult(getQCFilteredM(
-        kinGenoTable(),
-        maf              = input$kinMAF,
-        marker.callrate  = input$kinMarkerCR,
-        ind.callrate     = input$kinIndCR,
-        heterozygosity   = input$kinHetero,
-        Fis              = input$kinFis,
-        impute           = input$kinImpute
-      ))
-    })
-  }))
+  # Clicked by the agent's kin_qc executor; see the note on RunPCA above.
+  observeEvent(input$RunKinQC, {
+    ok <- FALSE
+    on.exit(uiStepDone("kin_qc", ok,
+                       if (isTRUE(ok)) NULL else
+                         "QC filtering produced no marker matrix"), add = TRUE)
+    ok <- isTRUE(withStepError("Kinship QC filtering", {
+      req(kinGenoTable())
+      withProgress(message = "Running QC Filtering...", value = 0, {
+        kinQCResult(getQCFilteredM(
+          kinGenoTable(),
+          maf              = input$kinMAF,
+          marker.callrate  = input$kinMarkerCR,
+          ind.callrate     = input$kinIndCR,
+          heterozygosity   = input$kinHetero,
+          Fis              = input$kinFis,
+          impute           = input$kinImpute
+        ))
+      })
+      !is.null(kinQCResult()) && !is.null(kinQCResult()$M.clean)
+    }))
+  })
 
   output$kinQCMsg    <- renderText({ req(kinQCResult()); kinQCResult()$msg })
   output$kinQCHeteroz <- renderPlot({ req(kinQCResult()); print(kinQCResult()$plot.heteroz) },   bg="white")
@@ -7178,26 +7379,34 @@ output$emCVRME <- renderTable({
   )
 
   # Step 2: G Matrix Estimation
-  observeEvent(input$RunGmat, withStepError("G matrix estimation", {
-    req(kinQCResult())
-    kinDedupResult(NULL)   # reset dedup when G is re-estimated
-    withProgress(message = "Estimating G Matrix...", value = 0, {
-      kinGmatResult(getGmat(kinQCResult()$M.clean, method = input$kinGmethod))
-    })
-    G   <- kinGmatResult()$G
-    n   <- nrow(G)
-    d_g <- diag(G)
-    od  <- G[upper.tri(G)]
-    ps$gmat_results <- paste(
-      c(paste0("Method: ", input$kinGmethod),
-        paste0("Individuals in G: ", n),
-        paste0("Diagonal — mean: ", round(mean(d_g), 3),
-               ", range: [", round(min(d_g), 3), ", ", round(max(d_g), 3), "]"),
-        paste0("Off-diagonal — mean: ", round(mean(od), 3),
-               ", range: [", round(min(od), 3), ", ", round(max(od), 3), "]"),
-        kinGmatResult()$msg
-      ), collapse="\n")
-  }))
+  # Clicked by the agent's gmat executor; see the note on RunPCA above.
+  observeEvent(input$RunGmat, {
+    ok <- FALSE
+    on.exit(uiStepDone("gmat", ok,
+                       if (isTRUE(ok)) NULL else
+                         "G matrix estimation produced no matrix"), add = TRUE)
+    ok <- isTRUE(withStepError("G matrix estimation", {
+      req(kinQCResult())
+      kinDedupResult(NULL)   # reset dedup when G is re-estimated
+      withProgress(message = "Estimating G Matrix...", value = 0, {
+        kinGmatResult(getGmat(kinQCResult()$M.clean, method = input$kinGmethod))
+      })
+      G   <- kinGmatResult()$G
+      n   <- nrow(G)
+      d_g <- diag(G)
+      od  <- G[upper.tri(G)]
+      ps$gmat_results <- paste(
+        c(paste0("Method: ", input$kinGmethod),
+          paste0("Individuals in G: ", n),
+          paste0("Diagonal — mean: ", round(mean(d_g), 3),
+                 ", range: [", round(min(d_g), 3), ", ", round(max(d_g), 3), "]"),
+          paste0("Off-diagonal — mean: ", round(mean(od), 3),
+                 ", range: [", round(min(od), 3), ", ", round(max(od), 3), "]"),
+          kinGmatResult()$msg
+        ), collapse="\n")
+      !is.null(G) && n > 0
+    }))
+  })
 
   output$kinGmatMsg <- renderText({ req(kinGmatResult()); kinGmatResult()$msg })
 
