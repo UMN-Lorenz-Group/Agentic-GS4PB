@@ -137,7 +137,7 @@ initSharedChat <- function(ps, run_log = NULL) {
   # parent session down into this module just so a tool can switch tabs.
   ps$nav_request     <- reactiveVal(NULL)   # list(tab, at)
   ps$prefill_request <- reactiveVal(NULL)   # list(step_id, params, at)
-  # The assistant page's own link to Workflow & Output. Same reason as the two
+  # The assistant page's own link to the Home tab. Same reason as the two
   # above: this module has no handle on the session that owns the sidebar.
   ps$goto_setup      <- reactiveVal(NULL)   # timestamp of the last request
 
@@ -937,7 +937,7 @@ gs4pb_assistant_css <- function() tags$style(HTML("
     margin: 8px 0 6px 0; font-size: 11.5px; color: #6c7a86; line-height: 1.5;
   }
   .gs4pb-setup-link { font-size: 12.5px; }
-  .gs4pb-setup-back { margin: 2px 0 14px 4px; font-size: 13px; }
+  .gs4pb-setup-links { display: flex; gap: 14px; flex-wrap: wrap; }
   .gs4pb-credits { font-size: 12px; color: #6c7a86; margin: 2px 0; }
   .gs4pb-have-results { margin-bottom: 2px; }
 
@@ -1146,7 +1146,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
     observeEvent(input$export_log, {
       out_dir <- ps$output_dir
       if (is.null(out_dir) || !nzchar(out_dir) || !dir.exists(out_dir)) {
-        showNotification("Set an output directory first (Workflow & Output tab).",
+        showNotification("Set an output directory first (Home tab).",
                          type = "warning", duration = 5)
         return()
       }
@@ -1214,14 +1214,17 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
     })
 
     # ── What the assistant needs before it can plan ───────────────────────────
-    # The workflow and the output directory live on another tab, so this is both
-    # the readout and the way to get there. Without it the assistant's "choose a
-    # workflow first" was a dead end: nothing on this page said where.
+    # All three live on other tabs, so this is both the readout and the way to
+    # get there. Without it the assistant's "choose a workflow first" was a dead
+    # end: nothing on this page said where.
     output$setup_card <- renderUI({
       wf      <- ps$workflow_selected
       out_dir <- ps$output_dir
       wf_ok   <- !is.null(wf) && nzchar(wf)
       dir_ok  <- !is.null(out_dir) && nzchar(out_dir)
+      # The genotype upload is the third prerequisite and the only one the
+      # assistant can never do itself, so it belongs on the same checklist.
+      vcf_ok  <- !is.null(ps$vcf_stats)
 
       row <- function(ok, label, value) tags$div(
         class = paste("gs4pb-setup-row", if (ok) "gs4pb-setup-ok" else "gs4pb-setup-todo"),
@@ -1237,20 +1240,31 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
             else "not chosen"),
         row(dir_ok, "Output directory",
             if (dir_ok) basename(out_dir) else "not set"),
-        if (wf_ok && dir_ok)
+        row(vcf_ok, "Genotypes", if (vcf_ok) "loaded" else "not uploaded"),
+        if (wf_ok && dir_ok && vcf_ok)
           tags$p(class = "gs4pb-setup-ready",
                  "Ready. Tell the assistant what you want to analyse and ask it",
                  " to plan the run.")
         else
           tags$p(class = "gs4pb-setup-hint",
-                 "The assistant needs both before it can plan a run."),
-        actionLink(session$ns("open_setup"),
-                   label = tagList(icon("sliders-h"), " Open Workflow & Output"),
-                   class = "gs4pb-setup-link")
+                 "The assistant needs all three before it can plan a run."),
+        tags$div(
+          class = "gs4pb-setup-links",
+          actionLink(session$ns("open_setup"),
+                     label = tagList(icon("home"), " Home"),
+                     class = "gs4pb-setup-link"),
+          actionLink(session$ns("open_upload"),
+                     label = tagList(icon("upload"), " Upload Data"),
+                     class = "gs4pb-setup-link")
+        )
       )
     })
 
     observeEvent(input$open_setup, { ps$goto_setup(Sys.time()) })
+    # Reuses the existing nav queue rather than a second one: app.R already
+    # applies a tab name from here with its own session handle.
+    observeEvent(input$open_upload,
+                 { ps$nav_request(list(tab = "loadGeno", at = Sys.time())) })
 
     # ── The opening banner ────────────────────────────────────────────────────
     # Shown until the user has set up and started talking, then it stops taking
@@ -1273,11 +1287,13 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
                  " for it. You approve the plan once; it runs the steps, reports",
                  " each one, and stops at anything it did not expect."),
           tags$p(class = "gs4pb-intro-steps",
-                 tags$strong("1."), " Choose a workflow and an output directory",
+                 tags$strong("1."), " Home: workflow and output directory",
                  tags$span(class = "gs4pb-intro-arrow", "→"),
-                 tags$strong("2."), " Set the autonomy level",
+                 tags$strong("2."), " Upload Data: your VCF and phenotypes",
                  tags$span(class = "gs4pb-intro-arrow", "→"),
-                 tags$strong("3."), " Describe the analysis and approve the plan")
+                 tags$strong("3."), " Set the autonomy level",
+                 tags$span(class = "gs4pb-intro-arrow", "→"),
+                 tags$strong("4."), " Describe the analysis and approve the plan")
         ),
         tags$div(
           class = "gs4pb-intro-side",
@@ -1285,7 +1301,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
                    tags$small(sub("^L[0-9] - ", "",
                                   GS4PB_AUTONOMY_LABELS[[cur]]))),
           actionLink(session$ns("open_setup_banner"),
-                     label = tagList(icon("sliders-h"), " Workflow & Output"),
+                     label = tagList(icon("home"), " Home"),
                      class = "btn btn-sm btn-primary gs4pb-intro-btn")
         )
       )
@@ -1406,7 +1422,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
     observeEvent(input$export_md, {
       out_dir <- ps$output_dir
       if (is.null(out_dir) || !nzchar(out_dir)) {
-        showNotification("Set an output directory first (Workflow & Output tab).", type = "warning", duration = 5)
+        showNotification("Set an output directory first (Home tab).", type = "warning", duration = 5)
         return()
       }
       turns <- shiny::isolate(ps$chat_history())
@@ -1428,7 +1444,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
     observeEvent(input$export_html, {
       out_dir <- ps$output_dir
       if (is.null(out_dir) || !nzchar(out_dir)) {
-        showNotification("Set an output directory first (Workflow & Output tab).", type = "warning", duration = 5)
+        showNotification("Set an output directory first (Home tab).", type = "warning", duration = 5)
         return()
       }
       turns <- shiny::isolate(ps$chat_history())
