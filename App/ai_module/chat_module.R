@@ -137,6 +137,9 @@ initSharedChat <- function(ps, run_log = NULL) {
   # parent session down into this module just so a tool can switch tabs.
   ps$nav_request     <- reactiveVal(NULL)   # list(tab, at)
   ps$prefill_request <- reactiveVal(NULL)   # list(step_id, params, at)
+  # The assistant page's own link to Workflow & Output. Same reason as the two
+  # above: this module has no handle on the session that owns the sidebar.
+  ps$goto_setup      <- reactiveVal(NULL)   # timestamp of the last request
 
   # L2 proposals awaiting the user's decision, keyed by id (approvals.R). One
   # shared store: a card posted while the floating widget is open is the same
@@ -855,27 +858,159 @@ gs4pb_agent_css <- function() tags$style(HTML("
 "))
 
 
+# ── Assistant page styling ───────────────────────────────────────────────────
+# Scoped to this page's own classes so nothing here reaches the pipeline tabs,
+# which keep the app's existing look. Colours are the dashboard's own accents
+# (#3c8dbc primary, #00a65a success, #f39c12 warning) rather than new ones.
+gs4pb_assistant_css <- function() tags$style(HTML("
+  /* Opening banner */
+  .gs4pb-intro {
+    display: flex; gap: 18px; align-items: stretch;
+    background: linear-gradient(135deg, #f4f8fb 0%, #eef4f8 100%);
+    border: 1px solid #d6e4ee; border-left: 4px solid #3c8dbc;
+    border-radius: 4px; padding: 14px 18px; margin-bottom: 14px;
+  }
+  .gs4pb-intro-main { flex: 1 1 auto; min-width: 0; }
+  .gs4pb-intro-main h3 {
+    margin: 0 0 6px 0; font-size: 18px; font-weight: 600; color: #2c5282;
+  }
+  .gs4pb-intro-main p { margin: 0 0 6px 0; font-size: 13px; color: #44515c; line-height: 1.55; }
+  .gs4pb-intro-steps { font-size: 12.5px !important; color: #2c5282 !important; }
+  .gs4pb-intro-arrow { color: #8aa7bb; margin: 0 7px; }
+  .gs4pb-intro-side {
+    flex: 0 0 150px; display: flex; flex-direction: column;
+    justify-content: center; align-items: stretch; gap: 8px;
+    border-left: 1px solid #d6e4ee; padding-left: 16px;
+  }
+  .gs4pb-intro-level { text-align: center; line-height: 1.2; }
+  .gs4pb-intro-level > span {
+    display: block; font-size: 22px; font-weight: 700; color: #3c8dbc;
+  }
+  .gs4pb-intro-level > small { display: block; color: #6c7a86; font-size: 11px; }
+  .gs4pb-intro-btn { white-space: normal; }
+
+  /* Autonomy ladder */
+  .gs4pb-ladder { margin: 8px 0 4px 0; }
+  .gs4pb-rung {
+    display: flex; gap: 8px; align-items: flex-start;
+    padding: 5px 7px; border-radius: 3px; border-left: 3px solid transparent;
+    opacity: 0.62;
+  }
+  .gs4pb-rung + .gs4pb-rung { margin-top: 2px; }
+  .gs4pb-rung-on {
+    opacity: 1; background: #fdf6e6; border-left-color: #f39c12;
+  }
+  .gs4pb-rung-tag {
+    flex: 0 0 26px; font-weight: 700; font-size: 12px; color: #8a7a5c;
+    padding-top: 1px;
+  }
+  .gs4pb-rung-on .gs4pb-rung-tag { color: #c87f0a; }
+  .gs4pb-rung-body { flex: 1 1 auto; min-width: 0; }
+  .gs4pb-rung-title { font-size: 12.5px; font-weight: 600; color: #3b4651; }
+  .gs4pb-rung-desc { font-size: 11px; color: #6c7a86; line-height: 1.45; }
+  /* Only the level in force needs its full explanation on screen. */
+  .gs4pb-rung:not(.gs4pb-rung-on) .gs4pb-rung-desc { display: none; }
+  .gs4pb-autonomy-hint {
+    margin: 8px 0 0 0; font-size: 11.5px; color: #6c7a86; line-height: 1.5;
+    border-top: 1px solid #eee; padding-top: 7px;
+  }
+
+  /* Before Planning checklist */
+  .gs4pb-setup-row {
+    display: flex; align-items: baseline; gap: 7px;
+    font-size: 12.5px; padding: 3px 0;
+  }
+  .gs4pb-setup-mark { flex: 0 0 14px; }
+  .gs4pb-setup-ok   .gs4pb-setup-mark { color: #00a65a; }
+  .gs4pb-setup-todo .gs4pb-setup-mark { color: #c6ccd2; }
+  .gs4pb-setup-label { flex: 0 0 auto; color: #3b4651; font-weight: 600; }
+  .gs4pb-setup-value {
+    flex: 1 1 auto; min-width: 0; text-align: right;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .gs4pb-setup-ok   .gs4pb-setup-value { color: #2c5282; }
+  .gs4pb-setup-todo .gs4pb-setup-value { color: #a0a8af; font-style: italic; }
+  .gs4pb-setup-ready {
+    margin: 8px 0 6px 0; font-size: 11.5px; color: #2b7a4b; line-height: 1.5;
+  }
+  .gs4pb-setup-hint {
+    margin: 8px 0 6px 0; font-size: 11.5px; color: #6c7a86; line-height: 1.5;
+  }
+  .gs4pb-setup-link { font-size: 12.5px; }
+  .gs4pb-setup-back { margin: 2px 0 14px 4px; font-size: 13px; }
+  .gs4pb-credits { font-size: 12px; color: #6c7a86; margin: 2px 0; }
+  .gs4pb-have-results { margin-bottom: 2px; }
+
+  /* The Troubleshooting grouping in the sidebar at L3/L4.
+     AdminLTE's own .sidebar-menu > li.header clips its text with nowrap +
+     ellipsis, which cut the second line off, hence the overrides. */
+  .gs4pb-ts-header {
+    display: none;
+    padding: 13px 15px 5px 15px !important;
+    border-top: 1px solid #39434d; margin-top: 6px;
+    white-space: normal !important; overflow: visible !important;
+    text-overflow: clip !important;
+  }
+  .gs4pb-ts-header .gs4pb-ts-title {
+    display: block; color: #8c9aa6; font-size: 10.5px; font-weight: 700;
+    letter-spacing: 0.08em; text-transform: uppercase; line-height: 1.3;
+  }
+  .gs4pb-ts-header .gs4pb-ts-sub {
+    display: block; color: #6b7883; font-size: 10px;
+    font-style: italic; line-height: 1.35; margin-top: 1px;
+  }
+  .gs4pb-ts-grouped > a {
+    padding-left: 24px !important;
+    border-left: 2px solid #4b5560;
+  }
+
+  @media (max-width: 991px) {
+    .gs4pb-intro { flex-direction: column; }
+    .gs4pb-intro-side {
+      flex: 0 0 auto; border-left: none; padding-left: 0;
+      border-top: 1px solid #d6e4ee; padding-top: 10px;
+      flex-direction: row; justify-content: space-between; align-items: center;
+    }
+  }
+"))
+
+
 # ── Full-page AI Assistant tab ────────────────────────────────────────────────
 
 chatModuleUI <- function(id) {
   ns <- NS(id)
   tagList(
+    gs4pb_assistant_css(),
+    # The landing page of the agentic build. Two things have to be obvious on
+    # arrival: how much the assistant is allowed to do, and that it needs a
+    # workflow and an output directory before it can plan anything. Hence the
+    # banner above the two columns rather than a line of help text inside one.
+    uiOutput(ns("intro_banner")),
     fluidRow(
       column(4,
         box(
           width = 12, title = "Assistant Autonomy",
-          solidHeader = TRUE, status = "warning", collapsible = TRUE,
+          solidHeader = TRUE, status = "warning",
           selectInput(
             ns("autonomy_level"), label = NULL,
             choices  = setNames(GS4PB_AUTONOMY_LEVELS,
                                 unname(GS4PB_AUTONOMY_LABELS[GS4PB_AUTONOMY_LEVELS])),
             selected = "L1", width = "100%"
           ),
+          # The whole ladder, not just the level in force: the point the user
+          # needs is what the next rung would add, and a one-line description of
+          # the current level alone never conveyed that.
+          uiOutput(ns("autonomy_ladder")),
           uiOutput(ns("autonomy_note"))
         ),
         box(
-          width = 12, title = "Pipeline Status",
+          width = 12, title = "Before Planning",
           solidHeader = TRUE, status = "primary",
+          uiOutput(ns("setup_card"))
+        ),
+        box(
+          width = 12, title = "Pipeline Status",
+          solidHeader = TRUE, status = "primary", collapsible = TRUE,
           uiOutput(ns("status_card"))
         ),
         # What the assistant and the user actually did this session — the
@@ -890,22 +1025,9 @@ chatModuleUI <- function(id) {
       ),
       column(8,
         box(
-          width = 12, title = "GS4PB AI Assistant (Claude)",
+          width = 12, title = "GS4PB Agentic AI Assistant (Claude)",
           solidHeader = TRUE, status = "success",
-          # Minimize back to floating widget
-          tags$div(style = "text-align:right; margin-bottom:6px;",
-            tags$button(
-              HTML("&#8600; Minimize to float"),
-              title = "Collapse to floating chat widget",
-              class = "btn btn-xs btn-default",
-              onclick = paste0(
-                "$('[data-value=\"home\"]').click();",
-                "document.getElementById('gs4pb-float-panel').style.display='flex';",
-                "document.getElementById('gs4pb-float-btn').style.display='none';"
-              )
-            )
-          ),
-          shinychat::chat_ui(ns("chat"), height = "520px"),
+          shinychat::chat_ui(ns("chat"), height = "560px"),
           # L2 proposals awaiting a decision (empty when there are none)
           gs4pb_agent_css(),
           uiOutput(ns("approvals")),
@@ -921,32 +1043,10 @@ chatModuleUI <- function(id) {
             ),
             uiOutput(ns("chat_img_preview"))
           ),
-          hr(),
-          tags$strong("SE: Single-Trait shortcuts:"),
-          fluidRow(
-            column(12,
-              actionButton(ns("ask_vcf"),     "VCF stats",              class = "btn-xs btn-info", style = "margin:2px"),
-              actionButton(ns("ask_filt"),    "Filtering summary",      class = "btn-xs btn-info", style = "margin:2px"),
-              actionButton(ns("ask_cv_se"),   "Interpret SE:ST CV",     class = "btn-xs btn-info", style = "margin:2px"),
-              actionButton(ns("ask_gebv_se"), "Rank SE:ST GEBVs",       class = "btn-xs btn-info", style = "margin:2px")
-            )
-          ),
-          tags$strong("SE: Multi-Trait shortcuts:"),
-          fluidRow(
-            column(12,
-              actionButton(ns("ask_cv_mt"),      "Interpret SE:MT CV",  class = "btn-xs btn-danger", style = "margin:2px"),
-              actionButton(ns("ask_gebv_mt_se"), "Rank SE:MT GEBVs",    class = "btn-xs btn-danger", style = "margin:2px")
-            )
-          ),
-          tags$strong("Multi-Env shortcuts:"),
-          fluidRow(
-            column(12,
-              actionButton(ns("ask_me_merge"), "ME merge stats",     class = "btn-xs btn-warning", style = "margin:2px"),
-              actionButton(ns("ask_cv_me"),    "Interpret ME CV",    class = "btn-xs btn-warning", style = "margin:2px"),
-              actionButton(ns("ask_gebv_me"),  "Rank ME GEBVs",      class = "btn-xs btn-warning", style = "margin:2px"),
-              actionButton(ns("ask_next"),     "What next?",         class = "btn-xs btn-success", style = "margin:2px")
-            )
-          ),
+          # The per-result shortcut buttons are gone. They were a menu of
+          # questions to pick from, which is the wrong shape for a build whose
+          # premise is that the user says what they want in their own words and
+          # the assistant plans it.
           hr(),
           tags$div(style = "display:flex; gap:6px; align-items:center;",
             actionButton(ns("export_md"),   icon("file-alt"),
@@ -1046,7 +1146,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
     observeEvent(input$export_log, {
       out_dir <- ps$output_dir
       if (is.null(out_dir) || !nzchar(out_dir) || !dir.exists(out_dir)) {
-        showNotification("Set an output directory first (Home tab).",
+        showNotification("Set an output directory first (Workflow & Output tab).",
                          type = "warning", duration = 5)
         return()
       }
@@ -1070,12 +1170,128 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
       lvl <- ps$autonomy_level %||% "L1"
       reach <- gs4pb_api_reachable()
       tagList(
-        tags$p(tags$small(GS4PB_AUTONOMY_DESCRIPTIONS[[lvl]])),
+        if (lvl %in% c("L3", "L4"))
+          tags$p(class = "gs4pb-autonomy-hint",
+                 icon("tasks"),
+                 " At this level the pipeline tabs move under",
+                 tags$strong(" TROUBLESHOOTING"),
+                 " in the sidebar. You do not need them — they are there to",
+                 " see what was done.")
+        else
+          tags$p(class = "gs4pb-autonomy-hint",
+                 icon("hand-pointer"),
+                 " At this level you drive the pipeline tabs yourself. Raise the",
+                 " level to L3 to have a plan drafted and run for you."),
         if (!isTRUE(reach$ok))
           tags$p(tags$small(class = "text-danger",
                             tags$strong("Assistant unavailable: "), reach$reason))
       )
     })
+
+    # ── The autonomy ladder ───────────────────────────────────────────────────
+    # All five rungs at once, with the one in force marked. A single sentence
+    # about the current level never answered the question the user actually has,
+    # which is what changes if they move up or down.
+    output$autonomy_ladder <- renderUI({
+      cur <- ps$autonomy_level %||% "L1"
+      tags$div(
+        class = "gs4pb-ladder",
+        lapply(GS4PB_AUTONOMY_LEVELS, function(lvl) {
+          active <- identical(lvl, cur)
+          tags$div(
+            class = paste("gs4pb-rung", if (active) "gs4pb-rung-on" else ""),
+            tags$div(class = "gs4pb-rung-tag", lvl),
+            tags$div(
+              class = "gs4pb-rung-body",
+              tags$div(class = "gs4pb-rung-title",
+                       sub("^L[0-9] - ", "", GS4PB_AUTONOMY_LABELS[[lvl]])),
+              tags$div(class = "gs4pb-rung-desc",
+                       GS4PB_AUTONOMY_DESCRIPTIONS[[lvl]])
+            )
+          )
+        })
+      )
+    })
+
+    # ── What the assistant needs before it can plan ───────────────────────────
+    # The workflow and the output directory live on another tab, so this is both
+    # the readout and the way to get there. Without it the assistant's "choose a
+    # workflow first" was a dead end: nothing on this page said where.
+    output$setup_card <- renderUI({
+      wf      <- ps$workflow_selected
+      out_dir <- ps$output_dir
+      wf_ok   <- !is.null(wf) && nzchar(wf)
+      dir_ok  <- !is.null(out_dir) && nzchar(out_dir)
+
+      row <- function(ok, label, value) tags$div(
+        class = paste("gs4pb-setup-row", if (ok) "gs4pb-setup-ok" else "gs4pb-setup-todo"),
+        tags$span(class = "gs4pb-setup-mark",
+                  if (ok) icon("check-circle") else icon("circle", class = "far")),
+        tags$span(class = "gs4pb-setup-label", label),
+        tags$span(class = "gs4pb-setup-value", value)
+      )
+
+      tagList(
+        row(wf_ok, "Workflow",
+            if (wf_ok) switch(wf, SE = "Single-Environment", ME = "Multi-Environment", wf)
+            else "not chosen"),
+        row(dir_ok, "Output directory",
+            if (dir_ok) basename(out_dir) else "not set"),
+        if (wf_ok && dir_ok)
+          tags$p(class = "gs4pb-setup-ready",
+                 "Ready. Tell the assistant what you want to analyse and ask it",
+                 " to plan the run.")
+        else
+          tags$p(class = "gs4pb-setup-hint",
+                 "The assistant needs both before it can plan a run."),
+        actionLink(session$ns("open_setup"),
+                   label = tagList(icon("sliders-h"), " Open Workflow & Output"),
+                   class = "gs4pb-setup-link")
+      )
+    })
+
+    observeEvent(input$open_setup, { ps$goto_setup(Sys.time()) })
+
+    # ── The opening banner ────────────────────────────────────────────────────
+    # Shown until the user has set up and started talking, then it stops taking
+    # space. This is the only place that explains what the assistant is for, so
+    # it says it in two lines rather than a paragraph nobody reads.
+    output$intro_banner <- renderUI({
+      # Deliberately a reactive read, not isolate(): the banner has to retire
+      # itself once the conversation is under way.
+      turns <- tryCatch(length(ps$chat_history()), error = function(e) 0L)
+      cur   <- ps$autonomy_level %||% "L1"
+      if (turns > 4L) return(NULL)
+      tags$div(
+        class = "gs4pb-intro",
+        tags$div(
+          class = "gs4pb-intro-main",
+          tags$h3(icon("robot"), " Plan your analysis with the assistant"),
+          tags$p("Say what you are trying to find out — which lines to advance,",
+                 " how well a trait predicts, whether genotype-by-environment",
+                 " effects matter — and the assistant drafts the pipeline steps",
+                 " for it. You approve the plan once; it runs the steps, reports",
+                 " each one, and stops at anything it did not expect."),
+          tags$p(class = "gs4pb-intro-steps",
+                 tags$strong("1."), " Choose a workflow and an output directory",
+                 tags$span(class = "gs4pb-intro-arrow", "→"),
+                 tags$strong("2."), " Set the autonomy level",
+                 tags$span(class = "gs4pb-intro-arrow", "→"),
+                 tags$strong("3."), " Describe the analysis and approve the plan")
+        ),
+        tags$div(
+          class = "gs4pb-intro-side",
+          tags$div(class = "gs4pb-intro-level", tags$span(cur),
+                   tags$small(sub("^L[0-9] - ", "",
+                                  GS4PB_AUTONOMY_LABELS[[cur]]))),
+          actionLink(session$ns("open_setup_banner"),
+                     label = tagList(icon("sliders-h"), " Workflow & Output"),
+                     class = "btn btn-sm btn-primary gs4pb-intro-btn")
+        )
+      )
+    })
+
+    observeEvent(input$open_setup_banner, { ps$goto_setup(Sys.time()) })
 
     # Status card
     output$status_card <- renderUI({
@@ -1109,16 +1325,29 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
           tags$p(tags$strong("Traits: "), paste(ps$traits_selected, collapse = ", ")),
         if (!is.null(ps$gp_model))
           tags$p(tags$strong("Model: "), ps$gp_model),
-        if (!is.null(ps$se_cv_results))
-          tags$p(tags$span("SE:ST CV", class="label label-info"), " ready — click shortcut to interpret"),
-        if (!is.null(ps$se_gebv_results))
-          tags$p(tags$span("SE:ST GEBVs", class="label label-info"), " ready — click shortcut to rank"),
-        if (!is.null(ps$mt_cv_results))
-          tags$p(tags$span("SE:MT CV", class="label label-danger"), " ready — click shortcut to interpret"),
-        if (!is.null(ps$se_mt_gebv_results))
-          tags$p(tags$span("SE:MT GEBVs", class="label label-danger"), " ready — click shortcut to rank"),
-        if (!is.null(ps$me_cv_results))
-          tags$p(tags$span("ME CV", class="label label-warning"), " ready — click shortcut to interpret"),
+        # Results the assistant already holds. These used to end in "click
+        # shortcut to interpret", naming buttons that no longer exist; what the
+        # user needs to know is simply that asking about them will work.
+        local({
+          have <- c(
+            if (!is.null(ps$se_cv_results))      "SE:ST CV",
+            if (!is.null(ps$se_gebv_results))    "SE:ST GEBVs",
+            if (!is.null(ps$mt_cv_results))      "SE:MT CV",
+            if (!is.null(ps$se_mt_gebv_results)) "SE:MT GEBVs",
+            if (!is.null(ps$me_cv_results))      "ME CV",
+            if (!is.null(ps$me_gebv_results))    "ME GEBVs"
+          )
+          if (!length(have)) return(NULL)
+          tagList(
+            tags$p(class = "gs4pb-have-results",
+                   tags$strong("Results it can discuss: "),
+                   lapply(have, function(h)
+                     tags$span(h, class = "label label-info",
+                               style = "margin-right:4px;"))),
+            tags$p(tags$small(class = "text-muted",
+                              "Ask about any of these in your own words."))
+          )
+        }),
         if (!is.null(ps$output_dir))
           tags$p(tags$strong("Output dir: "), tags$small(ps$output_dir))
       )
@@ -1142,51 +1371,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
       do_tab_open()
     }, ignoreNULL = TRUE, ignoreInit = TRUE)
 
-    # ── Shortcut buttons ──────────────────────────────────────────────────────
-    # Route through update_chat_user_input so the browser creates the user
-    # bubble + spinner placeholder before send_message fills it.
-    observeEvent(input$ask_vcf,
-      shinychat::update_chat_user_input("chat",
-        value  = "Please explain my genotype QC results from the VCF file in plain language.",
-        submit = TRUE))
-    observeEvent(input$ask_filt,
-      shinychat::update_chat_user_input("chat",
-        value  = "Summarise the effect of my genotype filtering steps. Did I lose a lot of markers or individuals?",
-        submit = TRUE))
-    observeEvent(input$ask_cv_se,
-      shinychat::update_chat_user_input("chat",
-        value  = "Interpret my single-environment single-trait (SE:ST) cross-validation predictive ability results. Which model performed best? Is it good enough for selection?",
-        submit = TRUE))
-    observeEvent(input$ask_gebv_se,
-      shinychat::update_chat_user_input("chat",
-        value  = "List and interpret my top-ranked single-environment single-trait (SE:ST) GEBV predictions. Flag any lines with low reliability scores.",
-        submit = TRUE))
-    observeEvent(input$ask_gebv_mt_se,
-      shinychat::update_chat_user_input("chat",
-        value  = "List and interpret my top-ranked single-environment multi-trait (SE:MT) GEBV predictions. Compare performance across traits and flag any lines with low reliability scores. Does the multi-trait model change the ranking compared to single-trait predictions?",
-        submit = TRUE))
-    observeEvent(input$ask_me_merge,
-      shinychat::update_chat_user_input("chat",
-        value  = "Describe the multi-environment merged dataset. How many genotypes and environments are in the merged table?",
-        submit = TRUE))
-    observeEvent(input$ask_cv_me,
-      shinychat::update_chat_user_input("chat",
-        value  = "Interpret my multi-environment cross-validation results. Explain the CV scheme used and what the predictive ability means for each environment.",
-        submit = TRUE))
-    observeEvent(input$ask_gebv_me,
-      shinychat::update_chat_user_input("chat",
-        value  = "List and interpret my top-ranked multi-environment GEBV predictions. Which genotypes perform consistently well across environments?",
-        submit = TRUE))
-    observeEvent(input$ask_next,
-      shinychat::update_chat_user_input("chat",
-        value  = "Based on the current pipeline stage, what should I do next?",
-        submit = TRUE))
-    observeEvent(input$ask_cv_mt,
-      shinychat::update_chat_user_input("chat",
-        value  = "Interpret my single-environment multi-trait (SE:MT) cross-validation predictive ability results. Explain the CV scheme used (CV1 or CV2), what the correlations mean for each trait, and whether borrowing information across traits improves predictive ability compared to single-trait models.",
-        submit = TRUE))
-
-    # Handle user messages (direct typing AND shortcut button routing)
+    # Handle user messages
     observeEvent(input$chat_user_input, {
       req(nchar(trimws(input$chat_user_input)) > 0)
       send_message(input$chat_user_input)
@@ -1221,7 +1406,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
     observeEvent(input$export_md, {
       out_dir <- ps$output_dir
       if (is.null(out_dir) || !nzchar(out_dir)) {
-        showNotification("Set an output directory first (Home tab).", type = "warning", duration = 5)
+        showNotification("Set an output directory first (Workflow & Output tab).", type = "warning", duration = 5)
         return()
       }
       turns <- shiny::isolate(ps$chat_history())
@@ -1243,7 +1428,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
     observeEvent(input$export_html, {
       out_dir <- ps$output_dir
       if (is.null(out_dir) || !nzchar(out_dir)) {
-        showNotification("Set an output directory first (Home tab).", type = "warning", duration = 5)
+        showNotification("Set an output directory first (Workflow & Output tab).", type = "warning", duration = 5)
         return()
       }
       turns <- shiny::isolate(ps$chat_history())
@@ -1360,15 +1545,7 @@ floatingChatUI <- function(id) {
       # L2 proposals awaiting a decision (empty when there are none)
       gs4pb_agent_css(),
       uiOutput(ns("approvals"), class = "gs4pb-float-approvals"),
-      # Shortcut bar
-      tags$div(
-        class = "gs4pb-float-shortcuts",
-        actionButton(ns("ask_next"),       icon("arrow-right"), class = "btn-xs btn-default", style = "margin:2px", title = "What next?"),
-        actionButton(ns("ask_cv_se"),      "SE:ST CV",          class = "btn-xs btn-info",    style = "margin:2px"),
-        actionButton(ns("ask_cv_me"),      "ME CV",             class = "btn-xs btn-warning", style = "margin:2px"),
-        actionButton(ns("ask_gebv_se"),    "SE:ST GEBVs",       class = "btn-xs btn-info",    style = "margin:2px"),
-        actionButton(ns("ask_gebv_me"),    "ME GEBVs",          class = "btn-xs btn-warning", style = "margin:2px")
-      ),
+      # No shortcut bar: the full page dropped its canned questions too.
       # ── Image upload strip (floating) ───────────────────────────────────
       tags$div(
         style = "padding:4px 8px; border-top:1px solid #eee; background:#fafafa; display:flex; align-items:flex-start; gap:6px;",
@@ -1436,22 +1613,6 @@ floatingChatServer <- function(id, ps, actx = NULL) {
       }
     }, ignoreInit = TRUE)
 
-    # Shortcut buttons — route through update_chat_user_input for placeholder
-    observeEvent(input$ask_next,
-      shinychat::update_chat_user_input("chat",
-        value = "Based on the current pipeline stage, what should I do next?", submit = TRUE))
-    observeEvent(input$ask_cv_se,
-      shinychat::update_chat_user_input("chat",
-        value = "Interpret my single-environment single-trait (SE:ST) cross-validation predictive ability results. Which model performed best? Is it good enough for selection?", submit = TRUE))
-    observeEvent(input$ask_cv_me,
-      shinychat::update_chat_user_input("chat",
-        value = "Interpret my multi-environment cross-validation results. Explain the CV scheme used and what the predictive ability means for each environment.", submit = TRUE))
-    observeEvent(input$ask_gebv_se,
-      shinychat::update_chat_user_input("chat",
-        value = "List and interpret my top-ranked single-environment single-trait (SE:ST) GEBV predictions. Flag any lines with low reliability scores.", submit = TRUE))
-    observeEvent(input$ask_gebv_me,
-      shinychat::update_chat_user_input("chat",
-        value = "List and interpret my top-ranked multi-environment GEBV predictions. Which genotypes perform consistently well across environments?", submit = TRUE))
 
     observeEvent(input$chat_user_input, {
       req(nchar(trimws(input$chat_user_input)) > 0)

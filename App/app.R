@@ -137,11 +137,6 @@ custom_css <- tags$style(HTML("
     padding: 4px !important;
     overflow: hidden !important;
   }
-  .gs4pb-float-shortcuts {
-    padding: 5px 8px !important;
-    border-top: 1px solid #eee !important;
-    background: #fafafa !important;
-  }
 
   /* ── Image upload for AI chat ── */
   /* Collapse margin only; do NOT hide all label elements -- Shiny wraps the  */
@@ -227,21 +222,35 @@ ui <- dashboardPage(skin="black",
   dashboardSidebar(
     sidebarMenu(
       id = "sidebarMenu",
-      menuItem("Home", tabName = "home", icon = icon("home")),
-      menuItem("Start GS Pipeline", tabName = "gs_pipeline", icon = icon("play-circle")),
+      # The assistant is the landing page: in the agentic build this is where the
+      # work is planned and where the user spends the session. Setup comes second
+      # because the assistant's own panel links to it.
+      menuItem("GS4PB Agentic AI Assistant", tabName = "ai_chat", icon = icon("robot")),
+      menuItem("Workflow & Output", tabName = "gs_pipeline", icon = icon("sliders-h")),
+
+      # Everything below is the manual pipeline. At L0-L2 it is how the work gets
+      # done, so it sits at the top level. At L3-L4 the assistant runs these
+      # steps and the tabs are only for looking at what it did, so this header
+      # appears above them and groups them as troubleshooting. The menus are
+      # collapsed parents either way, so nothing is expanded until asked for.
+      tags$li(id = "gs4pb-ts-header", class = "header gs4pb-ts-header",
+              tags$span(class = "gs4pb-ts-title", "Troubleshooting"),
+              tags$span(class = "gs4pb-ts-sub", "the assistant runs these for you")),
 
       menuItem("Genotypic Data Processing",tabName="genotypic_data",icon = icon("database"),
                menuSubItem("Load Genotypic Data",tabName="loadGeno",icon =icon("database")),
                menuSubItem("Filter Genotypic Data",tabName="filterGeno",icon=icon("filter")),
-               menuSubItem("Impute Genotypic Data",tabName="imputeGeno",icon=icon("pen"))
+               menuSubItem("Impute Genotypic Data",tabName="imputeGeno",icon=icon("pen")),
+               # Genetic Data Analysis belongs to genotype processing: PCA and the
+               # G matrix are both computed from one of the genotype tables the
+               # three steps above produce.
+               menuItem("Genetic Data Analysis", tabName="gda_parent", icon=icon("dna"),
+                        menuSubItem("Overview",        tabName="gda_home",    icon=icon("info-circle")),
+                        menuSubItem("PC Analysis",     tabName="pcaGeno",     icon=icon("chart-area")),
+                        menuSubItem("Genomic Kinship", tabName="genoKinship", icon=icon("th"))
+               )
       ),
 
-      menuItem("Genetic Data Analysis", tabName="gda_parent", icon=icon("dna"),
-               menuSubItem("Overview",        tabName="gda_home",    icon=icon("info-circle")),
-               menuSubItem("PC Analysis",     tabName="pcaGeno",     icon=icon("chart-area")),
-               menuSubItem("Genomic Kinship", tabName="genoKinship", icon=icon("th"))
-      ),
-          
       menuItem("Single Env GP Workflow",tabName = "SE Workflow", icon =icon("project-diagram"),
 	           menuItem("Phenotypic Data Processing", tabName = "phenotypic_data_se", icon = icon("chart-bar")),
                menuItem("Merge Geno-Pheno Data", tabName = "geno_pheno_merge_se", icon = icon("code-branch")),
@@ -271,9 +280,7 @@ ui <- dashboardPage(skin="black",
         menuItem("Genomic Prediction", tabName = "genomic_prediction", icon = icon("chart-line"),
                  menuSubItem("Single Trait ME GP",tabName="MEGP",icon=icon("chart-line"))
         )
-      ),
-
-      menuItem("GS4PB AI Assistant", tabName = "ai_chat", icon = icon("robot"))
+      )
   )),
 
 
@@ -358,67 +365,90 @@ ui <- dashboardPage(skin="black",
         Shiny.setInputValue(data.id, data.value, {priority: 'event'});
       });
     ")),
+    # Sidebar visibility has two independent inputs, so they are kept apart and
+    # re-applied together:
+    #
+    #   workflow  — which pipeline menus are relevant at all (none until a
+    #               workflow is chosen; then the shared genotype menus plus the
+    #               SE or the ME branch)
+    #   autonomy  — whether those menus are the way the work gets done (L0-L2)
+    #               or a place to inspect what the assistant did (L3-L4), which
+    #               is what the TROUBLESHOOTING header marks
+    #
+    # Applying them in one function means neither can undo the other, which is
+    # what happened when the workflow handler alone called .toggle().
     tags$script(HTML("
+      var gs4pbMode = { workflow: '', autonomy: 'L1' };
+
       function sidebarItem(txt) {
         return $('.sidebar-menu li').filter(function() {
           return $(this).find('> a > span:first').text().trim() === txt;
         });
       }
-      $(document).on('shiny:sessioninitialized', function() {
-        sidebarItem('Genotypic Data Processing').hide();
-        sidebarItem('Genetic Data Analysis').hide();
-        sidebarItem('Single Env GP Workflow').hide();
-        sidebarItem('Multi-env GP Workflow').hide();
-      });
+
+      function gs4pbApplySidebar() {
+        var wf   = gs4pbMode.workflow;
+        var auto = gs4pbMode.autonomy;
+        var anyWf   = (wf === 'SE' || wf === 'ME');
+        var agentic = (auto === 'L3' || auto === 'L4');
+
+        var groups = sidebarItem('Genotypic Data Processing')
+          .add(sidebarItem('Single Env GP Workflow'))
+          .add(sidebarItem('Multi-env GP Workflow'));
+
+        sidebarItem('Genotypic Data Processing').toggle(anyWf);
+        sidebarItem('Single Env GP Workflow').toggle(wf === 'SE');
+        sidebarItem('Multi-env GP Workflow').toggle(wf === 'ME');
+
+        // The header is a label for the group, so it is pointless on its own.
+        $('#gs4pb-ts-header').toggle(agentic && anyWf);
+        groups.toggleClass('gs4pb-ts-grouped', agentic);
+
+        // Leaving a tree open across a mode change makes the grouping
+        // unreadable; close them so the group reads as one shut section.
+        // AdminLTE marks an open tree with menu-open on the child <ul>, not on
+        // the <li>, so filtering the li by .menu-open matched nothing and the
+        // trees stayed open.
+        // No animation: AdminLTE animates the same element on its own click
+        // handler, and the two slides fought — the tree was left at display
+        // block with height 0, so it read as open to everything that asked.
+        if (agentic) {
+          groups.removeClass('active menu-open')
+                .children('ul.treeview-menu')
+                .removeClass('menu-open')
+                .stop(true, true)
+                .hide();
+        }
+      }
+
+      $(document).on('shiny:sessioninitialized', function() { gs4pbApplySidebar(); });
+
       $(document).on('shiny:inputchanged', function(e) {
         if (e.name === 'workflow_select') {
-          var val = e.value;
-          sidebarItem('Genotypic Data Processing').toggle(val === 'SE' || val === 'ME');
-          sidebarItem('Genetic Data Analysis').toggle(val === 'SE' || val === 'ME');
-          sidebarItem('Single Env GP Workflow').toggle(val === 'SE');
-          sidebarItem('Multi-env GP Workflow').toggle(val === 'ME');
+          gs4pbMode.workflow = e.value || '';
+          gs4pbApplySidebar();
         }
+      });
+
+      // The autonomy selector lives inside the chat module, so its input id is
+      // namespaced; the server echoes the level here instead of this script
+      // having to know the namespace.
+      Shiny.addCustomMessageHandler('gs4pb-autonomy-mode', function(data) {
+        gs4pbMode.autonomy = data.level || 'L1';
+        gs4pbApplySidebar();
       });
     ")),
     floatingChatUI("ai_float_mod"),   # Persistent floating chat — always visible across all tabs
     tabItems(
-      tabItem(
-        tabName = "home",
-        fluidRow(
-          column(12, align = "center", tags$h2(tags$strong("GS4PB App")))),
-        
-  	    fluidRow(
-		      box(width = 12, title = tags$strong("Genomic Selection For Plant Breeding Applications"), solidHeader = TRUE, status = "primary",
-          tags$h4("The GS4PB App implements a genomic selection pipeline. 
-                        The GS pipeline involves steps starting from data management to making selection decisions based on genome estimated breeding values.The steps 
-                        in the pipeline are depicted in the schematic below.")
-        )),
-        tags$br(),
-        fluidRow(
-					   box(width = 12, title = "", solidHeader = TRUE, status = "primary",
-                         tags$a(tags$img(src="GSPipeline.png",
-                                         title="Genomic Selection Pipeline",
-                                         class = "img-fluid",  # Bootstrap class for responsive images
-                                         style = "max-width: 100%; height: auto;"
-                         ))                              
-                )
-        ),
-		    tags$br(),
-		    
-        fluidRow(
-                column(12),align="left",tags$h5(("Contributors: Vishnu Ramasubramanian, Cleiton Wartha, Paolo Vitale, Sushan Ru,and Aaron Lorenz"))),
-        tags$br(),
-
-		    fluidRow(
-            column(12),align="left",tags$h5("Contact: Vishnu Ramasubramanian - vramasub@umn.edu"))
-		    
-      ),
-      
+      # Workflow & Output — the two settings the assistant needs before it can
+      # plan anything, plus the orientation material that used to be a separate
+      # Home tab. One page, because choosing a workflow and seeing what the
+      # pipeline does are the same question.
       tabItem(
         tabName = "gs_pipeline",
         fluidRow(
           column(4,
-            box(width = 12, title = "Select Workflow", solidHeader = TRUE, status = "primary",
+            box(width = 12, title = "1. Select Workflow", solidHeader = TRUE, status = "primary",
                 selectizeInput(
                   inputId  = "workflow_select",
                   label    = NULL,
@@ -427,18 +457,46 @@ ui <- dashboardPage(skin="black",
                   selected = NULL,
                   options  = list(placeholder = "-- Select a workflow --"),
                   width    = "100%"
-                )
+                ),
+                tags$p(class = "gs4pb-setup-hint",
+                       "Single Environment pools trials; Multi Environment models",
+                       "genotype-by-environment effects per site-year.")
             ),
-            box(width = 12, title = "Set output dir to save log and result files", solidHeader = TRUE, status = "primary",
-                tags$br(),
+            box(width = 12, title = "2. Set Output Directory", solidHeader = TRUE, status = "primary",
                 shinyDirButton("directory", "Select Output Directory", "Please select a folder"),
-                tags$br(),
-                verbatimTextOutput("dir_path")
+                tags$br(), tags$br(),
+                verbatimTextOutput("dir_path"),
+                tags$p(class = "gs4pb-setup-hint",
+                       "Logs, result tables and plots are written here, and it is",
+                       "where the assistant exports the transcript and run log.")
+            ),
+            tags$div(
+              class = "gs4pb-setup-back",
+              actionLink("back_to_assistant",
+                         label = tagList(icon("robot"), " Back to the AI Assistant"))
             )
           ),
           column(8,
             box(width = 12, title = "GS Pipeline Instructions", solidHeader = TRUE, status = "primary",
                 verbatimTextOutput("pipeline_welcome")
+            ),
+            box(width = 12, title = tags$strong("Genomic Selection for Plant Breeding Applications"),
+                solidHeader = TRUE, status = "primary", collapsible = TRUE,
+                tags$p("GS4PB implements a genomic selection pipeline, from data",
+                       "management through to selection decisions based on genome",
+                       "estimated breeding values. The stages are shown below."),
+                tags$img(src = "GSPipeline.png",
+                         title = "Genomic Selection Pipeline",
+                         class = "img-fluid",
+                         style = "max-width: 100%; height: auto;"),
+                tags$hr(),
+                tags$p(class = "gs4pb-credits",
+                       tags$strong("Contributors: "),
+                       "Vishnu Ramasubramanian, Cleiton Wartha, Paolo Vitale, ",
+                       "Sushan Ru, and Aaron Lorenz"),
+                tags$p(class = "gs4pb-credits",
+                       tags$strong("Contact: "),
+                       "Vishnu Ramasubramanian — vramasub@umn.edu")
             )
           )
         )
@@ -2851,6 +2909,26 @@ server <- function(input,output,session){
     updateTabItems(session, "sidebarMenu", ps$nav_request()$tab)
   }, ignoreNULL = TRUE)
 
+  # The two links between the assistant page and the setup page. Kept as server
+  # round trips rather than the jQuery $('[data-value=...]').click() the old
+  # minimize button used, which relied on the sidebar item existing and being
+  # visible — no longer true for menus hidden until a workflow is chosen.
+  observeEvent(input$back_to_assistant, {
+    updateTabItems(session, "sidebarMenu", "ai_chat")
+  })
+  observeEvent(ps$goto_setup(), {
+    req(ps$goto_setup())
+    updateTabItems(session, "sidebarMenu", "gs_pipeline")
+  }, ignoreNULL = TRUE)
+
+  # Tell the browser which autonomy mode the sidebar should present. The
+  # selector lives in the chat module under its own namespace, so the level is
+  # relayed here rather than read from a hard-coded input id in JavaScript.
+  observe({
+    lvl <- ps$autonomy_level %||% "L1"
+    session$sendCustomMessage("gs4pb-autonomy-mode", list(level = lvl))
+  })
+
   # Apply a prefill intent. The widget type follows from the registry's declared
   # parameter type, and the target input id comes from the same spec — including
   # the function-valued ids that swap to the *_lofo widgets under CV_LOFO.
@@ -2943,20 +3021,28 @@ server <- function(input,output,session){
             "Single Environment (SE)"
           else
             "Not selected"
+    dir_set <- !is.null(ps$output_dir) && nzchar(ps$output_dir)
     paste0(
-      "Welcome to GS4PB  |  Active workflow: ", wf, "\n",
+      "Workflow & Output  |  Active workflow: ", wf, "\n",
       "─────────────────────────────────────────────────────────────\n\n",
-      " 1. Select Workflow (box above) — Single Environment (SE) or Multi-Environment (ME)\n",
-      " 2. Set output directory (box below) — results and logs saved there\n",
-      " 3. Proceed to Genotypic Data Processing → Load VCF\n\n",
-      "Pipeline stages:\n",
+      " 1. Select Workflow (box left) — Single Environment (SE) or Multi-Environment (ME)",
+      if (nzchar(wf) && !identical(wf, "Not selected")) "   [done]" else "", "\n",
+      " 2. Set output directory (box left) — results and logs saved there",
+      if (dir_set) "   [done]" else "", "\n",
+      " 3. Go back to the AI Assistant and say what you want to analyse.\n",
+      "    It will draft the plan and run the steps for you.\n\n",
+      "Pipeline stages the assistant works through:\n",
       "  [Both]  Load VCF → Filter Markers & Samples → Impute\n\n",
       "  [SE]    Phenotypic Data → Merge Geno+Pheno ->\n",
       "          Optimize Training Pop → Cross-Validation → GEBV\n\n",
       "  [ME]    Phenotypic Data → Merge Geno+Pheno ->\n",
       "          Enviromics (optional) → ME Cross-Validation → ME GEBV\n\n",
-      "  Tip: The AI Assistant (\U0001f4ac bottom-right) is available at\n",
-      "  any stage to help interpret results and guide next steps."
+      "  The VCF and phenotype files are uploaded by you — the file chooser\n",
+      "  is the browser's, so the assistant cannot operate it. Everything\n",
+      "  after that it can run on its own at autonomy L3 or L4.\n\n",
+      "  The pipeline tabs in the sidebar stay available at every level. At\n",
+      "  L3 and L4 they are grouped under TROUBLESHOOTING: you do not need\n",
+      "  them to get the work done, only to look at what was done."
     )
   })
    
