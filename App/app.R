@@ -4673,8 +4673,29 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   
 ####  
   
+  # ── Phenotype summaries ────────────────────────────────────────────────────
+  # One reactiveVal per workflow and per kind. They used to be two shared vals
+  # that SE and ME both wrote, so whichever tab rendered last won and the log
+  # could describe the other workflow's file.
+  #
+  # They are also published from the eager observers rather than assigned as a
+  # side effect of renderText(), for the reason publishStatsFile() exists:
+  # Shiny suspends a hidden output, so a summary computed while the user was on
+  # another tab was never recorded. That is why the assistant could not see an
+  # uploaded phenotype file — nothing outside the visible tab ever held it.
+  mssgPhenoSEStatsOut  <- reactiveVal(NULL)
+  mssgTraitsSEStatsOut <- reactiveVal(NULL)
+  mssgPhenoMEStatsOut  <- reactiveVal(NULL)
+  mssgTraitsMEStatsOut <- reactiveVal(NULL)
+
+  # What the session log asks for: whichever workflow is actually loaded.
+  mssgPhenoStatsOut <- reactive(
+    if (isTRUE(isPhenoME())) mssgPhenoMEStatsOut() else mssgPhenoSEStatsOut())
+  mssgTraitsStatsOut <- reactive(
+    if (isTRUE(isPhenoME())) mssgTraitsMEStatsOut() else mssgTraitsSEStatsOut())
+
   temp_file3d <- reactiveVal('none')
-  
+
   observeEvent(input$traitColsNum,{
     if (is.null(input$infileBLUEsSE) ||
         tools::file_ext(input$infileBLUEsSE$datapath) != "csv") return()
@@ -4701,6 +4722,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
         cat("\n")
       }
       sink()
+      publishStatsFile(temp_file3d(), mssgPhenoSEStatsOut)
       if (lenIDColSE() == nrow(PhenoSE())) {
         showNotification(
           paste0("Unique ID OK: ", lenIDColSE(), " unique entries match ", nrow(PhenoSE()), " total rows."),
@@ -4719,19 +4741,8 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   ### Test output 
   # Periodically read the file and update the UI
   
-  mssgPhenoStatsOut <- reactiveVal(NULL)
-  
-  output$messagePhSE <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file3d())){
-      lines <- readLines(temp_file3d(), warn = FALSE)
-      mssgPhenoStatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-  })
+  # Pure reader; the observer above published the text.
+  output$messagePhSE <- renderStatsText(mssgPhenoSEStatsOut)
   
   # 
   # phenoHead <- eventReactive(input$infileBLUEsSE,{ paste("Table with ",nrow(PhenoSE())," lines and ",ncol(PhenoSE())-1," traits",sep="")})
@@ -4806,11 +4817,16 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   
   isPhenoME <- reactiveVal(FALSE)
   
-  observeEvent(input$infileBLUEs, {
+  # input$infileBLUEs had no widget behind it — the SE file input is
+  # infileBLUEsSE — so this observer never fired and the flag was a one-way
+  # latch: upload an ME file once and the app treated the session as ME for
+  # good, including after switching to SE and uploading there. Everything keyed
+  # off isPhenoME() then described the wrong workflow: the merge branch, the
+  # readiness facts, and the session log's phenotype section.
+  observeEvent(input$infileBLUEsSE, {
      isPhenoME(FALSE)
   })
-  
-  
+
   observeEvent(input$infileBLUEsME,{
      isPhenoME(TRUE)
   })
@@ -4856,6 +4872,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
          cat(paste("The Unique ID column has ",lenIDColME()," unique number of entries, which doesn't match the total number of entries in the data table",sep=""))
        }
        sink()
+       publishStatsFile(temp_file3(), mssgPhenoMEStatsOut)
        if (lenIDColME() == nrow(PhenoME())) {
          showNotification(
            paste0("Unique ID OK: ", lenIDColME(), " unique entries match ", nrow(PhenoME()), " total rows."),
@@ -4874,17 +4891,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
 ### Test output 
 # Periodically read the file and update the UI
      
-     output$messagePhME <- renderText({
-       
-       invalidateLater(1000, session) # Update every second
-       if(file.exists(temp_file3())){
-         lines <- readLines(temp_file3(), warn = FALSE)
-         mssgPhenoStatsOut(paste(lines, collapse = "\n"))
-         return(paste(lines, collapse = "\n"))
-       }else {
-         return("Waiting for output...")
-       }
-     })
+     output$messagePhME <- renderStatsText(mssgPhenoMEStatsOut)
      
    
    
@@ -4915,6 +4922,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
         cat("\n")
       }
       sink()
+      publishStatsFile(temp_file3a(), mssgTraitsSEStatsOut)
     }
   })
   
@@ -4922,19 +4930,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   # Periodically read the file and update the UI
 
   
-  mssgTraitsStatsOut <- reactiveVal(NULL)
-  
-  output$messageTrtSE <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file3a())){
-      lines <- readLines(temp_file3a(), warn = FALSE)
-      mssgTraitsStatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-  })
+  output$messageTrtSE <- renderStatsText(mssgTraitsSEStatsOut)
   
   nSelTraits <- reactive(length(Trait()))
   
@@ -5053,24 +5049,11 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
           }
         }
         sink()
+        publishStatsFile(temp_file3b(), mssgTraitsMEStatsOut)
     }
   })
-  
-  ### Test output 
-  # Periodically read the file and update the UI
-  
-  
-  output$messageTrtME <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file3b())){
-      lines <- readLines(temp_file3b(), warn = FALSE)
-      mssgTraitsStatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-   })
+
+  output$messageTrtME <- renderStatsText(mssgTraitsMEStatsOut)
 
    
 #   
@@ -8352,6 +8335,70 @@ output$emCVRME <- renderTable({
     ps$api_impute_status <- if (done) st else paste0("RUNNING — imputation in progress.\n", st)
     ps$current_stage     <- if (done) "api_impute_done" else "api_impute_running"
     ps$last_updated      <- Sys.time()
+  })
+
+  # ── Phenotype upload → AI state ────────────────────────────────────────────
+  # The assistant was told about the genotypes and nothing whatever about the
+  # phenotypes: there was no ps field for them, and traits_selected was only
+  # filled in once SE:ST CV had finished. So it reported that no phenotype data
+  # had been loaded while the registry was happily reporting se_merge runnable.
+  #
+  # Facts first, summary second, and each piece guarded on its own: a trait
+  # column that cannot be summarised must not cost us the file name and size.
+  .phFact <- function(expr) tryCatch(expr, error = function(e) NULL)
+
+  observe({
+    f <- input$infileBLUEsSE
+    req(f)
+    req(!isTRUE(isPhenoME()))
+    tab    <- .phFact(PhenoSE())
+    traits <- .phFact(Trait())
+    ps$pheno_se_stats <- c(
+      paste0("File: ", f$name),
+      if (!is.null(tab))
+        paste0("Rows: ", nrow(tab), "   Columns: ", ncol(tab)),
+      if (!is.null(.phFact(IDColSE())) && length(IDColSE()))
+        paste0("Unique ID column: ", IDColSE()),
+      if (!is.null(.phFact(StrainSE())) && length(StrainSE()))
+        paste0("Strain column: ", StrainSE()),
+      if (!is.null(.phFact(TraitsPhSE())) && length(TraitsPhSE()))
+        paste0("Trait columns available: ", paste(TraitsPhSE(), collapse = ", ")),
+      if (!is.null(traits) && length(traits))
+        paste0("Traits selected: ", paste(traits, collapse = ", "))
+      else "Traits selected: none yet",
+      if (!is.null(mssgPhenoSEStatsOut())) mssgPhenoSEStatsOut()
+    )
+    ps$traits_se_stats <- mssgTraitsSEStatsOut()
+    # Named here rather than only after cross-validation, which is where this
+    # used to be set and far too late to be of any use.
+    if (!is.null(traits) && length(traits)) ps$traits_selected <- traits
+    ps$last_updated <- Sys.time()
+  })
+
+  observe({
+    f <- input$infileBLUEsME
+    req(f)
+    req(isTRUE(isPhenoME()))
+    tab    <- .phFact(PhenoME())
+    traits <- .phFact(TraitME())
+    ps$pheno_me_stats <- c(
+      paste0("File: ", f$name),
+      if (!is.null(tab))
+        paste0("Rows: ", nrow(tab), "   Columns: ", ncol(tab)),
+      if (!is.null(.phFact(IDColME())) && length(IDColME()))
+        paste0("Unique ID column: ", IDColME()),
+      if (!is.null(.phFact(StrainME())) && length(StrainME()))
+        paste0("Strain column: ", StrainME()),
+      if (!is.null(.phFact(TraitCols())) && length(TraitCols()))
+        paste0("Trait columns available: ", paste(TraitCols(), collapse = ", ")),
+      if (!is.null(traits) && length(traits))
+        paste0("Traits selected: ", paste(traits, collapse = ", "))
+      else "Traits selected: none yet",
+      if (!is.null(mssgPhenoMEStatsOut())) mssgPhenoMEStatsOut()
+    )
+    ps$traits_me_stats <- mssgTraitsMEStatsOut()
+    if (!is.null(traits) && length(traits)) ps$traits_selected <- traits
+    ps$last_updated <- Sys.time()
   })
 
   # SE Merge (geno + pheno)

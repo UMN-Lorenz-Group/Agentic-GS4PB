@@ -116,6 +116,28 @@ buildPipelineContext <- function(ps) {
       ps$api_impute_status, "")
   }
 
+  # Phenotypes. Stated before anything that consumes them, because "is there a
+  # phenotype file?" is the question the assistant has to answer before it can
+  # plan a merge, and it previously had nothing here to answer it with.
+  if (!is.null(ps$pheno_se_stats)) {
+    lines <- c(lines, "--- [SE] Phenotype Data Loaded ---", ps$pheno_se_stats, "")
+    if (!is.null(ps$traits_se_stats) && nzchar(paste(ps$traits_se_stats, collapse = "")))
+      lines <- c(lines, "Selected trait summaries:", ps$traits_se_stats, "")
+  }
+  if (!is.null(ps$pheno_me_stats)) {
+    lines <- c(lines, "--- [ME] Phenotype Data Loaded ---", ps$pheno_me_stats, "")
+    if (!is.null(ps$traits_me_stats) && nzchar(paste(ps$traits_me_stats, collapse = "")))
+      lines <- c(lines, "Selected trait summaries:", ps$traits_me_stats, "")
+  }
+  if (is.null(ps$pheno_se_stats) && is.null(ps$pheno_me_stats)) {
+    lines <- c(lines,
+      "--- Phenotype Data ---",
+      paste("No phenotype file has been uploaded yet. The user uploads it on the",
+            "Upload Data tab; the assistant cannot do this, as the file chooser",
+            "belongs to the browser."),
+      "")
+  }
+
   # Training-population optimisation
   if (!is.null(ps$ts_opt_results) || !is.null(ps$ts_opt_params)) {
     lines <- c(lines, "--- [SE] Training Population Optimisation ---")

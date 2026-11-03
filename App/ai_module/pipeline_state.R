@@ -32,6 +32,15 @@ makePipelineState <- function() {
     ts_opt_params  = NULL,   # candidate/training sizes, criterion, GA settings
     ts_opt_results = NULL,   # predictive ability: optimal vs random set
     ts_opt_status  = NULL,   # optimisation log
+    # The uploaded phenotype file. Previously nothing here recorded that one
+    # existed: the summaries were held in reactiveVals written from a hidden
+    # output, and traits_selected was only filled in after SE:ST CV had run. So
+    # the assistant was told about the genotypes and nothing about the
+    # phenotypes, and said so.
+    pheno_se_stats   = NULL,   # file, size, ID/strain columns, trait columns
+    pheno_me_stats   = NULL,
+    traits_se_stats  = NULL,   # per-trait summary of the selected traits
+    traits_me_stats  = NULL,
     # Single-environment workflow
     se_merge_stats   = NULL,
     se_cv_results    = NULL,
@@ -106,6 +115,10 @@ writePipelineStateJSON <- function(ps, path, steps = NULL) {
     gmat_tune_results = fmt_vec(ps$gmat_tune_results),
     ec_data_summary   = fmt_vec(ps$ec_data_summary),
     envk_results      = fmt_vec(ps$envk_results),
+    pheno_se_stats   = fmt_vec(ps$pheno_se_stats),
+    pheno_me_stats   = fmt_vec(ps$pheno_me_stats),
+    traits_se_stats  = fmt_vec(ps$traits_se_stats),
+    traits_me_stats  = fmt_vec(ps$traits_me_stats),
     se_merge_stats   = ps$se_merge_stats,
     me_merge_stats   = ps$me_merge_stats,
     maf_threshold    = ps$maf_threshold,
