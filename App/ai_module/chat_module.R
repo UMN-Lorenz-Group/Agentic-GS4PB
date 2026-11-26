@@ -2,6 +2,11 @@
 
 source("ai_module/system_prompt.R",   local = TRUE)
 source("ai_module/context_builder.R", local = TRUE)
+# Provider/model/credential resolution. Sourced here, like the two above, so
+# this module is usable anywhere it is sourced — initSharedChat() and the
+# Assistant Model panel both call into it, and a test harness or a smaller app
+# that sourced only chat_module.R would otherwise fail at the first one.
+source("ai_module/provider.R",        local = TRUE)
 
 # promises' infix operators are used in send_message. app.R happens to attach
 # promises through its mass library() sweep, but depending on that makes this
@@ -25,15 +30,20 @@ img_content <- function(img) {
 }
 
 # ── MIME type helper ─────────────────────────────────────────────────────────
+# NULL for anything unrecognised, and the callers refuse the attachment.
+#
+# The fallback used to be "image/png", which mislabelled every unknown
+# extension. That is worse than refusing: some providers reject a mislabelled
+# image outright, others silently re-encode it, and with more than one provider
+# in play the behaviour would differ between deployments for no visible reason.
 mime_from_ext <- function(path) {
-  ext <- tolower(tools::file_ext(path))
-  switch(ext,
+  switch(tolower(tools::file_ext(path)),
     png  = "image/png",
     jpg  = ,
     jpeg = "image/jpeg",
     gif  = "image/gif",
     webp = "image/webp",
-    "image/png"   # fallback
+    NULL
   )
 }
 
@@ -60,8 +70,10 @@ autoAttachPlot <- function(ps) {
   p <- shiny::isolate(ps$me_gp_current_plot)
   if (is.null(p) || !nzchar(p) || !file.exists(p)) return(NULL)
   if (identical(shiny::isolate(ps$last_auto_plot), p)) return(NULL)
+  mime <- mime_from_ext(p)
+  if (is.null(mime)) return(NULL)      # unrecognised: do not guess a type
   img <- tryCatch(
-    list(mime     = mime_from_ext(p),
+    list(mime     = mime,
          b64      = base64enc::base64encode(p),
          filename = basename(p),
          path     = p,
@@ -77,36 +89,28 @@ autoAttachPlot <- function(ps) {
 # Both chatModuleServer and floatingChatServer read/write these.
 
 initSharedChat <- function(ps, run_log = NULL) {
-  # ellmer resolves credentials lazily inside chat_async, so a missing key
-  # would otherwise reach base_request → key_get → cli_abort and crash the
-  # observer synchronously (past the %...!% promise handler). Check up front.
-  api_key <- Sys.getenv("ANTHROPIC_API_KEY")
-  if (!nzchar(api_key)) {
-    reason <- paste0(
-      "ANTHROPIC_API_KEY is not set. Add it to .Renviron at the project root ",
-      "(or .env for Docker), then restart R or run readRenviron('.Renviron') ",
-      "and reload the app."
-    )
+  # Which provider, which model, whose key: all of it resolved in
+  # ai_module/provider.R and kept on ps, so the UI can report the configuration
+  # without re-reading the environment and nothing else in the app has to know
+  # a provider's name.
+  #
+  # The up-front check stays, for the reason it always did: ellmer resolves
+  # credentials lazily inside chat_async, so a missing key would otherwise
+  # reach base_request → key_get → cli_abort and crash the observer
+  # synchronously, past the %...!% promise handler. What changed is that it
+  # checks the configured provider's own variable and names that one, rather
+  # than always naming ANTHROPIC_API_KEY — which was wrong, and unhelpfully so,
+  # for every other provider.
+  cfg <- gs4pb_provider_config()
+  ps$chat_provider <- cfg
+
+  if (!isTRUE(cfg$ok)) {
     ps$chat_client             <- NULL
-    ps$chat_unavailable_reason <- reason
-    message("AI Assistant unavailable: ", reason)
+    ps$chat_unavailable_reason <- cfg$reason
+    message("AI Assistant unavailable: ", cfg$reason)
   } else {
     ps$chat_client <- tryCatch(
-      ellmer::chat_anthropic(
-        system_prompt = gs4pb_system_prompt(),
-        # Model is runtime-configurable via GS4PB_CHAT_MODEL (.Renviron / -e in Docker).
-        # Default: claude-opus-4-8. Swap without a code change or rebuild.
-        # NOTE: the multimodal (image) path builds its own request — keep the
-        # model there in sync with this one.
-        model         = gs4pb_chat_model(),
-        # Prompt caching. ellmer defaults to "5m" already, so this is explicit
-        # rather than new: the ~8k-token system prompt and the tool schemas are
-        # a stable prefix, read back at ~10% of input price on every turn after
-        # the first. "1h" is NOT a free upgrade — Anthropic bills cache writes
-        # at 125% for 5m and 200% for 1h, so the longer TTL only pays off when a
-        # session reliably has gaps longer than five minutes.
-        cache         = Sys.getenv("GS4PB_CHAT_CACHE", unset = "5m")
-      ),
+      gs4pb_make_chat(gs4pb_system_prompt(), cfg),
       error = function(e) {
         reason <- paste("AI Assistant init failed:", conditionMessage(e))
         ps$chat_unavailable_reason <- reason
@@ -115,12 +119,22 @@ initSharedChat <- function(ps, run_log = NULL) {
       }
     )
   }
+  # Endpoint probe: once, here, and cached — not on every render. The failure
+  # it exists for is real and specific (a compute node with no egress, where
+  # the pipeline works and the assistant does not), but the user should learn
+  # that from a panel rather than from a spinner that gives up after three
+  # minutes. Three seconds, not five: this is on the session startup path.
+  ps$chat_probe <- tryCatch(
+    gs4pb_endpoint_reachable(timeout_sec = 3, cfg = cfg),
+    error = function(e) NULL)
+
   ps$chat_history  <- reactiveVal(list())
   ps$welcome_sent  <- FALSE          # shared flag — only ONE module sends the welcome
 
   # Request queue for the one ellmer client (see dispatch() in makeChatCore):
   # one request in flight at a time, shared by both widgets.
   q <- new.env(parent = emptyenv()); q$busy <- FALSE; q$pending <- list()
+  q$auto_turns <- 0L                 # trampoline cap; see dispatch()
   ps$chat_queue <- q
 
   # Autonomy governor. L1 by default: a fresh session can be navigated and
@@ -231,63 +245,16 @@ plan_emit <- function(ps) {
   }
 }
 
-# ── Model selection ──────────────────────────────────────────────────────────
-# Two tiers, because the work is not uniform. Interpreting a status line or
-# summarising a results table is routine and runs fine on the cheaper model;
-# drafting a multi-step plan or reading cross-validation output is not.
+# Model selection, provider selection and endpoint reachability all moved to
+# ai_module/provider.R: gs4pb_chat_model(), gs4pb_provider_config(),
+# gs4pb_make_chat(), gs4pb_endpoint_reachable().
 #
-# GS4PB_CHAT_MODEL still sets the primary model and remains the single knob for
-# anyone who does not want the split. GS4PB_CHAT_MODEL_ROUTINE opts in to it.
-gs4pb_chat_model <- function()
-  Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8")
+# gs4pb_routine_model() and GS4PB_CHAT_MODEL_ROUTINE went with them — deleted
+# rather than moved. They described a two-tier cheap/expensive model split that
+# was never built: the function was called from nowhere and there was no second
+# client to route to. A documented knob that does nothing is worse than no
+# knob, so it is gone from the architecture doc too.
 
-gs4pb_routine_model <- function() {
-  m <- Sys.getenv("GS4PB_CHAT_MODEL_ROUTINE", unset = "")
-  if (nzchar(m)) m else gs4pb_chat_model()
-}
-
-# ── API reachability ─────────────────────────────────────────────────────────
-# The pipeline runs fine offline; the assistant does not. Two failure modes are
-# worth separating because they need different messages: no key at all (caught
-# up front in initSharedChat, since ellmer resolves credentials lazily inside
-# chat_async and would otherwise abort past the promise handler), versus a key
-# that is present but the endpoint is unreachable — the HPC compute-node case.
-#
-# This only reports; it does not gate. Phase 5 uses it to refuse to *start* a
-# plan, which is the point at which an unreachable API stops being an
-# inconvenience and starts stranding half-executed work.
-gs4pb_api_reachable <- function(timeout_sec = 5) {
-  if (!nzchar(Sys.getenv("ANTHROPIC_API_KEY")))
-    return(list(ok = FALSE, code = "NO_KEY",
-                reason = "ANTHROPIC_API_KEY is not set."))
-
-  # httr2, not url(). A base::url() connection reports failure for reasons that
-  # have nothing to do with reachability and can take the R process down with
-  # it; httr2 is also what ellmer itself uses, so this tests the same path the
-  # real request will take and adds no dependency.
-  #
-  # ANY HTTP status counts as reachable — including 401. This probe is
-  # deliberately unauthenticated, so a 401 is the *correct* answer and is
-  # positive proof the endpoint answered. Only a connection-level failure
-  # (DNS, refused, timeout) means unreachable.
-  res <- tryCatch({
-    resp <- httr2::req_perform(
-      httr2::req_error(
-        httr2::req_timeout(
-          httr2::request("https://api.anthropic.com/v1/models"), timeout_sec),
-        is_error = function(x) FALSE))
-    list(reached = TRUE, status = httr2::resp_status(resp))
-  }, error = function(e) list(reached = FALSE, msg = conditionMessage(e)))
-
-  if (isTRUE(res$reached))
-    return(list(ok = TRUE, code = "OK", status = res$status, reason = NULL))
-
-  list(ok = FALSE, code = "UNREACHABLE",
-       reason = paste0(
-         "api.anthropic.com could not be reached (", res$msg, "). The pipeline ",
-         "works normally; the AI assistant will not. On HPC this usually means ",
-         "the compute node has no outbound internet."))
-}
 
 
 # ── Shared chat core ─────────────────────────────────────────────────────────
@@ -308,6 +275,17 @@ gs4pb_api_reachable <- function(timeout_sec = 5) {
 # (for ns() and sendCustomMessage) and its local staged-image reactiveVal.
 # `actx` (agent_ctx from agent_tools.R) is needed only for the L2 approval
 # flow; without it the widgets still chat, they just cannot approve anything.
+# How many app-generated turns in a row before automatic follow-ups pause.
+# This is a different scope from the per-request tool budget in agent_tools.R
+# and it has to be: the per-request counter resets on every request, and the
+# trampoline creates a request per event, so it can never bound the trampoline
+# itself.
+gs4pb_max_auto_turns <- function() {
+  x <- suppressWarnings(as.integer(
+    Sys.getenv("GS4PB_CHAT_MAX_AUTO_TURNS", unset = "")))
+  if (is.na(x) || x < 1L) 12L else x
+}
+
 makeChatCore <- function(session, ps, staged_img, actx = NULL) {
 
   # Index of the last turn this widget has rendered. Each widget tracks its own,
@@ -457,8 +435,36 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
     q <- shiny::isolate(ps$chat_queue)
     if (is.null(q)) {                    # a caller that skipped initSharedChat
       q <- new.env(parent = emptyenv()); q$busy <- FALSE; q$pending <- list()
+      q$auto_turns <- 0L
       ps$chat_queue <- q
     }
+
+    # The trampoline is where the loop can actually run away: a plan or
+    # approval outcome is re-injected as a synthetic user turn, each of which
+    # starts a fresh request with a fresh tool budget. Nothing bounded how many
+    # times that could happen — a model that keeps producing events for itself
+    # had only the session's lifetime as a limit.
+    #
+    # A turn the human actually typed always resets the count; only
+    # app-generated ones accumulate.
+    if (identical(kind, "user")) {
+      q$auto_turns <- 0L
+    } else {
+      lim <- gs4pb_max_auto_turns()
+      if ((q$auto_turns %||% 0L) >= lim) {
+        push_turn(list(role = "assistant", content = paste0(
+          "*Paused automatic follow-ups after ", lim, " app-generated turns in ",
+          "a row. Any running plan and its jobs are unaffected, and every event ",
+          "is still recorded in the Run Log. Send me a message when you want me ",
+          "to pick up again.*")))
+        # Running after() matters: it is what clears the "Assistant is
+        # responding" notification, which would otherwise stay up for good.
+        if (is.function(after)) tryCatch(after(), error = function(e) NULL)
+        return(invisible(0L))
+      }
+      q$auto_turns <- (q$auto_turns %||% 0L) + 1L
+    }
+
     q$pending[[length(q$pending) + 1L]] <- list(
       body = body, img = img, after = after, kind = kind, run = run_request)
     if (!isTRUE(q$busy)) start_next(q)
@@ -493,6 +499,11 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
   }
 
   run_request <- function(item, done) {
+    # One request, one tool-call budget. Reset here rather than in dispatch()
+    # because a queued item may wait while another request is in flight, and
+    # the counter has to belong to the request that is actually running.
+    if (!is.null(actx)) gate_turn_reset(actx)
+
     full <- paste0(buildPipelineContext(ps), "\n\n", item$body)
     img  <- item$img
     after <- item$after
@@ -507,7 +518,7 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
     on_error <- function(e) {
       showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
       push_turn(list(role    = "assistant",
-                     content = paste0("*Error communicating with Claude:* ",
+                     content = paste0("*Error communicating with the AI provider:* ",
                                       conditionMessage(e))))
       finish()
     }
@@ -543,7 +554,8 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
       timeout <- promises::promise(function(resolve, reject) {
         later::later(function() reject(simpleError(paste0(
           "no response after ", round(secs), " seconds. The request may still ",
-          "be running; try again, or check that api.anthropic.com is reachable."
+          "be running; try again, or open the Assistant Model panel to check ",
+          "which provider and endpoint are in use."
         ))), delay = secs)
       })
 
@@ -1045,6 +1057,18 @@ chatModuleUI <- function(id) {
           solidHeader = TRUE, status = "primary", collapsible = TRUE,
           uiOutput(ns("status_card"))
         ),
+        # Which model is answering, on whose account, at which endpoint.
+        # Collapsed by default: a breeder never needs it, and whoever deployed
+        # the container needs it exactly once, on the first boot. It is also
+        # the only place that says whether the key was found — deliberately
+        # separate from "Before Planning", which lists things the user can act
+        # on.
+        box(
+          width = 12, title = "Assistant Model",
+          solidHeader = TRUE, status = "info",
+          collapsible = TRUE, collapsed = TRUE,
+          uiOutput(ns("provider_card"))
+        ),
         # What the assistant and the user actually did this session — the
         # answer to "what just ran?" without scrolling the transcript.
         box(
@@ -1057,7 +1081,10 @@ chatModuleUI <- function(id) {
       ),
       column(8,
         box(
-          width = 12, title = "GS4PB Agentic AI Assistant (Claude)",
+          # No provider in the title: a box title is static UI, and the
+          # provider is now a runtime setting. It is reported, live, in the
+          # Assistant Model panel instead.
+          width = 12, title = "GS4PB Agentic AI Assistant",
           solidHeader = TRUE, status = "success",
           shinychat::chat_ui(ns("chat"), height = "560px"),
           # L2 proposals awaiting a decision (empty when there are none)
@@ -1088,18 +1115,9 @@ chatModuleUI <- function(id) {
                          label = "Export as HTML",
                          class = "btn-sm btn-default")
           ),
-          tags$div(
-            style = "margin-top:12px; padding:8px 12px; background-color:#f8f9fa; border-left:3px solid #adb5bd; border-radius:3px;",
-            tags$p(
-              style = "margin:0; font-size:11px; color:#6c757d; line-height:1.6;",
-              icon("shield-alt", style = "margin-right:4px;"),
-              tags$strong("Data Privacy: "),
-              "Your uploaded files (VCF, phenotype, coordinates) ",
-              tags$strong("never leave this app."),
-              " Only pipeline summary statistics (e.g., sample counts, marker counts, CV accuracy) and your chat messages are sent to the Claude API.",
-              " Per Anthropic\u2019s API policy, this data is not used to train Claude."
-            )
-          )
+          # Rendered, not static. The one claim here that must never be stale
+          # is where the data goes, and that is now a runtime setting.
+          uiOutput(ns("privacy_note"))
         )
       )
     )
@@ -1116,6 +1134,14 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
       req(input$chat_img_upload)
       f    <- input$chat_img_upload
       mime <- mime_from_ext(f$datapath)
+      # Refuse rather than guess a type — see mime_from_ext().
+      if (is.null(mime)) {
+        showNotification(
+          paste0("Could not attach ", f$name,
+                 ": only PNG, JPEG, GIF and WebP images are supported."),
+          type = "warning", duration = 8)
+        return(invisible(NULL))
+      }
       b64  <- base64enc::base64encode(f$datapath)
       staged_img(list(mime = mime, b64 = b64, filename = f$name))
     })
@@ -1198,9 +1224,83 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
                          type = "error", duration = 8))
     })
 
+    # Which model is answering, on whose account, at which endpoint. Rows come
+    # from gs4pb_provider_status() in provider.R, which returns plain data and
+    # has no access to a key value — see the note there.
+    output$provider_card <- renderUI({
+      cfg <- ps$chat_provider %||% gs4pb_provider_config()
+      rows <- gs4pb_provider_status(cfg, ps$chat_probe, ps$agent_prompt_ok)
+
+      tagList(
+        lapply(rows, function(r) tags$div(
+          class = paste("gs4pb-setup-row",
+                        if (isTRUE(r$ok)) "gs4pb-setup-ok" else "gs4pb-setup-todo"),
+          tags$span(class = "gs4pb-setup-mark",
+                    if (isTRUE(r$ok)) icon("check-circle") else icon("circle", class = "far")),
+          tags$span(class = "gs4pb-setup-label", r$label),
+          tags$span(class = "gs4pb-setup-value", r$value)
+        )),
+        if (!isTRUE(cfg$ok))
+          tags$p(class = "gs4pb-setup-hint", cfg$reason),
+        # Settings that were set but will have no effect. Silence here is how
+        # a deployer loses an afternoon.
+        lapply(cfg$warnings, function(w)
+          tags$p(class = "gs4pb-setup-hint",
+                 tags$small(class = "text-warning", icon("exclamation-triangle"), " ", w))),
+        tags$p(class = "gs4pb-setup-hint",
+               tags$small("Set with GS4PB_CHAT_PROVIDER, GS4PB_CHAT_MODEL and ",
+                          "GS4PB_CHAT_BASE_URL at run time. See .env.example."))
+      )
+    })
+
+    # What leaves this app, and where it goes. Rendered rather than static
+    # because the destination is now a deployment setting: the old text named
+    # Anthropic's training policy, which is a claim we cannot make on behalf of
+    # whichever provider someone else configures.
+    output$privacy_note <- renderUI({
+      cfg <- ps$chat_provider %||% gs4pb_provider_config()
+      dest <- if (!is.na(cfg$endpoint))
+        paste0(cfg$label, " (", cfg$endpoint, ")") else cfg$label
+
+      tags$div(
+        style = paste("margin-top:12px; padding:8px 12px; background-color:#f8f9fa;",
+                      "border-left:3px solid #adb5bd; border-radius:3px;"),
+        tags$p(
+          style = "margin:0; font-size:11px; color:#6c757d; line-height:1.6;",
+          icon("shield-alt", style = "margin-right:4px;"),
+          tags$strong("Data Privacy: "),
+          "Your uploaded files (VCF, phenotype, coordinates) ",
+          tags$strong("never leave this app."),
+          " Each turn sends the configured AI provider: pipeline summary",
+          " statistics (e.g. sample counts, marker counts, CV accuracy), your",
+          " chat messages, the assistant's own instructions and tool",
+          " definitions, and — if you ask about a plot, or have one open on",
+          " the ME GP tab — that plot as an image. Nothing else.",
+          tags$br(),
+          "Currently configured: ", tags$strong(dest), ". ",
+          if (isTRUE(cfg$local_endpoint))
+            tags$span(style = "color:#2d7a4f;",
+                      "That endpoint is on your own network, so nothing is sent",
+                      " to a third party.")
+          else
+            tags$span("How that provider stores, retains or trains on what it",
+                      " receives is governed by its own terms; this app makes no",
+                      " claim about it. If your data must not leave your network,",
+                      " configure a local provider (ollama, vllm, or",
+                      " openai_compatible pointed at your own endpoint).")
+        )
+      )
+    })
+
     output$autonomy_note <- renderUI({
       lvl <- ps$autonomy_level %||% "L1"
-      reach <- gs4pb_api_reachable()
+      # Was gs4pb_api_reachable() — a blocking HTTP GET of up to five seconds,
+      # on the Shiny main thread, inside renderUI. It re-ran on every autonomy
+      # change, so on a compute node with no outbound internet (the very case
+      # it was written for) it stalled the UI for five seconds each time.
+      # The endpoint probe now runs once at startup and is reported in the
+      # Assistant Model panel; what belongs here is the instant, local check.
+      reason <- ps$chat_unavailable_reason
       tagList(
         if (lvl %in% c("L3", "L4"))
           tags$p(class = "gs4pb-autonomy-hint",
@@ -1214,9 +1314,9 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
                  icon("hand-pointer"),
                  " At this level you drive the pipeline tabs yourself. Raise the",
                  " level to L3 to have a plan drafted and run for you."),
-        if (!isTRUE(reach$ok))
+        if (!is.null(reason) && nzchar(reason) && is.null(ps$chat_client))
           tags$p(tags$small(class = "text-danger",
-                            tags$strong("Assistant unavailable: "), reach$reason))
+                            tags$strong("Assistant unavailable: "), reason))
       )
     })
 
@@ -1620,6 +1720,14 @@ floatingChatServer <- function(id, ps, actx = NULL) {
       req(input$float_img_upload)
       f    <- input$float_img_upload
       mime <- mime_from_ext(f$datapath)
+      # Refuse rather than guess a type — see mime_from_ext().
+      if (is.null(mime)) {
+        showNotification(
+          paste0("Could not attach ", f$name,
+                 ": only PNG, JPEG, GIF and WebP images are supported."),
+          type = "warning", duration = 8)
+        return(invisible(NULL))
+      }
       b64  <- base64enc::base64encode(f$datapath)
       staged_img(list(mime = mime, b64 = b64, filename = f$name))
     })

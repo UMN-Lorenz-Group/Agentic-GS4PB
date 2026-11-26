@@ -8,7 +8,11 @@
 # tagged, pushed and rolled back like any other.
 #
 #   docker build -f Dockerfile.agentic -t gs4pb-ai:agentic .
-#   docker run -d -p 8082:8080 --env-file .Renviron gs4pb-ai:agentic
+#   docker run -d -p 8082:8080 --env-file .env gs4pb-ai:agentic
+#
+# --env-file .env, not .Renviron: .Renviron on this machine holds a live key
+# and is the file .dockerignore exists to keep out of images. .env.example
+# lists every variable; copy it to .env and fill it in.
 #
 # BASE must be an image whose R library already matches renv.lock (ellmer
 # 0.4.1, shinychat 0.3.0, setuptools<81 in the venv). Override with
@@ -25,5 +29,11 @@ COPY App/www        ./www
 COPY App/tests      ./tests
 
 # Same entry as the base; kept explicit so the overlay does not depend on it.
+#
+# NOTE the port differs from the full image, which serves 3838. That is not
+# deliberate design, it is history: the dev container was created against 8080
+# and recreating it would cost a running session. Both are now driven by
+# GS4PB_APP_PORT, so either can be overridden at run time without a rebuild.
+ENV GS4PB_APP_PORT=8080
 EXPOSE 8080 8081
-CMD ["R", "-e", "shiny::runApp('/srv/shiny-server', host = '0.0.0.0', port = 8080)"]
+CMD ["R", "-e", "shiny::runApp('/srv/shiny-server', host = '0.0.0.0', port = as.integer(Sys.getenv('GS4PB_APP_PORT', '8080')))"]

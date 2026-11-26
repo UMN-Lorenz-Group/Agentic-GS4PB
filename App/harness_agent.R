@@ -11,7 +11,8 @@
 # 12-minute ME CV.
 #
 # Run:  Rscript harness_agent.R      (or via .claude/launch.json)
-# Needs ANTHROPIC_API_KEY; makes real API calls.
+# Needs whatever credential GS4PB_CHAT_PROVIDER requires (ANTHROPIC_API_KEY by
+# default — see .env.example); makes real API calls.
 
 library(shiny)
 library(shinydashboard)
@@ -27,6 +28,7 @@ source("ai_module/plan_runner.R")
 source("ai_module/agent_tools.R")
 source("ai_module/system_prompt.R")
 source("ai_module/context_builder.R")
+source("ai_module/provider.R")
 source("ai_module/chat_module.R")
 
 # A pipeline that looks like it has finished an ME cross-validation, so the
@@ -249,7 +251,8 @@ server <- function(input, output, session) {
       tryCatch(register_gs4pb_tools(client, agent_context),
                error = function(e)
                  message("tools not registered: ", conditionMessage(e)))
-    else message("no chat client — is ANTHROPIC_API_KEY set?")
+    else message("no chat client — ", shiny::isolate(ps$chat_unavailable_reason)
+                 %||% "provider not configured")
   })
 
   # Mounted after the tools so the approval cards share the agent context.
@@ -307,11 +310,17 @@ server <- function(input, output, session) {
   }, ignoreNULL = TRUE)
 
   output$probe <- renderText({
-    r <- gs4pb_api_reachable()
+    cfg <- ps$chat_provider %||% gs4pb_provider_config()
+    r   <- ps$chat_probe %||% list(ok = NA, code = "NOT_PROBED")
     paste0(
-      "API reachable : ", r$ok, if (!r$ok) paste0(" (", r$code, ")") else "", "\n",
+      "provider      : ", cfg$provider, " (", cfg$code, ")\n",
+      "endpoint      : ", if (is.na(cfg$endpoint)) "provider default" else cfg$endpoint, "\n",
+      "credential    : ", if (is.na(cfg$key_expected)) "resolved by the provider"
+                          else paste0(cfg$key_expected, " ",
+                                      if (isTRUE(cfg$key_present)) "found" else "NOT set"), "\n",
+      "endpoint probe: ", format(r$ok), if (!isTRUE(r$ok)) paste0(" (", r$code, ")") else "", "\n",
       "chat client   : ", !is.null(ps$chat_client), "\n",
-      "model         : ", gs4pb_chat_model(), "\n",
+      "model         : ", cfg$model, "\n",
       "autonomy      : ", ps$autonomy_level %||% "L1", "\n",
       "tools         : ", length(GS4PB_TOOL_CLASSES), " registered\n",
       "registry      : ", length(app_registry), " steps"

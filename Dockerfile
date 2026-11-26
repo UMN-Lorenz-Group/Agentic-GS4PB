@@ -175,8 +175,17 @@ RUN python3.12 -m venv /srv/shiny-server/renv/python/virtualenvs/renv-python-3.1
 # renv's .Rprofile sandboxes the library path and hides packages installed to site-library.
 RUN rm -f /srv/shiny-server/.Rprofile
 
+ENV GS4PB_APP_PORT=3838
 EXPOSE 3838
+
+# The MCP server binds 127.0.0.1 by default and GS4PB_MCP_HOST is not set here
+# on purpose: publishing an unauthenticated state server from a shipped image
+# is a worse default than leaving the port unused. Opt in with
+#   -e GS4PB_MCP_HOST=0.0.0.0 -p 8081:8081
 EXPOSE 8081
 
-# Pass API key at runtime: docker run -e ANTHROPIC_API_KEY=sk-ant-... -p 3838:3838 gs4pb-ai
-CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server\", host = \"0.0.0.0\", port = 3838)"]
+# Credentials are never baked in; pass them at run time. The provider is
+# configurable — see README.md and .env.example:
+#   docker run --env-file .env -p 3838:3838 gs4pb-ai
+# The port is overridable with -e GS4PB_APP_PORT=...
+CMD ["R", "-e", "shiny::runApp(\"/srv/shiny-server\", host = \"0.0.0.0\", port = as.integer(Sys.getenv(\"GS4PB_APP_PORT\", \"3838\")))"]

@@ -459,7 +459,9 @@ test_that("a request error frees the line for the next one", {
     for (i in 1:5) later::run_now(0.05)
     expect_length(sent$calls, 2)                    # the queue moved on
     h <- shiny::isolate(session$userData$ps$chat_history())
-    expect_match(h[[3]]$content, "Error communicating with Claude.*boom")
+    # Names no provider: the provider is a runtime setting now, so a hermetic
+    # test must not depend on which one is configured.
+    expect_match(h[[3]]$content, "Error communicating with the AI provider.*boom")
   })
 })
 

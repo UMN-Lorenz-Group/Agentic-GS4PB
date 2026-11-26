@@ -41,6 +41,7 @@ source("ai_module/plan_runner.R")
 source("ai_module/agent_tools.R")
 source("ai_module/system_prompt.R")
 source("ai_module/context_builder.R")
+source("ai_module/provider.R")
 source("ai_module/chat_module.R")
 
 # Initialise pipeline state JSON path (used by MCP server + AI chat)
@@ -3048,6 +3049,14 @@ server <- function(input,output,session){
     plan_store   = plan_store_on(ps),
     propose_plan = plan_sink(ps),
     cancel_job   = function(ticket) jm_cancel(jobs, ticket),
+    # Surfaced in the Assistant Model panel. If the agent rules did not reach
+    # the system prompt, the tools are still armed and the model has none of
+    # the "do not retry / wait for approval" contract — the user must be able
+    # to see that rather than infer it from odd behaviour.
+    set_prompt_status = function(s) {
+      ps$agent_prompt_ok     <- isTRUE(s$ok)
+      ps$agent_prompt_reason <- s$reason
+    },
     run_log = run_log,
     log = function(entry) {
       ps$last_tool_decision <- entry
