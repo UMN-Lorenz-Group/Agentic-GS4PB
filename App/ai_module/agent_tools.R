@@ -138,6 +138,60 @@ agent_ctx <- function(step_ctx,
        turn = turn)
 }
 
+# ── Open-ended parameter bags ────────────────────────────────────────────────
+# Four tools take "whatever parameters this step has", which cannot be a closed
+# schema: the parameter set comes from the registry per step, while a tool
+# schema is fixed when the tool is registered. One tool per step would mean a
+# dozen near-identical tools for the model to choose between — a worse trade.
+#
+# Two wire forms, chosen by gs4pb_param_style() in provider.R:
+#
+#   "object" — type_object(.additional_properties = TRUE). The natural form,
+#              and the only one Anthropic's schema needs.
+#   "json"   — the same bag as a JSON string, because ellmer 0.4.1 refuses to
+#              serialise an open object for the OpenAI schema at all.
+#
+# Both arrive under the same argument name, so every body and the plan
+# normaliser read one key regardless of form.
+gs4pb_param_arg <- function(style, description, required = TRUE) {
+  if (identical(style, "json"))
+    ellmer::type_string(
+      paste0(description,
+             " Give it as a JSON object, for example {\"k\": 5, \"CVMet\": \"CV2\"}."),
+      required = required)
+  else
+    ellmer::type_object(.description = description,
+                        .additional_properties = TRUE, .required = required)
+}
+
+# Normalise whichever form arrived into a named list.
+#
+# jsonlite::fromJSON(simplifyVector = FALSE), not a name/value-pair format:
+# validate_step_params() in action_registry.R checks is.numeric() and
+# is.logical() and does NOT coerce, so a wire format that delivered everything
+# as a string would see every numeric parameter refused as BAD_PARAM. fromJSON
+# yields real numerics and logicals and needs no coercion layer.
+gs4pb_params_from_arg <- function(x) {
+  if (is.null(x)) return(list(ok = TRUE, params = list()))
+  if (is.list(x))  return(list(ok = TRUE, params = as.list(x)))
+  if (!is.character(x) || length(x) != 1L)
+    return(list(ok = FALSE, code = "BAD_PARAMS",
+                reason = "parameters must be a JSON object or a set of names and values."))
+  s <- trimws(x)
+  if (!nzchar(s) || identical(s, "{}")) return(list(ok = TRUE, params = list()))
+  parsed <- tryCatch(jsonlite::fromJSON(s, simplifyVector = FALSE),
+                     error = function(e) e)
+  if (inherits(parsed, "error"))
+    return(list(ok = FALSE, code = "BAD_PARAMS_JSON",
+                reason = paste0("parameters was not valid JSON (",
+                                conditionMessage(parsed),
+                                "). Send a JSON object like {\"k\": 5}.")))
+  if (!is.list(parsed) || (length(parsed) && is.null(names(parsed))))
+    return(list(ok = FALSE, code = "BAD_PARAMS_JSON",
+                reason = "parameters must be a JSON object, not an array or a bare value."))
+  list(ok = TRUE, params = parsed)
+}
+
 # Map a tool name to the action class the governor should judge it by. run_step
 # is the exception: its class is whatever the registry declares for the step it
 # names (compute_cheap for a filter, compute_heavy for CV), so it is resolved
@@ -170,7 +224,7 @@ tool_action_class <- function(name, args, registry) {
 }
 
 # ── The tools ────────────────────────────────────────────────────────────────
-gs4pb_agent_tools <- function(actx) {
+gs4pb_agent_tools <- function(actx, param_style = "object") {
 
   reg <- function() actx$registry
 
@@ -328,7 +382,9 @@ gs4pb_agent_tools <- function(actx) {
       if (is.null(step))
         return(list(ok = FALSE,
                     error = paste0("No step '", step_id, "'.")))
-      params <- as.list(parameters)
+      pr <- gs4pb_params_from_arg(parameters)
+      if (!isTRUE(pr$ok)) return(list(ok = FALSE, code = pr$code, error = pr$reason))
+      params <- pr$params
       chk <- check_step(step_id, actx$step_ctx, overrides = params,
                         registry = reg())
       # A precondition failure is fine here — the point of prefilling is often
@@ -349,9 +405,8 @@ gs4pb_agent_tools <- function(actx) {
     name = "set_parameters",
     arguments = list(
       step_id = ellmer::type_string("Registry id of the step."),
-      parameters = ellmer::type_object(
-        .description = "Parameter names and values to set.",
-        .additional_properties = TRUE)
+      parameters = gs4pb_param_arg(param_style,
+        "Parameter names and values to set.")
     ),
     annotations = class_annotations("prefill", "Fill in parameters")
   )
@@ -366,7 +421,9 @@ gs4pb_agent_tools <- function(actx) {
   # back to the model.
   t_run <- ellmer::tool(
     function(step_id, parameters = NULL) {
-      params <- if (is.null(parameters)) list() else as.list(parameters)
+      pr <- gs4pb_params_from_arg(parameters)
+      if (!isTRUE(pr$ok)) return(list(ok = FALSE, code = pr$code, error = pr$reason))
+      params <- pr$params
       res <- run_step(step_id, actx$step_ctx, overrides = params,
                       source = "agent", registry = reg())
       if (isTRUE(res$ok)) {
@@ -392,9 +449,9 @@ gs4pb_agent_tools <- function(actx) {
     name = "run_step",
     arguments = list(
       step_id = ellmer::type_string("Registry id of the step, e.g. 'me_cv'."),
-      parameters = ellmer::type_object(
-        .description = "Parameter names and values to override. Omit to run with what is on screen.",
-        .additional_properties = TRUE, .required = FALSE)
+      parameters = gs4pb_param_arg(param_style,
+        "Parameter names and values to override. Omit to run with what is on screen.",
+        required = FALSE)
     ),
     # Annotated as the heaviest class it can carry: the annotation is static
     # per tool, the real class is judged per call by the gate.
@@ -427,9 +484,9 @@ gs4pb_agent_tools <- function(actx) {
       steps = ellmer::type_array(
         ellmer::type_object(
           step_id          = ellmer::type_string("Registry id of the step, e.g. 'me_cv'."),
-          parameters       = ellmer::type_object(
-            .description = "Parameter overrides for this step. Omit to use what is on screen.",
-            .additional_properties = TRUE, .required = FALSE),
+          parameters       = gs4pb_param_arg(param_style,
+            "Parameter overrides for this step. Omit to use what is on screen.",
+            required = FALSE),
           checkpoint_after = ellmer::type_boolean(
             "Pause for the user's review after this step. Default FALSE.", required = FALSE)
         ),
@@ -481,7 +538,9 @@ gs4pb_agent_tools <- function(actx) {
     function(parameters = NULL, reason = NULL) {
       if (is.null(actx$runner))
         return(list(ok = FALSE, error = "No plan runner in this session."))
-      overrides <- if (is.null(parameters)) list() else as.list(parameters)
+      pa <- gs4pb_params_from_arg(parameters)
+      if (!isTRUE(pa$ok)) return(list(ok = FALSE, code = pa$code, error = pa$reason))
+      overrides <- pa$params
       res <- pr_retry(actx$runner, overrides, by = "agent")
       if (isTRUE(res$ok))
         list(ok = TRUE, plan_id = res$plan$id, status = res$plan$status,
@@ -497,9 +556,9 @@ gs4pb_agent_tools <- function(actx) {
       "retry unchanged after what looks like a transient worker failure."),
     name = "retry_step",
     arguments = list(
-      parameters = ellmer::type_object(
-        .description = "Parameter overrides for the retry. Omit to retry unchanged.",
-        .additional_properties = TRUE, .required = FALSE),
+      parameters = gs4pb_param_arg(param_style,
+        "Parameter overrides for the retry. Omit to retry unchanged.",
+        required = FALSE),
       reason = ellmer::type_string("Why this retry should succeed, in a few words.",
                                    required = FALSE)),
     annotations = class_annotations("compute_heavy", "Retry a failed plan step")
@@ -516,10 +575,19 @@ propose_plan_from_args <- function(args, actx) {
   steps <- args$steps
   if (is.null(steps) || !length(steps))
     return(plan_fail("EMPTY_PLAN", "The plan has no steps."))
-  steps <- lapply(steps, function(s) list(
-    step_id          = s$step_id,
-    overrides        = as.list(s$parameters %||% list()),
-    checkpoint_after = isTRUE(s$checkpoint_after)))
+  # Each step's bag may arrive as an object or as a JSON string, depending on
+  # the provider's schema dialect; a malformed one is a refusal the model can
+  # act on rather than a silently empty override set.
+  bad <- NULL
+  steps <- lapply(steps, function(s) {
+    pr <- gs4pb_params_from_arg(s$parameters)
+    if (!isTRUE(pr$ok) && is.null(bad)) bad <<- pr
+    list(step_id          = s$step_id,
+         overrides        = if (isTRUE(pr$ok)) pr$params else list(),
+         checkpoint_after = isTRUE(s$checkpoint_after))
+  })
+  if (!is.null(bad))
+    return(plan_fail(bad$code, bad$reason))
 
   cur <- actx$plan_store$get()
   if (plan_is_live(cur))
@@ -657,7 +725,13 @@ gate_reject <- function(actx, code, text, retry = "never", id = NULL,
 # stops, explains, and waits. The user's click on the card — not the model —
 # is what eventually executes it (approve_proposal() in approvals.R).
 register_gs4pb_tools <- function(chat, actx, tools = NULL) {
-  tools <- tools %||% gs4pb_agent_tools(actx)
+  # The schema dialect is a property of the client, so it is decided here and
+  # not by the caller. gs4pb_param_style() probes this provider rather than
+  # matching its name; with provider.R absent (a test sourcing only this file)
+  # the open-object form is kept, which is what every existing caller got.
+  style <- if (exists("gs4pb_param_style", mode = "function"))
+    gs4pb_param_style(chat) else "object"
+  tools <- tools %||% gs4pb_agent_tools(actx, param_style = style)
   for (tl in tools) chat$register_tool(tl)
 
   # The model should know the rules of engagement up front rather than discover
@@ -793,7 +867,13 @@ register_gs4pb_tools <- function(chat, actx, tools = NULL) {
 
       # Resolve + validate + preconditions NOW, so the user is never shown a
       # card for something that would be refused the moment they approve it.
-      overrides <- as.list(args$parameters %||% list())
+      pr <- gs4pb_params_from_arg(args$parameters)
+      if (!isTRUE(pr$ok)) {
+        actx$log(list(tool = nm, class = cls, verdict = "deny", code = pr$code,
+                      step = step$id, reason = pr$reason))
+        gate_reject(actx, pr$code, pr$reason, retry = "fix_and_retry", tool = nm)
+      }
+      overrides <- pr$params
       chk <- check_step(step$id, actx$step_ctx, overrides = overrides, registry = reg)
       if (!isTRUE(chk$ok)) {
         actx$log(list(tool = nm, class = cls, verdict = "deny", code = chk$code,

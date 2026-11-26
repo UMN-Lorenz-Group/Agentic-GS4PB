@@ -357,6 +357,50 @@ test_that("sampling parameters are built only when asked for", {
   expect_equal(p$max_tokens, 4096L)
 })
 
+# ── Tool-schema dialect ─────────────────────────────────────────────────────
+# ellmer 0.4.1 cannot serialise type_object(.additional_properties = TRUE) for
+# the OpenAI schema. Measured live against the UMN gateway with gemini-4-argon
+# on 2026-11-26: connectivity was fine and every tool call failed client-side
+# with "`.additional_properties` not supported for OpenAI." before any request
+# left the machine. These tests pin the detection and the fallback.
+
+test_that("open-object schema support is detected, not assumed", {
+  skip_if(is.null(APP_ROOT))
+  skip_if_not_installed("ellmer")
+
+  anth <- ellmer::chat_anthropic(model = "claude-opus-4-8",
+                                 credentials = function() "k", echo = "none")
+  oai  <- ellmer::chat_openai_compatible(base_url = "https://x.test", model = "m",
+                                         credentials = function() "k", echo = "none")
+
+  expect_true(gs4pb_schema_supports_open_object(anth))
+  expect_false(gs4pb_schema_supports_open_object(oai))
+  # No client at all must not claim support.
+  expect_false(gs4pb_schema_supports_open_object(NULL))
+})
+
+test_that("the parameter style follows the provider, and can be forced", {
+  skip_if(is.null(APP_ROOT))
+  skip_if_not_installed("ellmer")
+  anth <- ellmer::chat_anthropic(model = "claude-opus-4-8",
+                                 credentials = function() "k", echo = "none")
+  oai  <- ellmer::chat_openai_compatible(base_url = "https://x.test", model = "m",
+                                         credentials = function() "k", echo = "none")
+
+  withr::local_envvar(c(GS4PB_CHAT_PARAM_STYLE = ""))
+  expect_identical(gs4pb_param_style(anth), "object")
+  expect_identical(gs4pb_param_style(oai),  "json")
+  # Nothing to probe resolves to the form that works everywhere.
+  expect_identical(gs4pb_param_style(NULL), "json")
+
+  withr::with_envvar(c(GS4PB_CHAT_PARAM_STYLE = "json"),
+                     expect_identical(gs4pb_param_style(anth), "json"))
+  withr::with_envvar(c(GS4PB_CHAT_PARAM_STYLE = "object"),
+                     expect_identical(gs4pb_param_style(oai), "object"))
+  withr::with_envvar(c(GS4PB_CHAT_PARAM_STYLE = "nonsense"),
+                     expect_identical(gs4pb_param_style(oai), "json"))
+})
+
 # ── Reachability: reports, never gates, and never lies ──────────────────────
 
 test_that("reachability reports NO_KEY without touching the network", {

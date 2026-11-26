@@ -106,14 +106,31 @@ SDK or credential chain rather than a single key (`databricks`, `snowflake`,
 `aws_bedrock`, `google_vertex`) are not checked for a key at startup; a
 credential problem surfaces on the first request instead.
 
-### Only Anthropic has been validated end to end
+### Tool-schema dialects
 
-The autonomy ladder below depends on the model honouring a contract: stop when
-a tool call is refused, emit a well-formed multi-step plan, and wait rather
-than retry when work is handed to the user for approval. That has been tested
-against Claude. Other providers connect and will work for conversation and for
-L0–L2, but **L3 and L4 are unvalidated** on them. The guardrails exist so that
-a model which breaks the contract fails visibly rather than looping.
+Four of the agent's tools take an open-ended parameter bag, because the
+parameter set belongs to a pipeline step and is resolved at runtime while a
+tool schema is fixed at registration. **ellmer 0.4.1 cannot serialise that for
+the OpenAI schema** — it aborts with ``.additional_properties` not supported
+for OpenAI.` before any request is sent, so *every* tool call fails.
+
+The app detects this per provider and sends the same bag as a JSON string
+instead. It is probed, not guessed from a provider name, and costs nothing.
+`GS4PB_CHAT_PARAM_STYLE` forces `object` or `json` if you need to; the default
+`auto` is right in every case we know of.
+
+### What has actually been validated
+
+| | Validated |
+|---|---|
+| **Anthropic / Claude** | Everything, including full L3/L4 pipeline runs ending in a completed ME cross-validation. |
+| **`gemini-4-argon` via an OpenAI-compatible gateway** | The tool-calling contract, measured 2026-11-26: 19 tool calls across L1/L2/L3, a correct single proposal at L2, a well-formed 2-step plan at L3, and **no retry of any refusal**. Not yet a full pipeline run. |
+| **Everything else** | Connects; unvalidated. |
+
+The autonomy ladder depends on the model honouring a contract — stop when a
+call is refused, wait rather than retry when work goes to the user for
+approval, emit a well-formed plan. The guardrails below exist so that a model
+which breaks that contract fails visibly instead of looping.
 
 ---
 

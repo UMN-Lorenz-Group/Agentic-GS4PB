@@ -441,6 +441,44 @@ gs4pb_endpoint_reachable <- function(timeout_sec = 5,
          "compute node has no outbound internet."))
 }
 
+# ── Tool-schema dialect ──────────────────────────────────────────────────────
+# Four of the agent's tools take an open-ended parameter bag, declared as
+# ellmer::type_object(.additional_properties = TRUE), because the parameter set
+# is per pipeline step and resolved from the registry at runtime while a tool
+# schema is fixed at registration.
+#
+# ellmer 0.4.1 cannot serialise that for the OpenAI schema. It is not a
+# gateway's strictness and not a model's behaviour: ellmer itself aborts with
+# "`.additional_properties` not supported for OpenAI." before any request is
+# made. Measured against the UMN gateway with gemini-4-argon on 2026-11-26 —
+# connectivity was fine and every single tool call failed client-side.
+#
+# So a provider whose schema rejects the open object gets the same bag as a
+# JSON string instead, parsed back on arrival.
+#
+# The capability is PROBED, not assumed from a provider name. It costs nothing,
+# needs no network, and cannot drift the way an allowlist would.
+gs4pb_schema_supports_open_object <- function(chat) {
+  if (is.null(chat) || !gs4pb_ellmer_available()) return(FALSE)
+  tryCatch({
+    provider <- if (is.function(chat$get_provider)) chat$get_provider() else chat
+    as_json <- get("as_json", envir = asNamespace("ellmer"))
+    as_json(provider, ellmer::type_object(.additional_properties = TRUE))
+    TRUE
+  },
+  # Any failure — the provider rejecting it, or a future ellmer renaming the
+  # internal — resolves to the JSON form, which works everywhere.
+  error = function(e) FALSE)
+}
+
+# "object" | "json". GS4PB_CHAT_PARAM_STYLE forces one; "auto" (the default)
+# probes. With no client to probe, the answer is the form that always works.
+gs4pb_param_style <- function(chat = NULL) {
+  forced <- tolower(trimws(Sys.getenv("GS4PB_CHAT_PARAM_STYLE", unset = "auto")))
+  if (forced %in% c("object", "json")) return(forced)
+  if (isTRUE(gs4pb_schema_supports_open_object(chat))) "object" else "json"
+}
+
 # ── What the status panel shows ──────────────────────────────────────────────
 # Returns plain data — a list of list(ok, label, value) rows — so this file
 # stays Shiny-free and the no-key-leak property is testable without rendering

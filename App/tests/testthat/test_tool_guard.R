@@ -365,6 +365,93 @@ test_that("the prompt documents the refusal grammar it relies on", {
   expect_match(sec, "REFUSAL_LOOP", fixed = TRUE)
 })
 
+# ── Parameter bags: two wire forms, one meaning ────────────────────────────
+
+test_that("the open-object bag is rejected by the OpenAI schema and the JSON one is not", {
+  skip_unless_tools()
+  # This is the regression test for the bug that made every tool call fail
+  # against the UMN gateway. If a future change puts .additional_properties
+  # back into the schema unconditionally, this goes red.
+  oai <- ellmer::chat_openai_compatible(base_url = "https://x.test", model = "m",
+                                        credentials = function() "k", echo = "none")
+  prov <- oai$get_provider()
+  as_json <- get("as_json", envir = asNamespace("ellmer"))
+
+  expect_error(as_json(prov, gs4pb_param_arg("object", "p")),
+               "additional_properties")
+  expect_silent(as_json(prov, gs4pb_param_arg("json", "p")))
+})
+
+test_that("every tool schema serialises for an OpenAI-shaped provider in json style", {
+  skip_unless_tools()
+  oai <- ellmer::chat_openai_compatible(base_url = "https://x.test", model = "m",
+                                        credentials = function() "k", echo = "none")
+  prov <- oai$get_provider()
+  as_json <- get("as_json", envir = asNamespace("ellmer"))
+
+  tools <- gs4pb_agent_tools(guard_actx(), param_style = "json")
+  expect_length(tools, length(GS4PB_TOOL_CLASSES))
+  for (tl in tools)
+    for (nm in names(tl@arguments@properties))
+      expect_silent(as_json(prov, tl@arguments@properties[[nm]]))
+})
+
+test_that("a JSON bag parses to real types, not strings", {
+  skip_unless_tools()
+  # validate_step_params() checks is.numeric() and is.logical() and does not
+  # coerce, so a wire format delivering everything as a string would refuse
+  # every numeric parameter as BAD_PARAM.
+  r <- gs4pb_params_from_arg('{"k": 5, "nIter": 2, "CVMet": "CV2", "flag": true}')
+  expect_true(r$ok)
+  expect_true(is.numeric(r$params$k))
+  expect_equal(r$params$k, 5)
+  expect_true(is.character(r$params$CVMet))
+  expect_true(is.logical(r$params$flag))
+})
+
+test_that("both wire forms give the same named list", {
+  skip_unless_tools()
+  a <- gs4pb_params_from_arg(list(k = 5, CVMet = "CV2"))
+  b <- gs4pb_params_from_arg('{"k": 5, "CVMet": "CV2"}')
+  expect_true(a$ok); expect_true(b$ok)
+  expect_identical(names(a$params), names(b$params))
+  expect_equal(a$params$k, b$params$k)
+})
+
+test_that("an empty or absent bag is empty, not an error", {
+  skip_unless_tools()
+  for (x in list(NULL, "", "{}", list()))
+    expect_identical(gs4pb_params_from_arg(x)$params, list())
+})
+
+test_that("a malformed bag is a refusal that says how to fix it", {
+  skip_unless_tools()
+  bad <- gs4pb_params_from_arg('{"k": 5')
+  expect_false(bad$ok)
+  expect_identical(bad$code, "BAD_PARAMS_JSON")
+  expect_match(bad$reason, "JSON object like")
+
+  arr <- gs4pb_params_from_arg('[1, 2, 3]')
+  expect_false(arr$ok)
+  expect_identical(arr$code, "BAD_PARAMS_JSON")
+})
+
+test_that("a malformed bag reaches the model as fix_and_retry, not a crash", {
+  skip_unless_tools()
+  chat <- guard_chat()
+  actx <- guard_actx("L2", wire = TRUE, facts = list(
+    vcf_loaded = TRUE, pheno_me_loaded = TRUE, traits_me_selected = 1L,
+    me_data_ready = TRUE, me_n_ids = 700L, me_n_envs = 8L))
+  register_gs4pb_tools(chat, actx)
+  err <- tryCatch(chat$cb(list(name = "run_step",
+                               arguments = list(step_id = "me_cv",
+                                                parameters = '{"k": '))),
+                  error = conditionMessage)
+  expect_match(err, "code=BAD_PARAMS_JSON", fixed = TRUE)
+  expect_match(err, "retry=fix_and_retry", fixed = TRUE)
+  expect_length(actx$rec$proposals, 0)
+})
+
 # ── The trampoline cap lives in chat_module.R ──────────────────────────────
 
 test_that("the automatic follow-up cap reads its limit sanely", {
