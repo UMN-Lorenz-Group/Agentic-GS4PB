@@ -64,3 +64,9 @@ GS4PB_AGENTIC_AI_ARCHITECTURE.md
 BUGS_AND_FIXES_multimodal_chat.md
 BUGS_AND_FIXES_*.md
 CLAUDE.md
+
+# Results recovered from a container's own filesystem so they outlive it.
+# Run outputs and chat transcripts, not source: kept here to be readable, not
+# to be committed. The 2026-11-01 ME run is the one whose only copy was inside
+# a stopped container for ten days.
+run_exports/
