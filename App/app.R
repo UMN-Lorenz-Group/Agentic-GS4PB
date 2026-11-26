@@ -616,6 +616,12 @@ ui <- dashboardPage(skin="black",
         tabName = "home",
         fluidRow(
           column(4,
+            # Above the two settings rather than beside them: it says what to do
+            # with them, so it is read first and then collapsed out of the way.
+            box(width = 12, title = "GS Pipeline Instructions", solidHeader = TRUE,
+                status = "primary", collapsible = TRUE,
+                verbatimTextOutput("pipeline_welcome")
+            ),
             box(width = 12, title = "1. Select Workflow", solidHeader = TRUE, status = "primary",
                 selectizeInput(
                   inputId  = "workflow_select",
@@ -647,6 +653,7 @@ ui <- dashboardPage(skin="black",
           ),
           column(8,
             box(width = 12, title = "About GS4PB", solidHeader = TRUE, status = "primary",
+                collapsible = TRUE,
                 tags$p(class = "gs4pb-home-lede",
                        "GS4PB implements a genomic selection pipeline, from data",
                        "management through to selection decisions based on genome",
@@ -668,9 +675,6 @@ ui <- dashboardPage(skin="black",
                        "Both share the same genotype preparation; they diverge once",
                        "genotypes are merged with phenotypes."),
                 gs4pb_workflow_diagram()
-            ),
-            box(width = 12, title = "GS Pipeline Instructions", solidHeader = TRUE, status = "primary",
-                verbatimTextOutput("pipeline_welcome")
             ),
             tags$p(class = "gs4pb-credits",
                    tags$strong("Contributors: "),
