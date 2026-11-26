@@ -859,10 +859,42 @@ gs4pb_agent_css <- function() tags$style(HTML("
 
 
 # ── Assistant page styling ───────────────────────────────────────────────────
-# Scoped to this page's own classes so nothing here reaches the pipeline tabs,
-# which keep the app's existing look. Colours are the dashboard's own accents
-# (#3c8dbc primary, #00a65a success, #f39c12 warning) rather than new ones.
+# Scoped to this page's own classes and to #shiny-tab-ai_chat so nothing here
+# reaches the pipeline tabs, which keep the app's existing look. The panels are
+# black and dark grey; the remaining accents inside them use the dashboard's
+# own palette (#3c8dbc primary, #00a65a success, #f39c12 warning).
 gs4pb_assistant_css <- function() tags$style(HTML("
+  /* Panel headers. shinydashboard colours a box by its status, and the only
+     two statuses on this page that are not already black were success (green,
+     the chat) and warning (orange, the autonomy selector). Both are restated
+     here in black and dark grey.
+
+     Everything is scoped to #shiny-tab-ai_chat because success and warning
+     boxes are used elsewhere in the app, where the dashboard's own colours
+     still apply. The black matches .box.box-primary, which app.R already
+     overrides to black, so the four panels in this column now read as one set. */
+  #shiny-tab-ai_chat .box.box-success { border-top-color: #000 !important; }
+  #shiny-tab-ai_chat .box.box-success > .box-header {
+    background-color: #000 !important;
+    color: #fff !important;
+    border-bottom: 2px solid #4a5055;
+  }
+  #shiny-tab-ai_chat .box.box-warning { border-top-color: #3d4347 !important; }
+  #shiny-tab-ai_chat .box.box-warning > .box-header {
+    background-color: #3d4347 !important;
+    color: #fff !important;
+    border-bottom: 2px solid #5a6166;
+  }
+  /* The collapse/expand control has to stay legible on a dark header. */
+  #shiny-tab-ai_chat .box.box-success > .box-header .btn-box-tool,
+  #shiny-tab-ai_chat .box.box-warning > .box-header .btn-box-tool {
+    color: #cfd4d8 !important;
+  }
+  #shiny-tab-ai_chat .box.box-success > .box-header .btn-box-tool:hover,
+  #shiny-tab-ai_chat .box.box-warning > .box-header .btn-box-tool:hover {
+    color: #fff !important;
+  }
+
   /* Opening banner */
   .gs4pb-intro {
     display: flex; gap: 18px; align-items: stretch;
