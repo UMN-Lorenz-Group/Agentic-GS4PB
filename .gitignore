@@ -54,7 +54,10 @@ lib.phase
 # the working tree; they are simply not tracked. NOTE: that means they exist
 # only on the local machine and are not backed up by this repository.
 AGENTIC_BIOINFORMATICS_LIT_REVIEW.md
-GS4PB_AGENTIC_AI_ARCHITECTURE.md
+# Any rendering of the architecture write-up, not just the Markdown: the PDF is
+# the same material and was staying off the remote only by never being staged,
+# which one `git add -A` would have undone.
+GS4PB_AGENTIC_AI_ARCHITECTURE.*
 
 # Internal notes and agent instructions kept out of the remote by request,
 # removed there in 3217a69 and d492667. Both files stay in the working tree.
