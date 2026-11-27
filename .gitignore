@@ -3,9 +3,14 @@
 .RData
 .Ruserdata
 
-# Docker runtime secrets — never commit
+# Docker runtime secrets — never commit.
+# `.env` and `*.env` both MISS `.env.txt`, which is what Windows produces when
+# you save an env file from a text editor — and one of those turned up holding a
+# live gateway key, untracked but one `git add -A` from being committed. `.env.*`
+# closes that, and the negation below must stay after it so the example survives.
 .env
 *.env
+.env.*
 !.env.example
 .Renviron
 
