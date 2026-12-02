@@ -12,13 +12,12 @@ exactly as it does in [GS4PB](https://github.com/UMN-Lorenz-Group/GS4PB).
 
 | # | Section | Description |
 |---|---------|-------------|
-| [I](#i-running-the-application) | **Running the Application** | Build and run the container — the one supported path |
+| [I](#i-running-the-application) | **Running the Application** | Pull the image from Docker Hub, or build it from source — then run it |
 | [II](#ii-choosing-your-model-provider) | **Model Provider** | Bring your own provider, model and API key |
 | [III](#iii-autonomy-levels) | **Autonomy Levels** | What the assistant may do at L0–L4 |
-| [IV](#iv-guardrails) | **Guardrails** | The limits enforced in code, not asked for in prose |
-| [V](#v-data-privacy) | **Data Privacy** | What leaves the app, and what does not |
+| [IV](#iv-data-privacy) | **Data Privacy** | What leaves the app, and what does not |
 | — | [**Trial Data**](#trial-data) | Download example SE and ME datasets |
-| [VI](#vi-detailed-documentation) | **Detailed Documentation** | Full wiki and function reference |
+| [V](#v-detailed-documentation) | **Detailed Documentation** | Full wiki and function reference |
 
 ---
 
@@ -31,13 +30,26 @@ exactly as it does in [GS4PB](https://github.com/UMN-Lorenz-Group/GS4PB).
    - Ensure the Docker engine is running when executing Docker commands.
    - For a quick introduction, see [Docker Desktop Introduction](https://docs.docker.com/get-started/introduction/get-docker-desktop/).
 
-2. **Build the Image**
+2. **Get the Image — two options**
 
-   The build takes roughly an hour: bWGR is compiled from source, and the image
-   includes JDK 11 for rTASSEL and a Python 3.12 virtualenv for AlphaPlantImpute.
+   a) **Pull it from Docker Hub** *(recommended)*
    ```bash
+   docker pull umnlorenzgroup/gs4pb:agentic-latest
+   ```
+
+   b) **Build it from source**
+
+   Only needed if you have changed the code or want to verify what you are
+   running. The build takes roughly an hour: bWGR is compiled from source, and
+   the image includes JDK 11 for rTASSEL and a Python 3.12 virtualenv for
+   AlphaPlantImpute.
+   ```bash
+   git clone https://github.com/UMN-Lorenz-Group/Agentic-GS4PB.git
+   cd Agentic-GS4PB
    docker build -t gs4pb-agentic .
    ```
+   Then substitute `gs4pb-agentic` for `umnlorenzgroup/gs4pb:agentic-latest`
+   in the run command in step 4.
 
 3. **Set Your Configuration**
 
@@ -52,13 +64,13 @@ exactly as it does in [GS4PB](https://github.com/UMN-Lorenz-Group/GS4PB).
    a) **On Git Bash (Windows)**
    ```bash
    winpty docker run --mount type=bind,source=$HOME/Downloads/,target=/root/Results \
-     --env-file .env -it -p 3838:3838 gs4pb-agentic
+     --env-file .env -it -p 3838:3838 umnlorenzgroup/gs4pb:agentic-latest
    ```
 
    b) **On Other Systems**
    ```bash
    docker run --mount type=bind,source=$HOME/Downloads/,target=/root/Results \
-     --env-file .env -it -p 3838:3838 gs4pb-agentic
+     --env-file .env -it -p 3838:3838 umnlorenzgroup/gs4pb:agentic-latest
    ```
 
    Without a bind mount, copy the results out afterwards:
@@ -172,42 +184,7 @@ refusal is never something it can work around.
 
 ---
 
-### IV. Guardrails
-
-These enforce in code what the assistant's instructions ask for in prose. They
-matter most with a model that has not been validated here.
-
-| Variable | Default | Effect when exceeded |
-|---|---|---|
-| `GS4PB_CHAT_MAX_TOOL_CALLS` | `24` | Per request. Further tool calls are refused and the model is told to summarise and stop. |
-| `GS4PB_CHAT_MAX_REPEAT_REFUSALS` | `3` | The same tool refused for the same reason in one request becomes terminal. |
-| `GS4PB_CHAT_MAX_AUTO_TURNS` | `12` | Automatic follow-ups pause until you type something. Running plans and jobs are unaffected. |
-
-Every refusal the model receives carries a machine-readable tag:
-
-```
-[GS4PB refused code=LEVEL_TOO_LOW retry=never]
-[GS4PB pending code=PROPOSED id=P3 retry=after_approval]
-[GS4PB invalid code=BAD_PARAMS_JSON retry=fix_and_retry]
-```
-
-`retry=` is the part that matters. `never` means the answer will not change.
-`after_approval` means the work **succeeded** and is on screen for you — it is
-delivered as a tool error, which is the one genuinely confusing thing in this
-design for a model inclined to treat errors as transient. `fix_and_retry` means
-the arguments were wrong and names what to change.
-
-Every gate decision, including a tripped limit, is written to the session's run
-log, which you can export from the assistant page.
-
-> **One honest limit.** Once a cap trips, further calls are refused immediately,
-> so the model's loop ends as soon as it emits text. A model that emits tool
-> calls indefinitely is still bounded only by `GS4PB_CHAT_TIMEOUT_SEC`.
-> Interrupting mid-request would require an abort handle ellmer does not expose.
-
----
-
-### V. Data Privacy
+### IV. Data Privacy
 
 Your uploaded files — VCF, phenotype, coordinates — **never leave the app**.
 
@@ -245,7 +222,7 @@ Credentials are never baked into an image. `.dockerignore` excludes `.Renviron`,
 
 ---
 
-### VI. Detailed Documentation
+### V. Detailed Documentation
 
 For the pipeline itself — methods, models, function reference — refer to the
 GS4PB wiki:

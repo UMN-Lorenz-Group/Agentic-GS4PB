@@ -30,10 +30,12 @@ COPY App/tests      ./tests
 
 # Same entry as the base; kept explicit so the overlay does not depend on it.
 #
-# NOTE the port differs from the full image, which serves 3838. That is not
+# The default port is 8080 rather than the full image's 3838. That is not
 # deliberate design, it is history: the dev container was created against 8080
-# and recreating it would cost a running session. Both are now driven by
-# GS4PB_APP_PORT, so either can be overridden at run time without a rebuild.
-ENV GS4PB_APP_PORT=8080
-EXPOSE 8080 8081
+# and recreating it would cost a running session. Build a published image with
+# --build-arg APP_PORT=3838 so it matches the full image and the README, and
+# leave the default alone for local iteration against the dev container.
+ARG APP_PORT=8080
+ENV GS4PB_APP_PORT=${APP_PORT}
+EXPOSE ${APP_PORT} 8081
 CMD ["R", "-e", "shiny::runApp('/srv/shiny-server', host = '0.0.0.0', port = as.integer(Sys.getenv('GS4PB_APP_PORT', '8080')))"]
