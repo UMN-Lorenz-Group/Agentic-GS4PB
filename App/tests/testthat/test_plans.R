@@ -120,7 +120,10 @@ test_that("validation refuses what would fail before or at step 1", {
   w <- fake_world()
   chk <- function(steps, ...) plan_validate(new_plan("P", "g", steps), w$actx$step_ctx, w$actx$registry, ...)
   expect_equal(chk(list())$code, "EMPTY_PLAN")
-  expect_equal(chk(as.list(rep("filter_sites", 7)))$code, "TOO_MANY_STEPS")
+  # Derived, not hardcoded: the cap moved from 6 to the whole pipeline and a
+  # literal 7 quietly stopped exceeding it.
+  expect_equal(chk(as.list(rep("filter_sites", GS4PB_PLAN_MAX_STEPS + 1L)))$code,
+               "TOO_MANY_STEPS")
   expect_equal(chk(list("nope"))$code, "UNKNOWN_STEP")
   expect_equal(chk(list("load_vcf"))$code, "NOT_AGENT_RUNNABLE")
   expect_equal(chk(list("filter_sites"))$code, "NOT_WIRED")        # no executor in the fake

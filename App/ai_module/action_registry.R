@@ -930,10 +930,21 @@ gs4pb_registry <- function() {
               default = "All", input_id = "LocationMEGP"),
         p_str("YrME", "Year filter; 'All' means no subsetting.",
               default = "All", input_id = "YearMEGP"),
-        p_int("b_iter", "MCMC iterations.",
-              default = 10000, min = 1000, max = 100000, input_id = "b_Iter_MEGP"),
-        p_int("b_burnin", "MCMC burn-in iterations.",
-              default = 2000, min = 100, max = 50000, input_id = "b_Burnin_MEGP"),
+        # Demo defaults, matching the ME GP tab. Kept in step with app.R on
+        # purpose: describe_step reports this number, so a stale 10000 here
+        # would have the assistant telling the user the run is well sampled
+        # while the widget it actually reads says 1000.
+        p_int("b_iter",
+              paste("MCMC iterations. DEMO DEFAULT 1000 — enough to show the",
+                    "output, not to trust it. Raise to 10000 (with b_burnin",
+                    "2000) for any run whose numbers will be used; expect the",
+                    "runtime to rise roughly in proportion."),
+              default = 1000, min = 1000, max = 100000, input_id = "b_Iter_MEGP"),
+        p_int("b_burnin",
+              paste("MCMC burn-in iterations. DEMO DEFAULT 100, which is only",
+                    "10% of 1000 iterations and below the 20% rule. Raise to",
+                    "2000 alongside b_iter 10000 for a real run."),
+              default = 100, min = 100, max = 50000, input_id = "b_Burnin_MEGP"),
         p_int("b_thin", "MCMC thinning length.",
               default = 10, min = 1, max = 100, input_id = "b_Thin_MEGP"),
         p_num("b_tol", "Eigenvalue filtering tolerance.",

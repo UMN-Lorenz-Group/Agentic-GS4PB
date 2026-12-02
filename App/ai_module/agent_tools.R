@@ -490,7 +490,8 @@ gs4pb_agent_tools <- function(actx, param_style = "object") {
           checkpoint_after = ellmer::type_boolean(
             "Pause for the user's review after this step. Default FALSE.", required = FALSE)
         ),
-        "The steps, in execution order (max 6)."
+        paste("The steps, in execution order (at most",
+              GS4PB_PLAN_MAX_STEPS, "- the whole pipeline).")
       )
     ),
     annotations = class_annotations("compute_heavy", "Propose a multi-step plan")
