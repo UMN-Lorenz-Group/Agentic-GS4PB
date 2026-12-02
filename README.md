@@ -1,4 +1,4 @@
-## Welcome to the Agentic GS4PB wiki!
+## Welcome to the Agentic GS4PB !
 
 ### Agentic GS4PB adds an AI assistant to the GS4PB genomic selection pipeline — one that reads the pipeline's state, drafts the steps for the analysis you describe, and, at the autonomy level you choose, runs them and reports each result. The pipeline as in the previous version includes genotyping, phenotyping and envirotyping data, single- and multi-trait GS across single and multiple environments [(GS4PB Manuscript)](https://acsess.onlinelibrary.wiley.com/doi/10.1002/tpg2.70150).
 
