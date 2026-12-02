@@ -2,7 +2,8 @@
 
 ### Agentic GS4PB adds an AI assistant to the GS4PB genomic selection pipeline — one that reads the pipeline's state, drafts the steps for the analysis you describe, and, at the autonomy level you choose, runs them and reports each result. The pipeline as in the previous version includes genotyping, phenotyping and envirotyping data, single- and multi-trait GS across single and multiple environments [(GS4PB Manuscript)](https://acsess.onlinelibrary.wiley.com/doi/10.1002/tpg2.70150).
 
-![GS4PB_Intro](https://github.com/user-attachments/assets/6fb38883-0348-4fbc-a70f-e2130a6b148c)
+<img width="1672" height="941" alt="GS4PB Infographic with Green Wave Panel" src="https://github.com/user-attachments/assets/447973e6-d8f0-4bf9-b9d0-71ef6e91067b" />
+
 
 **The pipeline works with no AI configuration at all.** If no model provider is
 configured, the assistant reports itself unavailable and every tab behaves
