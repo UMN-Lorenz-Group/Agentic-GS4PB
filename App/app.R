@@ -41,6 +41,7 @@ source("ai_module/plan_runner.R")
 source("ai_module/agent_tools.R")
 source("ai_module/system_prompt.R")
 source("ai_module/context_builder.R")
+source("ai_module/provider.R")
 source("ai_module/chat_module.R")
 
 # Initialise pipeline state JSON path (used by MCP server + AI chat)
@@ -50,7 +51,87 @@ ps_json_path <- tempfile(fileext = ".json")
 # Custom CSS to make primary box black
 
 custom_css <- tags$style(HTML("
-   
+
+   /* ── Home page ── */
+   .gs4pb-home-lede {
+     font-size: 14.5px; line-height: 1.6; color: #35414b;
+     text-align: center;
+   }
+   .gs4pb-home-h {
+     margin: 18px 0 8px 0; font-size: 15px; font-weight: 600; color: #2c5282;
+     border-bottom: 1px solid #e3eaf0; padding-bottom: 5px;
+   }
+   .gs4pb-home-note {
+     font-size: 12.5px; color: #6c7a86; font-style: italic; margin-top: 10px;
+   }
+
+   .gs4pb-back-strip { margin: 0 0 12px 0; }
+   .gs4pb-setup-back { margin: 2px 0 14px 0; }
+
+   /* ── AI Instructions (Home side panel) ── */
+   /* A narrow column, so the variable names sit on their own line above the
+      description rather than beside it; a two-column table would wrap every
+      cell to one word. */
+   .gs4pb-ai-instr-lede { font-size: 13px; line-height: 1.55; color: #35414b; }
+   .gs4pb-ai-instr { margin: 10px 0 0 0; }
+   .gs4pb-ai-instr dt { margin-top: 9px; font-weight: 600; }
+   .gs4pb-ai-instr dt:first-child { margin-top: 0; }
+   .gs4pb-ai-instr dd {
+     margin: 2px 0 0 0; font-size: 12.5px; line-height: 1.5; color: #4a5a68;
+   }
+   /* nowrap, not break-all: a variable name split across two lines reads as
+      two different names (google_gem / ini). They are short enough to fit the
+      column, and the line breaks at the spaces around them instead.
+      No padded pill inline either: the side padding reads as a space before
+      the following comma, as in 'openai , google_gemini'. */
+   .gs4pb-ai-instr code, .gs4pb-ai-instr-note code, .gs4pb-ai-instr-lede code {
+     font-size: 11.5px; padding: 0; background: none; color: #1f4e6b;
+     white-space: nowrap; font-weight: 600;
+   }
+   .gs4pb-ai-instr dt code {
+     padding: 1px 5px; background: #eef4f8; border-radius: 3px;
+   }
+   /* Copyable blocks. white-space: pre with overflow-x so the run command keeps
+      its shape in a narrow column rather than reflowing into prose. */
+   .gs4pb-ai-instr-cap {
+     margin: 13px 0 0 0; font-size: 10.5px; font-weight: 700; color: #7b8894;
+     text-transform: uppercase; letter-spacing: .06em;
+   }
+   .gs4pb-ai-instr-pre {
+     margin: 5px 0 0 0; padding: 8px 9px; background: #f6f9fb;
+     border: 1px solid #dfe8ef; border-radius: 4px; color: #1f4e6b;
+     font-size: 10.5px; line-height: 1.6; white-space: pre; overflow-x: auto;
+   }
+   .gs4pb-ai-instr-note {
+     margin-top: 12px; padding-top: 9px; border-top: 1px solid #e3eaf0;
+     font-size: 12.5px; line-height: 1.5; color: #4a5a68;
+   }
+
+   /* ── Workflow split diagram ── */
+   .gs4pb-diagram { margin: 14px 0 2px 0; }
+   .gs4pb-diagram svg { width: 100%; height: auto; display: block; }
+   .gs4pb-dg-step   { fill: #f6f9fb; stroke: #cfe0ec; stroke-width: 1; }
+   .gs4pb-dg-shared { fill: #eef4f8; stroke: #9fc0d6; }
+   .gs4pb-dg-se     { fill: #f4f8fb; stroke: #cfe0ec; }
+   .gs4pb-dg-me     { fill: #f0f9f4; stroke: #c6e5d4; }
+   .gs4pb-dg-final  { fill: #fdf6e6; stroke: #f0c070; }
+   /* Optional side analyses. Pink-orange rather than the shared blue, because
+      the pipeline runs straight past this node if you skip it. */
+   .gs4pb-dg-optional { fill: #fdeadd; stroke: #f0ab7e; }
+   .gs4pb-dg-opttxt   { fill: #8a4718; }
+   .gs4pb-dg-steptxt {
+     font-family: inherit; font-size: 13px; fill: #35414b; text-anchor: middle;
+   }
+   .gs4pb-dg-finaltxt { font-weight: 600; fill: #8a5d08; }
+   .gs4pb-dg-head-se { fill: #3c8dbc; }
+   .gs4pb-dg-head-me { fill: #00a65a; }
+   .gs4pb-dg-branchtxt {
+     font-family: inherit; font-size: 13px; font-weight: 700; fill: #ffffff;
+     letter-spacing: 0.05em; text-anchor: middle;
+   }
+   .gs4pb-dg-line { stroke: #8aa7bb; stroke-width: 2; fill: none; }
+   .gs4pb-dg-head { fill: #8aa7bb; }
+
    /* Center-align box titles */
    .box.box-primary .box-header h3 {
         text-align: center;
@@ -137,11 +218,6 @@ custom_css <- tags$style(HTML("
     padding: 4px !important;
     overflow: hidden !important;
   }
-  .gs4pb-float-shortcuts {
-    padding: 5px 8px !important;
-    border-top: 1px solid #eee !important;
-    background: #fafafa !important;
-  }
 
   /* ── Image upload for AI chat ── */
   /* Collapse margin only; do NOT hide all label elements -- Shiny wraps the  */
@@ -220,6 +296,167 @@ custom_css <- tags$style(HTML("
 
 ###
 
+# A way back to the assistant from any page that exists because the user has to
+# do something themselves. Each gets its own input id so the three buttons do
+# not collide; they all mean the same thing to the server.
+# The two setup controls, side by side. They live on the assistant page rather
+# than Home, because that is where the user is when they need them.
+#
+# Built here in app.R and NOT inside chatModuleUI(), deliberately: these are
+# main-UI inputs. `workflow_select` and `directory` are read all over the
+# server by their bare ids, and anything emitted from inside the module would
+# be namespaced to `ai_chat_mod-...` and silently stop matching — the same trap
+# as shinyjs::click() without asis = TRUE.
+# Numbered 2 and 3 because Assistant Autonomy, directly above them in the same
+# side panel, is step 1.
+gs4pb_setup_panels <- function() tagList(
+  box(width = 12, title = "2. Select Workflow", solidHeader = TRUE, status = "primary",
+      selectizeInput(
+        inputId  = "workflow_select",
+        label    = NULL,
+        choices  = c("NULL" = "", "Single Environment (SE)" = "SE",
+                     "Multi Environment (ME)"  = "ME"),
+        selected = NULL,
+        options  = list(placeholder = "-- Select a workflow --"),
+        width    = "100%"
+      ),
+      tags$p(class = "gs4pb-setup-hint",
+             "Single Environment pools trials; Multi Environment models",
+             "genotype-by-environment effects per site-year.")
+  ),
+  box(width = 12, title = "3. Set Output Directory", solidHeader = TRUE, status = "primary",
+      shinyDirButton("directory", "Select Output Directory", "Please select a folder"),
+      tags$br(), tags$br(),
+      verbatimTextOutput("dir_path"),
+      tags$p(class = "gs4pb-setup-hint",
+             "Logs, result tables and plots are written here, and it is",
+             "where the assistant exports the transcript and run log.")
+  )
+)
+
+gs4pb_back_to_assistant <- function(id) tags$div(
+  class = "gs4pb-back-strip",
+  actionButton(id, label = tagList(icon("robot"), " Back to the AI Assistant"),
+               class = "btn btn-primary btn-sm")
+)
+
+# ── Where the workflow splits ────────────────────────────────────────────────
+# Inline SVG rather than a PNG: it stays sharp at any width, the labels are real
+# text, and it can be corrected in a diff. None of the bundled pipeline images
+# shows the SE/ME fork, which is the one thing a new user has to decide.
+#
+# Geometry: everything shared is centred on x = 380; the two branches sit on
+# x = 190 and x = 570 and rejoin at the bottom.
+gs4pb_workflow_diagram <- function() {
+  box_w   <- 300
+  lx      <- 40            # left branch x
+  rx      <- 420           # right branch x
+  step_h  <- 32
+  # Shifted down by 54 when the optional-analysis node was added above the fork.
+  step_y  <- c(260, 300, 340, 380)
+
+  se_steps <- c("Merge with SE phenotypes",
+                "Optimise training population (optional)",
+                "Cross-validation — single or multi-trait",
+                "Predict GEBVs")
+  me_steps <- c("Merge with ME phenotypes",
+                "Enviromics covariates & kernel (optional)",
+                "ME cross-validation",
+                "Predict ME GEBVs")
+
+  stepbox <- function(x, y, label, cls) tags$g(
+    tags$rect(x = x, y = y, width = box_w, height = step_h, rx = 4,
+              class = paste0("gs4pb-dg-step ", cls)),
+    tags$text(x = x + box_w / 2, y = y + step_h / 2 + 4,
+              class = "gs4pb-dg-steptxt", label)
+  )
+
+  tags$div(
+    class = "gs4pb-diagram",
+    tags$svg(
+      xmlns = "http://www.w3.org/2000/svg", viewBox = "0 0 760 524",
+      role = "img", `aria-labelledby` = "gs4pb-dg-title gs4pb-dg-desc",
+      tags$title(id = "gs4pb-dg-title", "Where the GS4PB workflow splits"),
+      tags$desc(id = "gs4pb-dg-desc",
+                paste("Genotypes and phenotypes are uploaded, then markers and taxa",
+                      "are filtered and imputed. Optional genetic data analysis —",
+                      "principal components and the genomic kinship matrix — can be",
+                      "run at that point. The pipeline then splits into a",
+                      "Single Environment branch (merge with SE phenotypes, optional",
+                      "training population optimisation, single or multi-trait",
+                      "cross-validation, GEBVs) and a Multi Environment branch (merge",
+                      "with ME phenotypes, optional enviromics kernel, ME",
+                      "cross-validation, ME GEBVs). Both end in a selection decision.")),
+      tags$defs(
+        tags$marker(id = "gs4pb-dg-arrow", viewBox = "0 0 10 10",
+                    refX = "8", refY = "5", markerWidth = "6", markerHeight = "6",
+                    orient = "auto-start-reverse",
+                    tags$path(d = "M 0 0 L 10 5 L 0 10 z", class = "gs4pb-dg-head"))
+      ),
+
+      # -- shared stages --
+      tags$rect(x = 230, y = 12, width = box_w, height = 40, rx = 5,
+                class = "gs4pb-dg-step gs4pb-dg-shared"),
+      tags$text(x = 380, y = 37, class = "gs4pb-dg-steptxt",
+                "Upload genotypes (VCF) and phenotypes"),
+      tags$line(x1 = 380, y1 = 52, x2 = 380, y2 = 72,
+                class = "gs4pb-dg-line", `marker-end` = "url(#gs4pb-dg-arrow)"),
+      tags$rect(x = 230, y = 74, width = box_w, height = 40, rx = 5,
+                class = "gs4pb-dg-step gs4pb-dg-shared"),
+      tags$text(x = 380, y = 99, class = "gs4pb-dg-steptxt",
+                "Filter markers and taxa, then impute"),
+
+      # -- optional side analyses, before the split --
+      # On the main line because that is where they happen, but coloured and
+      # labelled as optional: the pipeline goes straight to the fork if you
+      # skip them.
+      tags$line(x1 = 380, y1 = 114, x2 = 380, y2 = 126,
+                class = "gs4pb-dg-line", `marker-end` = "url(#gs4pb-dg-arrow)"),
+      tags$rect(x = 230, y = 128, width = box_w, height = 40, rx = 5,
+                class = "gs4pb-dg-step gs4pb-dg-optional"),
+      tags$text(x = 380, y = 146, class = "gs4pb-dg-steptxt gs4pb-dg-opttxt",
+                "Genetic data analysis (optional)"),
+      tags$text(x = 380, y = 160, class = "gs4pb-dg-steptxt gs4pb-dg-opttxt",
+                "PC analysis · genomic kinship (G matrix)"),
+
+      # -- the fork --
+      tags$line(x1 = 380, y1 = 168, x2 = 380, y2 = 196, class = "gs4pb-dg-line"),
+      tags$line(x1 = 190, y1 = 196, x2 = 570, y2 = 196, class = "gs4pb-dg-line"),
+      tags$line(x1 = 190, y1 = 196, x2 = 190, y2 = 218,
+                class = "gs4pb-dg-line", `marker-end` = "url(#gs4pb-dg-arrow)"),
+      tags$line(x1 = 570, y1 = 196, x2 = 570, y2 = 218,
+                class = "gs4pb-dg-line", `marker-end` = "url(#gs4pb-dg-arrow)"),
+
+      # -- branch headers --
+      tags$rect(x = lx, y = 220, width = box_w, height = 32, rx = 4,
+                class = "gs4pb-dg-head-se"),
+      tags$text(x = lx + box_w / 2, y = 241, class = "gs4pb-dg-branchtxt",
+                "SINGLE ENVIRONMENT (SE)"),
+      tags$rect(x = rx, y = 220, width = box_w, height = 32, rx = 4,
+                class = "gs4pb-dg-head-me"),
+      tags$text(x = rx + box_w / 2, y = 241, class = "gs4pb-dg-branchtxt",
+                "MULTI ENVIRONMENT (ME)"),
+
+      # -- branch stages --
+      lapply(seq_along(se_steps),
+             function(i) stepbox(lx, step_y[i], se_steps[i], "gs4pb-dg-se")),
+      lapply(seq_along(me_steps),
+             function(i) stepbox(rx, step_y[i], me_steps[i], "gs4pb-dg-me")),
+
+      # -- rejoin --
+      tags$line(x1 = 190, y1 = 412, x2 = 190, y2 = 442, class = "gs4pb-dg-line"),
+      tags$line(x1 = 570, y1 = 412, x2 = 570, y2 = 442, class = "gs4pb-dg-line"),
+      tags$line(x1 = 190, y1 = 442, x2 = 570, y2 = 442, class = "gs4pb-dg-line"),
+      tags$line(x1 = 380, y1 = 442, x2 = 380, y2 = 466,
+                class = "gs4pb-dg-line", `marker-end` = "url(#gs4pb-dg-arrow)"),
+      tags$rect(x = 280, y = 468, width = 200, height = 40, rx = 5,
+                class = "gs4pb-dg-step gs4pb-dg-final"),
+      tags$text(x = 380, y = 493, class = "gs4pb-dg-steptxt gs4pb-dg-finaltxt",
+                "Selection decision")
+    )
+  )
+}
+
 ui <- dashboardPage(skin="black",
   dashboardHeader(title = "GS4PB App"),
   
@@ -227,23 +464,56 @@ ui <- dashboardPage(skin="black",
   dashboardSidebar(
     sidebarMenu(
       id = "sidebarMenu",
+      # Three pages carry the whole agentic session: Home says what the app is
+      # and takes the two settings, the assistant plans and runs the work, and
+      # Upload Data is the one part no assistant can do for you.
       menuItem("Home", tabName = "home", icon = icon("home")),
-      menuItem("Start GS Pipeline", tabName = "gs_pipeline", icon = icon("play-circle")),
+      menuItem("GS4PB Agentic AI Assistant", tabName = "ai_chat", icon = icon("robot")),
+
+      # Deliberately outside the troubleshooting group below: the file chooser
+      # is the browser's, so load_vcf is declared agent_runnable = FALSE and
+      # uploading stays the user's job at every autonomy level.
+      menuItem("Upload Data", tabName = "upload_data", icon = icon("upload"),
+               menuSubItem("Load Genotypic Data", tabName = "loadGeno", icon = icon("dna")),
+               menuSubItem("Load Phenotypic Data (SE)", tabName = "phenotypic_data_se",
+                           icon = icon("chart-bar")),
+               menuSubItem("Load Phenotypic Data (ME)", tabName = "phenotypic_data_me",
+                           icon = icon("chart-bar")),
+               # Enviromics belongs here for the same reason: it is an upload
+               # (location coordinates) plus a fetch the user initiates, not a
+               # processing step the assistant can run for them. It was under
+               # "Enviromics Data Processing" in the ME workflow, which put a
+               # user task inside the group that becomes Troubleshooting at L3.
+               menuSubItem("Get Enviromics Data", tabName = "EnvrData",
+                           icon = icon("cloud"))
+      ),
+
+      # Everything below is the manual pipeline. At L0-L2 it is how the work gets
+      # done, so it sits at the top level. At L3-L4 the assistant runs these
+      # steps and the tabs are only for looking at what it did, so this header
+      # appears above them and groups them as troubleshooting. The menus are
+      # collapsed parents either way, so nothing is expanded until asked for.
+      tags$li(id = "gs4pb-ts-header", class = "header gs4pb-ts-header",
+              tags$span(class = "gs4pb-ts-title", "Troubleshooting"),
+              tags$span(class = "gs4pb-ts-sub", "the assistant runs these for you")),
 
       menuItem("Genotypic Data Processing",tabName="genotypic_data",icon = icon("database"),
-               menuSubItem("Load Genotypic Data",tabName="loadGeno",icon =icon("database")),
                menuSubItem("Filter Genotypic Data",tabName="filterGeno",icon=icon("filter")),
-               menuSubItem("Impute Genotypic Data",tabName="imputeGeno",icon=icon("pen"))
+               menuSubItem("Impute Genotypic Data",tabName="imputeGeno",icon=icon("pen")),
+               # Genetic Data Analysis belongs to genotype processing: PCA and the
+               # G matrix are both computed from one of the genotype tables the
+               # three steps above produce.
+               menuItem("Genetic Data Analysis", tabName="gda_parent", icon=icon("dna"),
+                        menuSubItem("Overview",        tabName="gda_home",    icon=icon("info-circle")),
+                        menuSubItem("PC Analysis",     tabName="pcaGeno",     icon=icon("chart-area")),
+                        menuSubItem("Genomic Kinship", tabName="genoKinship", icon=icon("th"))
+               )
       ),
 
-      menuItem("Genetic Data Analysis", tabName="gda_parent", icon=icon("dna"),
-               menuSubItem("Overview",        tabName="gda_home",    icon=icon("info-circle")),
-               menuSubItem("PC Analysis",     tabName="pcaGeno",     icon=icon("chart-area")),
-               menuSubItem("Genomic Kinship", tabName="genoKinship", icon=icon("th"))
-      ),
-          
+      # Phenotypic Data Processing is not listed here any more: it is an upload,
+      # so it lives on Upload Data with the VCF rather than halfway down a
+      # workflow the assistant otherwise runs end to end.
       menuItem("Single Env GP Workflow",tabName = "SE Workflow", icon =icon("project-diagram"),
-	           menuItem("Phenotypic Data Processing", tabName = "phenotypic_data_se", icon = icon("chart-bar")),
                menuItem("Merge Geno-Pheno Data", tabName = "geno_pheno_merge_se", icon = icon("code-branch")),
 	  
                menuItem("Optimize Training Population", tabName = "optimize_training", icon = icon("users")),
@@ -257,12 +527,13 @@ ui <- dashboardPage(skin="black",
                )
       ),          
           
-      menuItem("Multi-env GP Workflow",tabName = "ME Workflow", icon =icon("project-diagram"),   
-        menuItem("Phenotypic Data Processing", tabName = "phenotypic_data_me", icon = icon("chart-bar")),
-        menuItem("Merge Geno-Pheno Data", tabName = "geno_pheno_merge_me", icon = icon("code-branch")),	  
+      menuItem("Multi-env GP Workflow",tabName = "ME Workflow", icon =icon("project-diagram"),
+        menuItem("Merge Geno-Pheno Data", tabName = "geno_pheno_merge_me", icon = icon("code-branch")),
        
+        # "Get Enviromics Data" moved to Upload Data: it is the user's own
+        # upload-and-fetch step. What stays here is the processing the
+        # assistant can run.
         menuItem("Enviromics Data Processing", tabName = "enviromics", icon = icon("cloud"),
-                 menuSubItem("Get Enviromics Data",tabName="EnvrData",icon=icon("cloud")),
                  menuSubItem("Get Environmental Kinship",tabName="EnvK",icon=icon("cloud"))
         ),
         menuItem("Cross Validations", tabName = "cross_validations", icon = icon("check-circle"),
@@ -271,9 +542,7 @@ ui <- dashboardPage(skin="black",
         menuItem("Genomic Prediction", tabName = "genomic_prediction", icon = icon("chart-line"),
                  menuSubItem("Single Trait ME GP",tabName="MEGP",icon=icon("chart-line"))
         )
-      ),
-
-      menuItem("GS4PB AI Assistant", tabName = "ai_chat", icon = icon("robot"))
+      )
   )),
 
 
@@ -358,94 +627,219 @@ ui <- dashboardPage(skin="black",
         Shiny.setInputValue(data.id, data.value, {priority: 'event'});
       });
     ")),
+    # Sidebar visibility has two independent inputs, so they are kept apart and
+    # re-applied together:
+    #
+    #   workflow  — which pipeline menus are relevant at all (none until a
+    #               workflow is chosen; then the shared genotype menus plus the
+    #               SE or the ME branch)
+    #   autonomy  — whether those menus are the way the work gets done (L0-L2)
+    #               or a place to inspect what the assistant did (L3-L4), which
+    #               is what the TROUBLESHOOTING header marks
+    #
+    # Applying them in one function means neither can undo the other, which is
+    # what happened when the workflow handler alone called .toggle().
     tags$script(HTML("
+      var gs4pbMode = { workflow: '', autonomy: 'L1' };
+
       function sidebarItem(txt) {
         return $('.sidebar-menu li').filter(function() {
           return $(this).find('> a > span:first').text().trim() === txt;
         });
       }
-      $(document).on('shiny:sessioninitialized', function() {
-        sidebarItem('Genotypic Data Processing').hide();
-        sidebarItem('Genetic Data Analysis').hide();
-        sidebarItem('Single Env GP Workflow').hide();
-        sidebarItem('Multi-env GP Workflow').hide();
-      });
+
+      // menuSubItem() renders its label as a bare text node rather than a
+      // span, so sidebarItem() cannot see it. Sub-items are matched on the tab
+      // id instead, which is on the anchor and cannot drift from the label.
+      function sidebarTab(tabName) {
+        return $('.sidebar-menu li').filter(function() {
+          return $(this).children('a').data('value') === tabName;
+        });
+      }
+
+      function gs4pbApplySidebar() {
+        var wf   = gs4pbMode.workflow;
+        var auto = gs4pbMode.autonomy;
+        var anyWf   = (wf === 'SE' || wf === 'ME');
+        var agentic = (auto === 'L3' || auto === 'L4');
+
+        var groups = sidebarItem('Genotypic Data Processing')
+          .add(sidebarItem('Single Env GP Workflow'))
+          .add(sidebarItem('Multi-env GP Workflow'));
+
+        // Upload Data is never grouped under Troubleshooting: the file chooser
+        // belongs to the browser, so this stays the user's job at every level.
+        sidebarItem('Upload Data').toggle(anyWf);
+        sidebarTab('phenotypic_data_se').toggle(wf === 'SE');
+        sidebarTab('phenotypic_data_me').toggle(wf === 'ME');
+        // Enviromics is multi-environment only, so it follows the ME
+        // phenotype tab rather than being visible under SE.
+        sidebarTab('EnvrData').toggle(wf === 'ME');
+
+        sidebarItem('Genotypic Data Processing').toggle(anyWf);
+        sidebarItem('Single Env GP Workflow').toggle(wf === 'SE');
+        sidebarItem('Multi-env GP Workflow').toggle(wf === 'ME');
+
+        // The header is a label for the group, so it is pointless on its own.
+        $('#gs4pb-ts-header').toggle(agentic && anyWf);
+        groups.toggleClass('gs4pb-ts-grouped', agentic);
+
+        // Leaving a tree open across a mode change makes the grouping
+        // unreadable; close them so the group reads as one shut section.
+        // AdminLTE marks an open tree with menu-open on the child <ul>, not on
+        // the <li>, so filtering the li by .menu-open matched nothing and the
+        // trees stayed open.
+        // No animation: AdminLTE animates the same element on its own click
+        // handler, and the two slides fought — the tree was left at display
+        // block with height 0, so it read as open to everything that asked.
+        if (agentic) {
+          groups.removeClass('active menu-open')
+                .children('ul.treeview-menu')
+                .removeClass('menu-open')
+                .stop(true, true)
+                .hide();
+        }
+      }
+
+      $(document).on('shiny:sessioninitialized', function() { gs4pbApplySidebar(); });
+
       $(document).on('shiny:inputchanged', function(e) {
         if (e.name === 'workflow_select') {
-          var val = e.value;
-          sidebarItem('Genotypic Data Processing').toggle(val === 'SE' || val === 'ME');
-          sidebarItem('Genetic Data Analysis').toggle(val === 'SE' || val === 'ME');
-          sidebarItem('Single Env GP Workflow').toggle(val === 'SE');
-          sidebarItem('Multi-env GP Workflow').toggle(val === 'ME');
+          gs4pbMode.workflow = e.value || '';
+          gs4pbApplySidebar();
         }
+      });
+
+      // The autonomy selector lives inside the chat module, so its input id is
+      // namespaced; the server echoes the level here instead of this script
+      // having to know the namespace.
+      Shiny.addCustomMessageHandler('gs4pb-autonomy-mode', function(data) {
+        gs4pbMode.autonomy = data.level || 'L1';
+        gs4pbApplySidebar();
       });
     ")),
     floatingChatUI("ai_float_mod"),   # Persistent floating chat — always visible across all tabs
     tabItems(
+      # Home — what GS4PB is, which of the two workflows you are running, and
+      # the two settings the assistant needs before it can plan anything.
       tabItem(
         tabName = "home",
         fluidRow(
-          column(12, align = "center", tags$h2(tags$strong("GS4PB App")))),
-        
-  	    fluidRow(
-		      box(width = 12, title = tags$strong("Genomic Selection For Plant Breeding Applications"), solidHeader = TRUE, status = "primary",
-          tags$h4("The GS4PB App implements a genomic selection pipeline. 
-                        The GS pipeline involves steps starting from data management to making selection decisions based on genome estimated breeding values.The steps 
-                        in the pipeline are depicted in the schematic below.")
-        )),
-        tags$br(),
-        fluidRow(
-					   box(width = 12, title = "", solidHeader = TRUE, status = "primary",
-                         tags$a(tags$img(src="GSPipeline.png",
-                                         title="Genomic Selection Pipeline",
-                                         class = "img-fluid",  # Bootstrap class for responsive images
-                                         style = "max-width: 100%; height: auto;"
-                         ))                              
-                )
-        ),
-		    tags$br(),
-		    
-        fluidRow(
-                column(12),align="left",tags$h5(("Contributors: Vishnu Ramasubramanian, Cleiton Wartha, Paolo Vitale, Sushan Ru,and Aaron Lorenz"))),
-        tags$br(),
-
-		    fluidRow(
-            column(12),align="left",tags$h5("Contact: Vishnu Ramasubramanian - vramasub@umn.edu"))
-		    
-      ),
-      
-      tabItem(
-        tabName = "gs_pipeline",
-        fluidRow(
           column(4,
-            box(width = 12, title = "Select Workflow", solidHeader = TRUE, status = "primary",
-                selectizeInput(
-                  inputId  = "workflow_select",
-                  label    = NULL,
-                  choices  = c("NULL" = "", "Single Environment (SE)" = "SE",
-                               "Multi Environment (ME)"  = "ME"),
-                  selected = NULL,
-                  options  = list(placeholder = "-- Select a workflow --"),
-                  width    = "100%"
-                )
+            # Above the two settings rather than beside them: it says what to do
+            # with them, so it is read first and then collapsed out of the way.
+            box(width = 12, title = "GS Pipeline Instructions", solidHeader = TRUE,
+                status = "primary", collapsible = TRUE,
+                verbatimTextOutput("pipeline_welcome")
             ),
-            box(width = 12, title = "Set output dir to save log and result files", solidHeader = TRUE, status = "primary",
-                tags$br(),
-                shinyDirButton("directory", "Select Output Directory", "Please select a folder"),
-                tags$br(),
-                verbatimTextOutput("dir_path")
+            # How to point the assistant at a model. It sits under the pipeline
+            # instructions because it is the optional half of the app: the
+            # pipeline above runs whether or not any of this is set. Same four
+            # settings as step 3 of the README, so the two cannot drift.
+            box(width = 12, title = "AI Instructions", solidHeader = TRUE,
+                status = "primary", collapsible = TRUE,
+                tags$p(class = "gs4pb-ai-instr-lede", HTML(paste0(
+                  "The pipeline needs none of this. For an AI assistant ",
+                  "alongside it, bring your own model: three variables and a ",
+                  "key, in a file named <code>.env</code>."))),
+                tags$p(class = "gs4pb-ai-instr-cap", ".env"),
+                tags$pre(class = "gs4pb-ai-instr-pre", paste(
+                  "GS4PB_CHAT_PROVIDER=anthropic",
+                  "GS4PB_CHAT_MODEL=claude-opus-4-8",
+                  "ANTHROPIC_API_KEY=sk-ant-...",
+                  "# GS4PB_CHAT_BASE_URL=https://gw.example.edu",
+                  sep = "\n")),
+                # HTML() rather than a list of tags: htmltools puts each child
+                # on its own line, which HTML renders as a space, so a trailing
+                # tags$code() followed by "," comes out as "openai , google".
+                tags$dl(class = "gs4pb-ai-instr",
+                  tags$dt(tags$code("GS4PB_CHAT_PROVIDER")),
+                  tags$dd(HTML(paste0(
+                    "The service. <code>anthropic</code> is the default; also ",
+                    "<code>openai</code>, <code>google_gemini</code>, ",
+                    "<code>ollama</code>, or <code>openai_compatible</code> ",
+                    "for an institutional gateway or a self-hosted model."))),
+                  tags$dt(tags$code("GS4PB_CHAT_MODEL")),
+                  tags$dd("A model id, passed through verbatim. Required for every provider except Anthropic."),
+                  tags$dt(HTML("Your key, in that provider's own variable")),
+                  tags$dd(HTML(paste0(
+                    "<code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, ",
+                    "<code>GOOGLE_API_KEY</code>, or <code>GS4PB_CHAT_API_KEY</code> ",
+                    "for any of them."))),
+                  tags$dt(tags$code("GS4PB_CHAT_BASE_URL")),
+                  tags$dd(HTML(paste0(
+                    "The endpoint. Only for <code>openai_compatible</code> and ",
+                    "local models; leave it out otherwise.")))
+                ),
+                tags$p(class = "gs4pb-ai-instr-cap", "Then start the container"),
+                tags$pre(class = "gs4pb-ai-instr-pre", paste(
+                  "docker run --env-file .env \\",
+                  "  -p 3838:3838 \\",
+                  "  umnlorenzgroup/gs4pb:agentic-latest",
+                  sep = "\n")),
+                # The reader is inside a container that has already started, so
+                # the thing worth saying here, and not in the README, is that
+                # none of this takes effect until the next one.
+                tags$p(class = "gs4pb-ai-instr-note", HTML(paste0(
+                  "Read once at start-up, so a change means a fresh ",
+                  "<code>docker run</code>. The <strong>Assistant Model</strong> ",
+                  "panel on the assistant page shows what is live in ",
+                  "<em>this</em> container and whether your key was found, ",
+                  "never the key itself.")))
+            ),
+            # "1. Select Workflow" and "2. Set Output Directory" moved to the
+            # assistant page — see gs4pb_setup_panels() and the ai_chat tabItem.
+            tags$div(
+              class = "gs4pb-setup-back",
+              actionButton("back_to_assistant",
+                           label = tagList(icon("robot"), " Back to the AI Assistant"),
+                           class = "btn btn-primary btn-block")
             )
           ),
           column(8,
-            box(width = 12, title = "GS Pipeline Instructions", solidHeader = TRUE, status = "primary",
-                verbatimTextOutput("pipeline_welcome")
-            )
+            box(width = 12, title = "About GS4PB", solidHeader = TRUE, status = "primary",
+                collapsible = TRUE,
+                tags$p(class = "gs4pb-home-lede",
+                       "GS4PB implements a genomic selection pipeline to go from",
+                       "data upload to genomic predictions for selection decisions."),
+                # Heading and its rule above the diagram, so "The two workflows"
+                # introduces both the picture and the descriptions under it.
+                # The picture shows the fork; the text below says which side to
+                # take, which is why it follows rather than precedes it.
+                tags$h4(class = "gs4pb-home-h", "The two workflows"),
+                gs4pb_workflow_diagram(),
+                tags$p(
+                  tags$strong("Single Environment (SE)"), " treats the phenotypes as",
+                  " one environment. Trials are pooled into a single value per line,",
+                  " and breeding values are predicted for one trait at a time or for",
+                  " several traits jointly. Use it when you want a ranking of lines",
+                  " and genotype-by-environment effects are not the question."),
+                tags$p(
+                  tags$strong("Multi Environment (ME)"), " keeps the site-years apart",
+                  " and models genotype-by-environment interaction across them,",
+                  " optionally with environmental covariates from NASA POWER. Use it",
+                  " to ask where a line performs well, not just how well it performs",
+                  " on average."),
+                tags$p(class = "gs4pb-home-note",
+                       "Both share the same genotype preparation; they diverge once",
+                       "genotypes are merged with phenotypes.")
+            ),
+            tags$p(class = "gs4pb-credits",
+                   tags$strong("Contributors: "),
+                   "Vishnu Ramasubramanian, Cleiton Wartha, Paolo Vitale, ",
+                   "Sushan Ru, and Aaron Lorenz"),
+            tags$p(class = "gs4pb-credits",
+                   tags$strong("Contact: "),
+                   "Vishnu Ramasubramanian — vramasub@umn.edu")
           )
         )
        ),
       
       tabItem(
         tabName = "loadGeno",
+        # Uploading is the one thing the assistant cannot do for you, so every
+        # Upload Data page carries the way back to it.
+        gs4pb_back_to_assistant("back_geno"),
         fluidRow(
           box(width=12,title="Load Training and Target Data",solidHeader = TRUE,status="primary",
           tags$h4("Upload genotypic data in VCF file format. Genotypic data could include the training and target data in the same file 
@@ -935,6 +1329,7 @@ ui <- dashboardPage(skin="black",
   
 	tabItem(
 		  tabName = "phenotypic_data_se",
+		        gs4pb_back_to_assistant("back_pheno_se"),
 		        fluidRow(
 		          column(4,
 					  box(
@@ -993,6 +1388,7 @@ ui <- dashboardPage(skin="black",
 	 
 	tabItem( 
 	tabName = "phenotypic_data_me",
+		       gs4pb_back_to_assistant("back_pheno_me"),
 		       fluidRow(
 		        column(4,
 		          box(
@@ -1176,7 +1572,9 @@ ui <- dashboardPage(skin="black",
 	    
       tabItem(
         tabName = "EnvrData",
-        
+        # Now an Upload Data page, so it carries the same way back as its
+        # siblings there.
+        gs4pb_back_to_assistant("back_envr"),
         fluidRow(
           column(4,
             box(width = 12, title = "Enviromics Data Collection", solidHeader = TRUE, status = "primary",
@@ -2014,8 +2412,13 @@ ui <- dashboardPage(skin="black",
 				  
 				  tags$br(),
 		          box(width=12,title="Bayesian MCMC Parameters",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,	
-                       numericInput(inputId="b_Iter_MEGP",label = "Enter No. of iterations ",value=10000,min=1000,max=100000),
-		               numericInput(inputId="b_Burnin_MEGP",label = "Enter No. of burnin iterations",value=2000,min=100,max=50000),
+                       # Demo defaults. 10000/2000 put a PYT23-sized ME GP at
+                       # roughly twenty minutes, which is too long to show.
+                       # These are the lowest the inputs allow; raise them for
+                       # real work — 90 retained samples at thin = 10 is enough
+                       # to see the shape of a prediction, not to report one.
+                       numericInput(inputId="b_Iter_MEGP",label = "Enter No. of iterations ",value=1000,min=1000,max=100000),
+		               numericInput(inputId="b_Burnin_MEGP",label = "Enter No. of burnin iterations",value=100,min=100,max=50000),
 		               numericInput(inputId="b_Thin_MEGP",label = "Thinning length",value=10,min=1,max=100),  
 					   numericInput(inputId="b_Tol_MEGP",label = "Tolerance level for eigen value filtering",value=1e-10,min=1e-20,max=1), 					   
 					   numericInput(inputId="b_R2_MEGP",label = "R2 - Proportion of variance",value=0.5,min=0,max=1),
@@ -2108,7 +2511,10 @@ ui <- dashboardPage(skin="black",
 		  ),
       
 	 tabItem("ai_chat",
-        chatModuleUI("ai_chat_mod")
+        # The panels are passed in rather than placed here, so they land inside
+        # the module's side column. They are still BUILT out here, which is the
+        # point: ids made inside the module would be namespaced.
+        chatModuleUI("ai_chat_mod", setup_panels = gs4pb_setup_panels())
      )
 	 		   #FR
     )
@@ -2358,7 +2764,14 @@ server <- function(input,output,session){
     # runner wait for the step, since it waits only on kind = "job".
     runUIStep <- function(step_id, input_id, params, message, timeout_s = 600) {
       from <- uiStepSeq(step_id)
-      shinyjs::click(input_id)
+      # asis = TRUE is load-bearing. shinyjs::click() namespaces its id through
+      # session$ns() whenever the default reactive domain is a session_proxy,
+      # and every agent-driven path reaches here from inside the chat module:
+      # approving an L2 card or an L3 plan runs in that module's observer. So
+      # the click went to "ai_chat_mod-FilterSites", which matches no element —
+      # no error, no click, and the step's ticket then sat until its deadline
+      # expired. These are main-UI ids and must never be namespaced.
+      shinyjs::click(input_id, asis = TRUE)
       ticket <- jm_submit(
         jobs, step_id, uiStepProc(step_id, from, timeout_s), params = params,
         on_done = function(job) {
@@ -2793,6 +3206,14 @@ server <- function(input,output,session){
     plan_store   = plan_store_on(ps),
     propose_plan = plan_sink(ps),
     cancel_job   = function(ticket) jm_cancel(jobs, ticket),
+    # Surfaced in the Assistant Model panel. If the agent rules did not reach
+    # the system prompt, the tools are still armed and the model has none of
+    # the "do not retry / wait for approval" contract — the user must be able
+    # to see that rather than infer it from odd behaviour.
+    set_prompt_status = function(s) {
+      ps$agent_prompt_ok     <- isTRUE(s$ok)
+      ps$agent_prompt_reason <- s$reason
+    },
     run_log = run_log,
     log = function(entry) {
       ps$last_tool_decision <- entry
@@ -2850,6 +3271,30 @@ server <- function(input,output,session){
     req(ps$nav_request())
     updateTabItems(session, "sidebarMenu", ps$nav_request()$tab)
   }, ignoreNULL = TRUE)
+
+  # The two links between the assistant page and the setup page. Kept as server
+  # round trips rather than the jQuery $('[data-value=...]').click() the old
+  # minimize button used, which relied on the sidebar item existing and being
+  # visible — no longer true for menus hidden until a workflow is chosen.
+  # Home and each Upload Data page carry their own button back to the
+  # assistant; they are separate inputs only so the ids do not collide.
+  lapply(c("back_to_assistant", "back_geno", "back_pheno_se", "back_pheno_me",
+           "back_envr"),
+         function(btn) observeEvent(input[[btn]], {
+           updateTabItems(session, "sidebarMenu", "ai_chat")
+         }))
+  observeEvent(ps$goto_setup(), {
+    req(ps$goto_setup())
+    updateTabItems(session, "sidebarMenu", "home")
+  }, ignoreNULL = TRUE)
+
+  # Tell the browser which autonomy mode the sidebar should present. The
+  # selector lives in the chat module under its own namespace, so the level is
+  # relayed here rather than read from a hard-coded input id in JavaScript.
+  observe({
+    lvl <- ps$autonomy_level %||% "L1"
+    session$sendCustomMessage("gs4pb-autonomy-mode", list(level = lvl))
+  })
 
   # Apply a prefill intent. The widget type follows from the registry's declared
   # parameter type, and the target input id comes from the same spec — including
@@ -2943,20 +3388,27 @@ server <- function(input,output,session){
             "Single Environment (SE)"
           else
             "Not selected"
+    dir_set <- !is.null(ps$output_dir) && nzchar(ps$output_dir)
+    done <- function(ok) if (isTRUE(ok)) "   [done]" else ""
+    # Short on purpose: the stages are in the diagram above, so this box only
+    # has to say what to do next and what is different about the agentic build.
     paste0(
-      "Welcome to GS4PB  |  Active workflow: ", wf, "\n",
+      "Active workflow: ", wf, "\n",
       "─────────────────────────────────────────────────────────────\n\n",
-      " 1. Select Workflow (box above) — Single Environment (SE) or Multi-Environment (ME)\n",
-      " 2. Set output directory (box below) — results and logs saved there\n",
-      " 3. Proceed to Genotypic Data Processing → Load VCF\n\n",
-      "Pipeline stages:\n",
-      "  [Both]  Load VCF → Filter Markers & Samples → Impute\n\n",
-      "  [SE]    Phenotypic Data → Merge Geno+Pheno ->\n",
-      "          Optimize Training Pop → Cross-Validation → GEBV\n\n",
-      "  [ME]    Phenotypic Data → Merge Geno+Pheno ->\n",
-      "          Enviromics (optional) → ME Cross-Validation → ME GEBV\n\n",
-      "  Tip: The AI Assistant (\U0001f4ac bottom-right) is available at\n",
-      "  any stage to help interpret results and guide next steps."
+      " 1. Select a workflow (box left)",
+      done(nzchar(wf) && !identical(wf, "Not selected")), "\n",
+      " 2. Set the output directory (box left)", done(dir_set), "\n",
+      " 3. Upload your VCF and phenotype file on the Upload Data tab.\n",
+      " 4. Go to the AI Assistant, say what you want to analyse, and\n",
+      "    approve the plan it drafts.\n\n",
+      "This is an agentic version. At autonomy L3 and L4 the assistant runs\n",
+      "the pipeline steps itself and reports each one; you approve the plan\n",
+      "once rather than driving each tab. The stages are shown above.\n\n",
+      "The uploads are yours to do — the file chooser belongs to the browser,\n",
+      "so the assistant cannot operate it. Everything after that it can run.\n\n",
+      "The pipeline tabs stay available at every level. At L3 and L4 they are\n",
+      "grouped under Troubleshooting: you do not need them to get the work\n",
+      "done, only to look at what was done."
     )
   })
    
@@ -4226,9 +4678,32 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
           paste0("Variance explained (%) by PC: ",
                  paste(paste0("PC", seq_along(pct), "=", pct, "%"), collapse=", "))
         ), collapse="\n")
+      # Written alongside every other result, not just drawn on screen.
+      ps$pc_plot_path <- gs4pb_save_plot(pcaGGPlot(), "PC_Analysis_PC1_PC2.png")
       !is.null(res) && length(d) > 0
     }))
   })
+
+  # ── Saving the genetic-analysis plots ───────────────────────────────────────
+  # PC analysis and the kinship plots were screen-only: everything else in the
+  # pipeline writes to the output directory, and these two did not, so a run
+  # exported from a container lost them entirely.
+  #
+  # Takes either a ggplot (printed) or a function that draws (ASRgenomics'
+  # heatmap draws to the device rather than returning an object). Silent on
+  # failure by design: a plot that cannot be written must never take down the
+  # step that produced it.
+  gs4pb_save_plot <- function(x, filename, width = 1400, height = 1100, res = 140) {
+    dir <- outResults_Dir()
+    if (is.null(dir) || !nzchar(dir)) return(invisible(NULL))
+    fp <- file.path(dir, filename)
+    tryCatch({
+      grDevices::png(fp, width = width, height = height, res = res, bg = "white")
+      on.exit(grDevices::dev.off(), add = TRUE)
+      if (is.function(x)) x() else print(x)
+      fp
+    }, error = function(e) NULL)
+  }
 
   pcaDF <- reactive({
     req(pcaResult())
@@ -4248,7 +4723,9 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
     }
   })
 
-  output$pcaPlot <- renderPlot({
+  # The plot itself, as an object, so the screen and the saved PNG are built
+  # from one definition and cannot drift apart.
+  pcaGGPlot <- reactive({
     req(pcaDF())
     df     <- pcaDF()
     hasGrp <- "Group" %in% colnames(df)
@@ -4270,7 +4747,9 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
         legend.title    = element_text(size=18, face="bold"),
         plot.background = element_rect(fill="white")
       )
-  }, bg="white")
+  })
+
+  output$pcaPlot <- renderPlot({ pcaGGPlot() }, bg = "white")
 
   output$pcaTable <- renderDT({
     req(pcaDF())
@@ -4392,8 +4871,29 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   
 ####  
   
+  # ── Phenotype summaries ────────────────────────────────────────────────────
+  # One reactiveVal per workflow and per kind. They used to be two shared vals
+  # that SE and ME both wrote, so whichever tab rendered last won and the log
+  # could describe the other workflow's file.
+  #
+  # They are also published from the eager observers rather than assigned as a
+  # side effect of renderText(), for the reason publishStatsFile() exists:
+  # Shiny suspends a hidden output, so a summary computed while the user was on
+  # another tab was never recorded. That is why the assistant could not see an
+  # uploaded phenotype file — nothing outside the visible tab ever held it.
+  mssgPhenoSEStatsOut  <- reactiveVal(NULL)
+  mssgTraitsSEStatsOut <- reactiveVal(NULL)
+  mssgPhenoMEStatsOut  <- reactiveVal(NULL)
+  mssgTraitsMEStatsOut <- reactiveVal(NULL)
+
+  # What the session log asks for: whichever workflow is actually loaded.
+  mssgPhenoStatsOut <- reactive(
+    if (isTRUE(isPhenoME())) mssgPhenoMEStatsOut() else mssgPhenoSEStatsOut())
+  mssgTraitsStatsOut <- reactive(
+    if (isTRUE(isPhenoME())) mssgTraitsMEStatsOut() else mssgTraitsSEStatsOut())
+
   temp_file3d <- reactiveVal('none')
-  
+
   observeEvent(input$traitColsNum,{
     if (is.null(input$infileBLUEsSE) ||
         tools::file_ext(input$infileBLUEsSE$datapath) != "csv") return()
@@ -4420,6 +4920,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
         cat("\n")
       }
       sink()
+      publishStatsFile(temp_file3d(), mssgPhenoSEStatsOut)
       if (lenIDColSE() == nrow(PhenoSE())) {
         showNotification(
           paste0("Unique ID OK: ", lenIDColSE(), " unique entries match ", nrow(PhenoSE()), " total rows."),
@@ -4438,19 +4939,8 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   ### Test output 
   # Periodically read the file and update the UI
   
-  mssgPhenoStatsOut <- reactiveVal(NULL)
-  
-  output$messagePhSE <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file3d())){
-      lines <- readLines(temp_file3d(), warn = FALSE)
-      mssgPhenoStatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-  })
+  # Pure reader; the observer above published the text.
+  output$messagePhSE <- renderStatsText(mssgPhenoSEStatsOut)
   
   # 
   # phenoHead <- eventReactive(input$infileBLUEsSE,{ paste("Table with ",nrow(PhenoSE())," lines and ",ncol(PhenoSE())-1," traits",sep="")})
@@ -4525,11 +5015,16 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   
   isPhenoME <- reactiveVal(FALSE)
   
-  observeEvent(input$infileBLUEs, {
+  # input$infileBLUEs had no widget behind it — the SE file input is
+  # infileBLUEsSE — so this observer never fired and the flag was a one-way
+  # latch: upload an ME file once and the app treated the session as ME for
+  # good, including after switching to SE and uploading there. Everything keyed
+  # off isPhenoME() then described the wrong workflow: the merge branch, the
+  # readiness facts, and the session log's phenotype section.
+  observeEvent(input$infileBLUEsSE, {
      isPhenoME(FALSE)
   })
-  
-  
+
   observeEvent(input$infileBLUEsME,{
      isPhenoME(TRUE)
   })
@@ -4575,6 +5070,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
          cat(paste("The Unique ID column has ",lenIDColME()," unique number of entries, which doesn't match the total number of entries in the data table",sep=""))
        }
        sink()
+       publishStatsFile(temp_file3(), mssgPhenoMEStatsOut)
        if (lenIDColME() == nrow(PhenoME())) {
          showNotification(
            paste0("Unique ID OK: ", lenIDColME(), " unique entries match ", nrow(PhenoME()), " total rows."),
@@ -4593,17 +5089,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
 ### Test output 
 # Periodically read the file and update the UI
      
-     output$messagePhME <- renderText({
-       
-       invalidateLater(1000, session) # Update every second
-       if(file.exists(temp_file3())){
-         lines <- readLines(temp_file3(), warn = FALSE)
-         mssgPhenoStatsOut(paste(lines, collapse = "\n"))
-         return(paste(lines, collapse = "\n"))
-       }else {
-         return("Waiting for output...")
-       }
-     })
+     output$messagePhME <- renderStatsText(mssgPhenoMEStatsOut)
      
    
    
@@ -4634,6 +5120,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
         cat("\n")
       }
       sink()
+      publishStatsFile(temp_file3a(), mssgTraitsSEStatsOut)
     }
   })
   
@@ -4641,19 +5128,7 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
   # Periodically read the file and update the UI
 
   
-  mssgTraitsStatsOut <- reactiveVal(NULL)
-  
-  output$messageTrtSE <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file3a())){
-      lines <- readLines(temp_file3a(), warn = FALSE)
-      mssgTraitsStatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-  })
+  output$messageTrtSE <- renderStatsText(mssgTraitsSEStatsOut)
   
   nSelTraits <- reactive(length(Trait()))
   
@@ -4772,24 +5247,11 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
           }
         }
         sink()
+        publishStatsFile(temp_file3b(), mssgTraitsMEStatsOut)
     }
   })
-  
-  ### Test output 
-  # Periodically read the file and update the UI
-  
-  
-  output$messageTrtME <- renderText({
-    
-    invalidateLater(1000, session) # Update every second
-    if(file.exists(temp_file3b())){
-      lines <- readLines(temp_file3b(), warn = FALSE)
-      mssgTraitsStatsOut(paste(lines, collapse = "\n"))
-      return(paste(lines, collapse = "\n"))
-    }else {
-      return("Waiting for output...")
-    }
-   })
+
+  output$messageTrtME <- renderStatsText(mssgTraitsMEStatsOut)
 
    
 #   
@@ -7431,6 +7893,8 @@ output$emCVRME <- renderTable({
     withProgress(message = "Running Kinship Diagnostics...", value = 0, {
       kinDiagResult(getKinshipDiag(kinGmatResult()$G, duplicate.thr = input$kinDupThr))
     })
+    gs4pb_save_plot(kinDiagResult()$plot.diag,    "Kinship_Diagonal.png")
+    gs4pb_save_plot(kinDiagResult()$plot.offdiag, "Kinship_OffDiagonal.png")
   }))
 
   output$kinDiagMsg     <- renderText({ req(kinDiagResult()); kinDiagResult()$msg })
@@ -7530,6 +7994,10 @@ output$emCVRME <- renderTable({
     withProgress(message = "Generating Kinship Heatmap...", value = 0, {
       kinHeatmapResult(G)
     })
+    # A function, not an object: kinship.heatmap() draws to the device and
+    # returns nothing useful to print.
+    gs4pb_save_plot(function() ASRgenomics::kinship.heatmap(G),
+                    "Kinship_Heatmap.png", width = 1600, height = 1500)
   })
 
   output$kinHeatmap <- renderPlot({
@@ -7545,6 +8013,9 @@ output$emCVRME <- renderTable({
     withProgress(message = "Running Kinship PCA...", value = 0, {
       kinPCAResult(getKinshipPCA(G, ncp = input$kinNcp))
     })
+    r <- kinPCAResult()
+    gs4pb_save_plot(r$plot.scree, "Kinship_PCA_Scree.png")
+    gs4pb_save_plot(r$plot.pca %||% r$plot.ind, "Kinship_PCA.png")
   }))
 
   output$kinPCAScree <- renderPlot({
@@ -8071,6 +8542,70 @@ output$emCVRME <- renderTable({
     ps$api_impute_status <- if (done) st else paste0("RUNNING — imputation in progress.\n", st)
     ps$current_stage     <- if (done) "api_impute_done" else "api_impute_running"
     ps$last_updated      <- Sys.time()
+  })
+
+  # ── Phenotype upload → AI state ────────────────────────────────────────────
+  # The assistant was told about the genotypes and nothing whatever about the
+  # phenotypes: there was no ps field for them, and traits_selected was only
+  # filled in once SE:ST CV had finished. So it reported that no phenotype data
+  # had been loaded while the registry was happily reporting se_merge runnable.
+  #
+  # Facts first, summary second, and each piece guarded on its own: a trait
+  # column that cannot be summarised must not cost us the file name and size.
+  .phFact <- function(expr) tryCatch(expr, error = function(e) NULL)
+
+  observe({
+    f <- input$infileBLUEsSE
+    req(f)
+    req(!isTRUE(isPhenoME()))
+    tab    <- .phFact(PhenoSE())
+    traits <- .phFact(Trait())
+    ps$pheno_se_stats <- c(
+      paste0("File: ", f$name),
+      if (!is.null(tab))
+        paste0("Rows: ", nrow(tab), "   Columns: ", ncol(tab)),
+      if (!is.null(.phFact(IDColSE())) && length(IDColSE()))
+        paste0("Unique ID column: ", IDColSE()),
+      if (!is.null(.phFact(StrainSE())) && length(StrainSE()))
+        paste0("Strain column: ", StrainSE()),
+      if (!is.null(.phFact(TraitsPhSE())) && length(TraitsPhSE()))
+        paste0("Trait columns available: ", paste(TraitsPhSE(), collapse = ", ")),
+      if (!is.null(traits) && length(traits))
+        paste0("Traits selected: ", paste(traits, collapse = ", "))
+      else "Traits selected: none yet",
+      if (!is.null(mssgPhenoSEStatsOut())) mssgPhenoSEStatsOut()
+    )
+    ps$traits_se_stats <- mssgTraitsSEStatsOut()
+    # Named here rather than only after cross-validation, which is where this
+    # used to be set and far too late to be of any use.
+    if (!is.null(traits) && length(traits)) ps$traits_selected <- traits
+    ps$last_updated <- Sys.time()
+  })
+
+  observe({
+    f <- input$infileBLUEsME
+    req(f)
+    req(isTRUE(isPhenoME()))
+    tab    <- .phFact(PhenoME())
+    traits <- .phFact(TraitME())
+    ps$pheno_me_stats <- c(
+      paste0("File: ", f$name),
+      if (!is.null(tab))
+        paste0("Rows: ", nrow(tab), "   Columns: ", ncol(tab)),
+      if (!is.null(.phFact(IDColME())) && length(IDColME()))
+        paste0("Unique ID column: ", IDColME()),
+      if (!is.null(.phFact(StrainME())) && length(StrainME()))
+        paste0("Strain column: ", StrainME()),
+      if (!is.null(.phFact(TraitCols())) && length(TraitCols()))
+        paste0("Trait columns available: ", paste(TraitCols(), collapse = ", ")),
+      if (!is.null(traits) && length(traits))
+        paste0("Traits selected: ", paste(traits, collapse = ", "))
+      else "Traits selected: none yet",
+      if (!is.null(mssgPhenoMEStatsOut())) mssgPhenoMEStatsOut()
+    )
+    ps$traits_me_stats <- mssgTraitsMEStatsOut()
+    if (!is.null(traits) && length(traits)) ps$traits_selected <- traits
+    ps$last_updated <- Sys.time()
   })
 
   # SE Merge (geno + pheno)

@@ -107,7 +107,16 @@ agent_ctx <- function(step_ctx,
                       plan_store       = NULL,
                       propose_plan     = function(p) { if (is.null(p$id)) p$id <- "PL?"; p },
                       runner           = NULL,
-                      cancel_job       = function(ticket) invisible(NULL)) {
+                      cancel_job       = function(ticket) invisible(NULL),
+                      # Reports whether the agent rules reached the system
+                      # prompt, so a silent failure becomes a visible one.
+                      set_prompt_status = function(s) invisible(NULL),
+                      # Per-request guardrail counters (gate_turn_*). An
+                      # environment, not a reactiveVal: the gate runs inside
+                      # ellmer's tool loop, which is not a reactive context,
+                      # and these must be writable from there. Defaulted so
+                      # every existing caller keeps working untouched.
+                      turn             = new.env(parent = emptyenv())) {
   force(step_ctx); force(registry)
   if (is.null(plan_store)) {
     .p <- NULL
@@ -124,7 +133,63 @@ agent_ctx <- function(step_ctx,
        plan_store = plan_store,
        propose_plan = propose_plan,
        runner = runner,
-       cancel_job = cancel_job)
+       cancel_job = cancel_job,
+       set_prompt_status = set_prompt_status,
+       turn = turn)
+}
+
+# ── Open-ended parameter bags ────────────────────────────────────────────────
+# Four tools take "whatever parameters this step has", which cannot be a closed
+# schema: the parameter set comes from the registry per step, while a tool
+# schema is fixed when the tool is registered. One tool per step would mean a
+# dozen near-identical tools for the model to choose between — a worse trade.
+#
+# Two wire forms, chosen by gs4pb_param_style() in provider.R:
+#
+#   "object" — type_object(.additional_properties = TRUE). The natural form,
+#              and the only one Anthropic's schema needs.
+#   "json"   — the same bag as a JSON string, because ellmer 0.4.1 refuses to
+#              serialise an open object for the OpenAI schema at all.
+#
+# Both arrive under the same argument name, so every body and the plan
+# normaliser read one key regardless of form.
+gs4pb_param_arg <- function(style, description, required = TRUE) {
+  if (identical(style, "json"))
+    ellmer::type_string(
+      paste0(description,
+             " Give it as a JSON object, for example {\"k\": 5, \"CVMet\": \"CV2\"}."),
+      required = required)
+  else
+    ellmer::type_object(.description = description,
+                        .additional_properties = TRUE, .required = required)
+}
+
+# Normalise whichever form arrived into a named list.
+#
+# jsonlite::fromJSON(simplifyVector = FALSE), not a name/value-pair format:
+# validate_step_params() in action_registry.R checks is.numeric() and
+# is.logical() and does NOT coerce, so a wire format that delivered everything
+# as a string would see every numeric parameter refused as BAD_PARAM. fromJSON
+# yields real numerics and logicals and needs no coercion layer.
+gs4pb_params_from_arg <- function(x) {
+  if (is.null(x)) return(list(ok = TRUE, params = list()))
+  if (is.list(x))  return(list(ok = TRUE, params = as.list(x)))
+  if (!is.character(x) || length(x) != 1L)
+    return(list(ok = FALSE, code = "BAD_PARAMS",
+                reason = "parameters must be a JSON object or a set of names and values."))
+  s <- trimws(x)
+  if (!nzchar(s) || identical(s, "{}")) return(list(ok = TRUE, params = list()))
+  parsed <- tryCatch(jsonlite::fromJSON(s, simplifyVector = FALSE),
+                     error = function(e) e)
+  if (inherits(parsed, "error"))
+    return(list(ok = FALSE, code = "BAD_PARAMS_JSON",
+                reason = paste0("parameters was not valid JSON (",
+                                conditionMessage(parsed),
+                                "). Send a JSON object like {\"k\": 5}.")))
+  if (!is.list(parsed) || (length(parsed) && is.null(names(parsed))))
+    return(list(ok = FALSE, code = "BAD_PARAMS_JSON",
+                reason = "parameters must be a JSON object, not an array or a bare value."))
+  list(ok = TRUE, params = parsed)
 }
 
 # Map a tool name to the action class the governor should judge it by. run_step
@@ -159,7 +224,7 @@ tool_action_class <- function(name, args, registry) {
 }
 
 # ── The tools ────────────────────────────────────────────────────────────────
-gs4pb_agent_tools <- function(actx) {
+gs4pb_agent_tools <- function(actx, param_style = "object") {
 
   reg <- function() actx$registry
 
@@ -317,7 +382,9 @@ gs4pb_agent_tools <- function(actx) {
       if (is.null(step))
         return(list(ok = FALSE,
                     error = paste0("No step '", step_id, "'.")))
-      params <- as.list(parameters)
+      pr <- gs4pb_params_from_arg(parameters)
+      if (!isTRUE(pr$ok)) return(list(ok = FALSE, code = pr$code, error = pr$reason))
+      params <- pr$params
       chk <- check_step(step_id, actx$step_ctx, overrides = params,
                         registry = reg())
       # A precondition failure is fine here — the point of prefilling is often
@@ -338,9 +405,8 @@ gs4pb_agent_tools <- function(actx) {
     name = "set_parameters",
     arguments = list(
       step_id = ellmer::type_string("Registry id of the step."),
-      parameters = ellmer::type_object(
-        .description = "Parameter names and values to set.",
-        .additional_properties = TRUE)
+      parameters = gs4pb_param_arg(param_style,
+        "Parameter names and values to set.")
     ),
     annotations = class_annotations("prefill", "Fill in parameters")
   )
@@ -355,7 +421,9 @@ gs4pb_agent_tools <- function(actx) {
   # back to the model.
   t_run <- ellmer::tool(
     function(step_id, parameters = NULL) {
-      params <- if (is.null(parameters)) list() else as.list(parameters)
+      pr <- gs4pb_params_from_arg(parameters)
+      if (!isTRUE(pr$ok)) return(list(ok = FALSE, code = pr$code, error = pr$reason))
+      params <- pr$params
       res <- run_step(step_id, actx$step_ctx, overrides = params,
                       source = "agent", registry = reg())
       if (isTRUE(res$ok)) {
@@ -381,9 +449,9 @@ gs4pb_agent_tools <- function(actx) {
     name = "run_step",
     arguments = list(
       step_id = ellmer::type_string("Registry id of the step, e.g. 'me_cv'."),
-      parameters = ellmer::type_object(
-        .description = "Parameter names and values to override. Omit to run with what is on screen.",
-        .additional_properties = TRUE, .required = FALSE)
+      parameters = gs4pb_param_arg(param_style,
+        "Parameter names and values to override. Omit to run with what is on screen.",
+        required = FALSE)
     ),
     # Annotated as the heaviest class it can carry: the annotation is static
     # per tool, the real class is judged per call by the gate.
@@ -416,13 +484,14 @@ gs4pb_agent_tools <- function(actx) {
       steps = ellmer::type_array(
         ellmer::type_object(
           step_id          = ellmer::type_string("Registry id of the step, e.g. 'me_cv'."),
-          parameters       = ellmer::type_object(
-            .description = "Parameter overrides for this step. Omit to use what is on screen.",
-            .additional_properties = TRUE, .required = FALSE),
+          parameters       = gs4pb_param_arg(param_style,
+            "Parameter overrides for this step. Omit to use what is on screen.",
+            required = FALSE),
           checkpoint_after = ellmer::type_boolean(
             "Pause for the user's review after this step. Default FALSE.", required = FALSE)
         ),
-        "The steps, in execution order (max 6)."
+        paste("The steps, in execution order (at most",
+              GS4PB_PLAN_MAX_STEPS, "- the whole pipeline).")
       )
     ),
     annotations = class_annotations("compute_heavy", "Propose a multi-step plan")
@@ -470,7 +539,9 @@ gs4pb_agent_tools <- function(actx) {
     function(parameters = NULL, reason = NULL) {
       if (is.null(actx$runner))
         return(list(ok = FALSE, error = "No plan runner in this session."))
-      overrides <- if (is.null(parameters)) list() else as.list(parameters)
+      pa <- gs4pb_params_from_arg(parameters)
+      if (!isTRUE(pa$ok)) return(list(ok = FALSE, code = pa$code, error = pa$reason))
+      overrides <- pa$params
       res <- pr_retry(actx$runner, overrides, by = "agent")
       if (isTRUE(res$ok))
         list(ok = TRUE, plan_id = res$plan$id, status = res$plan$status,
@@ -486,9 +557,9 @@ gs4pb_agent_tools <- function(actx) {
       "retry unchanged after what looks like a transient worker failure."),
     name = "retry_step",
     arguments = list(
-      parameters = ellmer::type_object(
-        .description = "Parameter overrides for the retry. Omit to retry unchanged.",
-        .additional_properties = TRUE, .required = FALSE),
+      parameters = gs4pb_param_arg(param_style,
+        "Parameter overrides for the retry. Omit to retry unchanged.",
+        required = FALSE),
       reason = ellmer::type_string("Why this retry should succeed, in a few words.",
                                    required = FALSE)),
     annotations = class_annotations("compute_heavy", "Retry a failed plan step")
@@ -505,10 +576,19 @@ propose_plan_from_args <- function(args, actx) {
   steps <- args$steps
   if (is.null(steps) || !length(steps))
     return(plan_fail("EMPTY_PLAN", "The plan has no steps."))
-  steps <- lapply(steps, function(s) list(
-    step_id          = s$step_id,
-    overrides        = as.list(s$parameters %||% list()),
-    checkpoint_after = isTRUE(s$checkpoint_after)))
+  # Each step's bag may arrive as an object or as a JSON string, depending on
+  # the provider's schema dialect; a malformed one is a refusal the model can
+  # act on rather than a silently empty override set.
+  bad <- NULL
+  steps <- lapply(steps, function(s) {
+    pr <- gs4pb_params_from_arg(s$parameters)
+    if (!isTRUE(pr$ok) && is.null(bad)) bad <<- pr
+    list(step_id          = s$step_id,
+         overrides        = if (isTRUE(pr$ok)) pr$params else list(),
+         checkpoint_after = isTRUE(s$checkpoint_after))
+  })
+  if (!is.null(bad))
+    return(plan_fail(bad$code, bad$reason))
 
   cur <- actx$plan_store$get()
   if (plan_is_live(cur))
@@ -531,6 +611,108 @@ propose_plan_from_args <- function(args, actx) {
                 policy = pol)
 }
 
+# ── Refusal grammar and per-request guardrails ───────────────────────────────
+# Everything the model learned about a refusal used to be one prose string; the
+# structured code went to actx$log() and stopped there. Claude infers the right
+# behaviour from the prose. A weaker model does not, and the three cases look
+# alike in English while needing opposite responses:
+#
+#   never          — final at this level. Explain it and stop.
+#   after_approval — it WORKED. A card is on screen and a human decides. The
+#                    tool "error" is how a success is delivered, which is the
+#                    most confusing thing in this design for a model that
+#                    treats an error as transient and retries.
+#   fix_and_retry  — the arguments were wrong. Fix what is named, call again.
+#
+# So every refusal now carries a tag the model can read mechanically, with the
+# original prose kept verbatim after it. id= removes the "parse PL1 out of a
+# sentence" dependency.
+gate_refusal_text <- function(code, text, retry = "never", id = NULL) {
+  kind <- switch(retry,
+                 after_approval = "pending",
+                 fix_and_retry  = "invalid",
+                 "refused")
+  paste0("[GS4PB ", kind, " code=", code,
+         if (!is.null(id)) paste0(" id=", id) else "",
+         " retry=", retry, "] ", text)
+}
+
+# Per-request ceilings. Generous by default: a real multi-step turn legitimately
+# reads state, describes several steps and then proposes, which is a dozen calls
+# before anything goes wrong.
+gs4pb_turn_limits <- function() {
+  n <- function(v, d) {
+    x <- suppressWarnings(as.integer(Sys.getenv(v, unset = "")))
+    if (is.na(x) || x < 1L) d else x
+  }
+  list(max_calls   = n("GS4PB_CHAT_MAX_TOOL_CALLS", 24L),
+       max_repeats = n("GS4PB_CHAT_MAX_REPEAT_REFUSALS", 3L))
+}
+
+gate_turn_reset <- function(actx) {
+  tn <- actx$turn
+  if (is.null(tn)) return(invisible(NULL))
+  tn$calls    <- 0L
+  tn$refusals <- list()
+  invisible(NULL)
+}
+
+# Counts the call and raises if the request has had enough. Deliberately called
+# before the action class is resolved, so a model inventing tool names also
+# burns budget instead of spinning for free.
+gate_turn_tick <- function(actx, tool) {
+  tn <- actx$turn
+  if (is.null(tn)) return(invisible(NULL))
+  lim <- gs4pb_turn_limits()
+  tn$calls <- (tn$calls %||% 0L) + 1L
+  if (tn$calls > lim$max_calls) {
+    if (is.function(actx$log))
+      actx$log(list(tool = tool, verdict = "deny", code = "TOOL_BUDGET_EXCEEDED"))
+    if (!is.null(actx$run_log))
+      rl_append(actx$run_log, "tool_call", tool = tool, verdict = "deny",
+                code = "TOOL_BUDGET_EXCEEDED")
+    ellmer::tool_reject(gate_refusal_text("TOOL_BUDGET_EXCEEDED", paste0(
+      "This turn has used its ", lim$max_calls, " tool calls, so no further ",
+      "tool call will run in it. Summarise what you established, say what you ",
+      "still need, and stop. The user can ask you to continue.")))
+  }
+  invisible(NULL)
+}
+
+# Same tool refused for the same reason, over and over. The cap is what turns a
+# model that ignores "do not retry" into one that fails honestly instead of
+# posting duplicate proposals.
+gate_turn_refusal_count <- function(actx, tool, code) {
+  tn <- actx$turn
+  if (is.null(tn)) return(1L)
+  key <- paste0(tool, "::", code)
+  n   <- (tn$refusals[[key]] %||% 0L) + 1L
+  tn$refusals[[key]] <- n
+  n
+}
+
+# The single exit for every refusal. Tags it, counts the repeat, and escalates
+# to a terminal message once the same tool has been refused for the same reason
+# too many times in one request.
+gate_reject <- function(actx, code, text, retry = "never", id = NULL,
+                        tool = NULL) {
+  n   <- gate_turn_refusal_count(actx, tool %||% "?", code)
+  lim <- gs4pb_turn_limits()
+  if (n > lim$max_repeats) {
+    if (is.function(actx$log))
+      actx$log(list(tool = tool, verdict = "deny", code = "REFUSAL_LOOP"))
+    if (!is.null(actx$run_log))
+      rl_append(actx$run_log, "tool_call", tool = tool, verdict = "deny",
+                code = "REFUSAL_LOOP")
+    ellmer::tool_reject(gate_refusal_text("REFUSAL_LOOP", paste0(
+      "You have called ", tool %||% "this tool", " ", n, " times in this turn ",
+      "and been refused each time for the same reason (", code, "). Calling it ",
+      "again will be refused again. Explain the refusal to the user in plain ",
+      "language and stop.")))
+  }
+  ellmer::tool_reject(gate_refusal_text(code, text, retry, id))
+}
+
 # ── Registration + governor enforcement ──────────────────────────────────────
 # The on_tool_request callback is the hard gate. tool_reject() throws, which
 # ellmer turns into a tool error the model sees and can respond to — so a
@@ -544,30 +726,72 @@ propose_plan_from_args <- function(args, actx) {
 # stops, explains, and waits. The user's click on the card — not the model —
 # is what eventually executes it (approve_proposal() in approvals.R).
 register_gs4pb_tools <- function(chat, actx, tools = NULL) {
-  tools <- tools %||% gs4pb_agent_tools(actx)
+  # The schema dialect is a property of the client, so it is decided here and
+  # not by the caller. gs4pb_param_style() probes this provider rather than
+  # matching its name; with provider.R absent (a test sourcing only this file)
+  # the open-object form is kept, which is what every existing caller got.
+  style <- if (exists("gs4pb_param_style", mode = "function"))
+    gs4pb_param_style(chat) else "object"
+  tools <- tools %||% gs4pb_agent_tools(actx, param_style = style)
   for (tl in tools) chat$register_tool(tl)
 
   # The model should know the rules of engagement up front rather than discover
   # them by being refused. Appended, not replaced: the GS expertise prompt
   # stays as it is.
-  if (is.function(chat$get_system_prompt) && is.function(chat$set_system_prompt)) {
+  #
+  # This used to end in `error = function(e) NULL`. On a client whose Chat
+  # lacked the accessors, or whose setter threw, the tools registered and the
+  # autonomy rules silently vanished — every "do not retry", every "wait for
+  # approval", gone, with a fully armed tool set still in place. That is the
+  # worst of the possible outcomes and it was invisible. Now the outcome is
+  # recorded, logged and shown in the Assistant Model panel, and it is verified
+  # after writing rather than assumed, because a wrapper could accept the
+  # setter and ignore it.
+  prompt_status <- local({
+    if (!is.function(chat$get_system_prompt) || !is.function(chat$set_system_prompt))
+      return(list(ok = FALSE, reason = paste(
+        "this client has no system-prompt accessors, so the agent rules could",
+        "not be installed")))
     tryCatch({
       cur <- chat$get_system_prompt()
-      if (is.null(cur) || !grepl("=== AGENT ACTIONS ===", cur, fixed = TRUE))
-        chat$set_system_prompt(paste(cur %||% "", gs4pb_agent_prompt_section(), sep = "\n\n"))
-    }, error = function(e) NULL)
+      if (!is.null(cur) && grepl("=== AGENT ACTIONS ===", cur, fixed = TRUE))
+        return(list(ok = TRUE, reason = NULL))
+      chat$set_system_prompt(
+        paste(cur %||% "", gs4pb_agent_prompt_section(), sep = "\n\n"))
+      now <- tryCatch(chat$get_system_prompt(), error = function(e) NULL)
+      if (is.null(now) || !grepl("=== AGENT ACTIONS ===", now, fixed = TRUE))
+        list(ok = FALSE, reason = paste(
+          "the agent rules were written to the system prompt but did not take",
+          "effect"))
+      else list(ok = TRUE, reason = NULL)
+    }, error = function(e)
+      list(ok = FALSE,
+           reason = paste("installing the agent rules failed:", conditionMessage(e))))
+  })
+
+  if (!isTRUE(prompt_status$ok)) {
+    message("AI Assistant: ", prompt_status$reason)
+    if (!is.null(actx$run_log))
+      rl_append(actx$run_log, "agent_prompt_missing", reason = prompt_status$reason)
   }
+  if (is.function(actx$set_prompt_status)) actx$set_prompt_status(prompt_status)
 
   chat$on_tool_request(function(request) {
     nm   <- tool_request_name(request)
     args <- tool_request_args(request)
     reg  <- actx$registry
+
+    # Before anything else, including resolving the action class: a model
+    # inventing tool names must burn budget too, or it spins for free.
+    gate_turn_tick(actx, nm)
+
     cls  <- tool_action_class(nm, args, reg)
 
     if (is.null(cls)) {
       actx$log(list(tool = nm, verdict = "deny", code = "UNREGISTERED_ACTION"))
-      ellmer::tool_reject(paste0(
-        "'", nm, "' is not a recognised GS4PB action, so it was not run."))
+      gate_reject(actx, "UNREGISTERED_ACTION", paste0(
+        "'", nm, "' is not a recognised GS4PB action, so it was not run."),
+        tool = nm)
     }
 
     # run_step carries per-step facts the governor needs (its cost) and two
@@ -580,33 +804,39 @@ register_gs4pb_tools <- function(chat, actx, tools = NULL) {
       if (!isTRUE(step$agent_runnable)) {
         actx$log(list(tool = nm, class = cls, verdict = "deny",
                       code = "NOT_AGENT_RUNNABLE", step = step$id))
-        ellmer::tool_reject(paste0(
+        gate_reject(actx, "NOT_AGENT_RUNNABLE", paste0(
           "'", step$id, "' (", step$title, ") must be started by the user — it ",
           "needs their file chooser or a manual input. Use navigate_to('",
-          step$tab, "') and tell them what to do there."))
+          step$tab, "') and tell them what to do there."), tool = nm)
       }
       if (is.null(step$run)) {
         actx$log(list(tool = nm, class = cls, verdict = "deny",
                       code = "NOT_WIRED", step = step$id))
-        ellmer::tool_reject(paste0(
+        gate_reject(actx, "NOT_WIRED", paste0(
           "'", step$id, "' cannot be started by the assistant in this version. ",
           "Use navigate_to('", step$tab, "') and set_parameters, then ask the ",
-          "user to press Run."))
+          "user to press Run."), tool = nm)
       }
     }
 
     v <- autonomy_check(actx$policy(), cls, cost, actx$world())
     actx$log(list(tool = nm, class = cls, verdict = v$verdict,
                   code = v$code, level = v$level, step = step$id))
-    if (!isTRUE(v$allowed)) ellmer::tool_reject(format(v))
+    # A governor refusal is final for the level in force, so retry=never.
+    if (!isTRUE(v$allowed))
+      gate_reject(actx, v$code %||% "REFUSED", format(v), tool = nm)
 
     if (identical(v$verdict, "confirm") && identical(nm, "propose_plan")) {
       out <- propose_plan_from_args(args, actx)
       if (!isTRUE(out$ok)) {
         actx$log(list(tool = nm, class = cls, verdict = "deny", code = out$code,
                       reason = out$reason, level = v$level))
-        ellmer::tool_reject(paste0("Plan not proposed: ", out$reason,
-                                   if (!is.null(out$fix)) paste0(" ", out$fix) else ""))
+        # A malformed plan is the one case the model genuinely can fix, so it
+        # is the only disposition that invites another call.
+        gate_reject(actx, out$code %||% "PLAN_INVALID",
+          paste0("Plan not proposed: ", out$reason,
+                 if (!is.null(out$fix)) paste0(" ", out$fix) else ""),
+          retry = "fix_and_retry", tool = nm)
       }
       p <- actx$propose_plan(out$plan)
       if (!is.null(actx$run_log))
@@ -615,30 +845,43 @@ register_gs4pb_tools <- function(chat, actx, tools = NULL) {
                   source = "agent", level = v$level)
       actx$log(list(tool = nm, class = cls, verdict = "confirm", code = "PROPOSED",
                     level = v$level, plan_id = p$id))
-      ellmer::tool_reject(paste0(
+      # This is a SUCCESS being delivered as a tool error — the card is on
+      # screen. retry=after_approval and id= say so mechanically, so a model
+      # that would otherwise read "error" as "transient" has something better
+      # than prose to go on.
+      gate_reject(actx, "PLAN_PROPOSED", paste0(
         "Plan ", p$id, " (", length(p$steps), " steps, ~", out$total_minutes,
         " min) has been shown to the user for approval; it runs only if they ",
         "approve, and then the app runs every step itself. Do NOT call ",
         "propose_plan or run_step for these steps. Summarise the plan in a few ",
-        "lines — say which step pauses for review — and wait."))
+        "lines — say which step pauses for review — and wait."),
+        retry = "after_approval", id = p$id, tool = nm)
     }
 
     if (identical(v$verdict, "confirm")) {
       # Only run_step can draw `confirm` here (the matrix confirms compute and
       # external classes; plans were handled above). Guard anyway.
       if (is.null(step))
-        ellmer::tool_reject(paste0(
+        gate_reject(actx, "NO_APPROVAL_FLOW", paste0(
           format(v), " This action needs the user's approval, but no approval ",
-          "flow exists for '", nm, "'."))
+          "flow exists for '", nm, "'."), tool = nm)
 
       # Resolve + validate + preconditions NOW, so the user is never shown a
       # card for something that would be refused the moment they approve it.
-      overrides <- as.list(args$parameters %||% list())
+      pr <- gs4pb_params_from_arg(args$parameters)
+      if (!isTRUE(pr$ok)) {
+        actx$log(list(tool = nm, class = cls, verdict = "deny", code = pr$code,
+                      step = step$id, reason = pr$reason))
+        gate_reject(actx, pr$code, pr$reason, retry = "fix_and_retry", tool = nm)
+      }
+      overrides <- pr$params
       chk <- check_step(step$id, actx$step_ctx, overrides = overrides, registry = reg)
       if (!isTRUE(chk$ok)) {
         actx$log(list(tool = nm, class = cls, verdict = "deny", code = chk$code,
                       step = step$id, reason = chk$reason))
-        ellmer::tool_reject(paste0("Not proposed: ", format(chk)))
+        gate_reject(actx, chk$code %||% "STEP_INVALID",
+                    paste0("Not proposed: ", format(chk)),
+                    retry = "fix_and_retry", tool = nm)
       }
 
       p <- actx$propose(new_proposal(NULL, step, params = chk$params,
@@ -650,12 +893,13 @@ register_gs4pb_tools <- function(chat, actx, tools = NULL) {
       actx$log(list(tool = nm, class = cls, verdict = "confirm", code = "PROPOSED",
                     level = v$level, step = step$id, proposal_id = p$id))
 
-      ellmer::tool_reject(paste0(
+      gate_reject(actx, "PROPOSED", paste0(
         "Proposal ", p$id, " (run ", step$id,
         if (length(overrides)) paste0(" with ", rl_format_params(overrides)) else "",
         ") has been shown to the user for approval; it runs only if they approve. ",
         "Do NOT call run_step again for this step. Briefly tell the user what ",
-        "you proposed and why, then wait for their decision."))
+        "you proposed and why, then wait for their decision."),
+        retry = "after_approval", id = p$id, tool = nm)
     }
     invisible(NULL)
   })
@@ -692,6 +936,20 @@ gs4pb_agent_prompt_section <- function() {
     "- Never restate every parameter; name only the ones you are changing and why.",
     "- Long steps run in the background and their results appear in the pipeline",
     "  state later. Do not poll; say what to expect and when.",
+    "",
+    "Every tool refusal carries a tag you can read mechanically:",
+    "  [GS4PB <kind> code=<CODE> id=<ID> retry=<never|after_approval|fix_and_retry>]",
+    "- retry=never          The answer will not change this turn. Explain it to",
+    "                       the user and stop. Do not call that tool again.",
+    "- retry=after_approval The work SUCCEEDED and is on screen for the user to",
+    "                       approve; the tag's id is the proposal or plan id. Call",
+    "                       no further tools. Summarise what you proposed and wait",
+    "                       for the '[Approval event]' or '[Plan event]' message.",
+    "- retry=fix_and_retry  Your arguments were wrong. Fix exactly what the",
+    "                       message names, then call once more.",
+    "A turn has a tool-call budget. code=TOOL_BUDGET_EXCEEDED or code=REFUSAL_LOOP",
+    "means you have run out: stop calling tools, summarise, and let the user",
+    "decide what to do next.",
     sep = "\n")
 }
 

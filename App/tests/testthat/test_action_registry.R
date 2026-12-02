@@ -488,3 +488,24 @@ test_that("app.R attaches an executor to every step except load_vcf", {
                info = paste("steps with no executor in app.R:",
                             paste(names(wired)[!wired], collapse = ", ")))
 })
+
+test_that("every shinyjs::click in app.R is asis, so module namespacing cannot eat it", {
+  # The agent reaches the UI-gated executors from inside the chat module: an L2
+  # card and an L3 plan are both approved there. shinyjs::click() runs
+  # session$ns() on its id whenever the default reactive domain is a
+  # session_proxy, so without asis = TRUE the click went to
+  # "ai_chat_mod-FilterSites" -- no element, no error, no click, and the step's
+  # ticket then waited out its whole deadline. The ids are main-UI ids.
+  skip_unless_registry()
+  app <- file.path(APP_ROOT, "app.R")
+  skip_if_not(file.exists(app), "app.R not found")
+  src <- readLines(app, warn = FALSE)
+
+  calls <- grep("shinyjs::click(", src, value = TRUE, fixed = TRUE)
+  calls <- calls[!grepl("^[[:space:]]*#", calls)]
+  expect_gt(length(calls), 0)
+  bad <- calls[!grepl("asis[[:space:]]*=[[:space:]]*TRUE", calls)]
+  expect_equal(bad, character(0),
+               info = paste("shinyjs::click without asis = TRUE:",
+                            paste(trimws(bad), collapse = " | ")))
+})

@@ -2,6 +2,11 @@
 
 source("ai_module/system_prompt.R",   local = TRUE)
 source("ai_module/context_builder.R", local = TRUE)
+# Provider/model/credential resolution. Sourced here, like the two above, so
+# this module is usable anywhere it is sourced — initSharedChat() and the
+# Assistant Model panel both call into it, and a test harness or a smaller app
+# that sourced only chat_module.R would otherwise fail at the first one.
+source("ai_module/provider.R",        local = TRUE)
 
 # promises' infix operators are used in send_message. app.R happens to attach
 # promises through its mass library() sweep, but depending on that makes this
@@ -25,15 +30,20 @@ img_content <- function(img) {
 }
 
 # ── MIME type helper ─────────────────────────────────────────────────────────
+# NULL for anything unrecognised, and the callers refuse the attachment.
+#
+# The fallback used to be "image/png", which mislabelled every unknown
+# extension. That is worse than refusing: some providers reject a mislabelled
+# image outright, others silently re-encode it, and with more than one provider
+# in play the behaviour would differ between deployments for no visible reason.
 mime_from_ext <- function(path) {
-  ext <- tolower(tools::file_ext(path))
-  switch(ext,
+  switch(tolower(tools::file_ext(path)),
     png  = "image/png",
     jpg  = ,
     jpeg = "image/jpeg",
     gif  = "image/gif",
     webp = "image/webp",
-    "image/png"   # fallback
+    NULL
   )
 }
 
@@ -60,8 +70,10 @@ autoAttachPlot <- function(ps) {
   p <- shiny::isolate(ps$me_gp_current_plot)
   if (is.null(p) || !nzchar(p) || !file.exists(p)) return(NULL)
   if (identical(shiny::isolate(ps$last_auto_plot), p)) return(NULL)
+  mime <- mime_from_ext(p)
+  if (is.null(mime)) return(NULL)      # unrecognised: do not guess a type
   img <- tryCatch(
-    list(mime     = mime_from_ext(p),
+    list(mime     = mime,
          b64      = base64enc::base64encode(p),
          filename = basename(p),
          path     = p,
@@ -77,36 +89,28 @@ autoAttachPlot <- function(ps) {
 # Both chatModuleServer and floatingChatServer read/write these.
 
 initSharedChat <- function(ps, run_log = NULL) {
-  # ellmer resolves credentials lazily inside chat_async, so a missing key
-  # would otherwise reach base_request → key_get → cli_abort and crash the
-  # observer synchronously (past the %...!% promise handler). Check up front.
-  api_key <- Sys.getenv("ANTHROPIC_API_KEY")
-  if (!nzchar(api_key)) {
-    reason <- paste0(
-      "ANTHROPIC_API_KEY is not set. Add it to .Renviron at the project root ",
-      "(or .env for Docker), then restart R or run readRenviron('.Renviron') ",
-      "and reload the app."
-    )
+  # Which provider, which model, whose key: all of it resolved in
+  # ai_module/provider.R and kept on ps, so the UI can report the configuration
+  # without re-reading the environment and nothing else in the app has to know
+  # a provider's name.
+  #
+  # The up-front check stays, for the reason it always did: ellmer resolves
+  # credentials lazily inside chat_async, so a missing key would otherwise
+  # reach base_request → key_get → cli_abort and crash the observer
+  # synchronously, past the %...!% promise handler. What changed is that it
+  # checks the configured provider's own variable and names that one, rather
+  # than always naming ANTHROPIC_API_KEY — which was wrong, and unhelpfully so,
+  # for every other provider.
+  cfg <- gs4pb_provider_config()
+  ps$chat_provider <- cfg
+
+  if (!isTRUE(cfg$ok)) {
     ps$chat_client             <- NULL
-    ps$chat_unavailable_reason <- reason
-    message("AI Assistant unavailable: ", reason)
+    ps$chat_unavailable_reason <- cfg$reason
+    message("AI Assistant unavailable: ", cfg$reason)
   } else {
     ps$chat_client <- tryCatch(
-      ellmer::chat_anthropic(
-        system_prompt = gs4pb_system_prompt(),
-        # Model is runtime-configurable via GS4PB_CHAT_MODEL (.Renviron / -e in Docker).
-        # Default: claude-opus-4-8. Swap without a code change or rebuild.
-        # NOTE: the multimodal (image) path builds its own request — keep the
-        # model there in sync with this one.
-        model         = gs4pb_chat_model(),
-        # Prompt caching. ellmer defaults to "5m" already, so this is explicit
-        # rather than new: the ~8k-token system prompt and the tool schemas are
-        # a stable prefix, read back at ~10% of input price on every turn after
-        # the first. "1h" is NOT a free upgrade — Anthropic bills cache writes
-        # at 125% for 5m and 200% for 1h, so the longer TTL only pays off when a
-        # session reliably has gaps longer than five minutes.
-        cache         = Sys.getenv("GS4PB_CHAT_CACHE", unset = "5m")
-      ),
+      gs4pb_make_chat(gs4pb_system_prompt(), cfg),
       error = function(e) {
         reason <- paste("AI Assistant init failed:", conditionMessage(e))
         ps$chat_unavailable_reason <- reason
@@ -115,12 +119,22 @@ initSharedChat <- function(ps, run_log = NULL) {
       }
     )
   }
+  # Endpoint probe: once, here, and cached — not on every render. The failure
+  # it exists for is real and specific (a compute node with no egress, where
+  # the pipeline works and the assistant does not), but the user should learn
+  # that from a panel rather than from a spinner that gives up after three
+  # minutes. Three seconds, not five: this is on the session startup path.
+  ps$chat_probe <- tryCatch(
+    gs4pb_endpoint_reachable(timeout_sec = 3, cfg = cfg),
+    error = function(e) NULL)
+
   ps$chat_history  <- reactiveVal(list())
   ps$welcome_sent  <- FALSE          # shared flag — only ONE module sends the welcome
 
   # Request queue for the one ellmer client (see dispatch() in makeChatCore):
   # one request in flight at a time, shared by both widgets.
   q <- new.env(parent = emptyenv()); q$busy <- FALSE; q$pending <- list()
+  q$auto_turns <- 0L                 # trampoline cap; see dispatch()
   ps$chat_queue <- q
 
   # Autonomy governor. L1 by default: a fresh session can be navigated and
@@ -137,6 +151,9 @@ initSharedChat <- function(ps, run_log = NULL) {
   # parent session down into this module just so a tool can switch tabs.
   ps$nav_request     <- reactiveVal(NULL)   # list(tab, at)
   ps$prefill_request <- reactiveVal(NULL)   # list(step_id, params, at)
+  # The assistant page's own link to the Home tab. Same reason as the two
+  # above: this module has no handle on the session that owns the sidebar.
+  ps$goto_setup      <- reactiveVal(NULL)   # timestamp of the last request
 
   # L2 proposals awaiting the user's decision, keyed by id (approvals.R). One
   # shared store: a card posted while the floating widget is open is the same
@@ -228,63 +245,16 @@ plan_emit <- function(ps) {
   }
 }
 
-# ── Model selection ──────────────────────────────────────────────────────────
-# Two tiers, because the work is not uniform. Interpreting a status line or
-# summarising a results table is routine and runs fine on the cheaper model;
-# drafting a multi-step plan or reading cross-validation output is not.
+# Model selection, provider selection and endpoint reachability all moved to
+# ai_module/provider.R: gs4pb_chat_model(), gs4pb_provider_config(),
+# gs4pb_make_chat(), gs4pb_endpoint_reachable().
 #
-# GS4PB_CHAT_MODEL still sets the primary model and remains the single knob for
-# anyone who does not want the split. GS4PB_CHAT_MODEL_ROUTINE opts in to it.
-gs4pb_chat_model <- function()
-  Sys.getenv("GS4PB_CHAT_MODEL", unset = "claude-opus-4-8")
+# gs4pb_routine_model() and GS4PB_CHAT_MODEL_ROUTINE went with them — deleted
+# rather than moved. They described a two-tier cheap/expensive model split that
+# was never built: the function was called from nowhere and there was no second
+# client to route to. A documented knob that does nothing is worse than no
+# knob, so it is gone from the architecture doc too.
 
-gs4pb_routine_model <- function() {
-  m <- Sys.getenv("GS4PB_CHAT_MODEL_ROUTINE", unset = "")
-  if (nzchar(m)) m else gs4pb_chat_model()
-}
-
-# ── API reachability ─────────────────────────────────────────────────────────
-# The pipeline runs fine offline; the assistant does not. Two failure modes are
-# worth separating because they need different messages: no key at all (caught
-# up front in initSharedChat, since ellmer resolves credentials lazily inside
-# chat_async and would otherwise abort past the promise handler), versus a key
-# that is present but the endpoint is unreachable — the HPC compute-node case.
-#
-# This only reports; it does not gate. Phase 5 uses it to refuse to *start* a
-# plan, which is the point at which an unreachable API stops being an
-# inconvenience and starts stranding half-executed work.
-gs4pb_api_reachable <- function(timeout_sec = 5) {
-  if (!nzchar(Sys.getenv("ANTHROPIC_API_KEY")))
-    return(list(ok = FALSE, code = "NO_KEY",
-                reason = "ANTHROPIC_API_KEY is not set."))
-
-  # httr2, not url(). A base::url() connection reports failure for reasons that
-  # have nothing to do with reachability and can take the R process down with
-  # it; httr2 is also what ellmer itself uses, so this tests the same path the
-  # real request will take and adds no dependency.
-  #
-  # ANY HTTP status counts as reachable — including 401. This probe is
-  # deliberately unauthenticated, so a 401 is the *correct* answer and is
-  # positive proof the endpoint answered. Only a connection-level failure
-  # (DNS, refused, timeout) means unreachable.
-  res <- tryCatch({
-    resp <- httr2::req_perform(
-      httr2::req_error(
-        httr2::req_timeout(
-          httr2::request("https://api.anthropic.com/v1/models"), timeout_sec),
-        is_error = function(x) FALSE))
-    list(reached = TRUE, status = httr2::resp_status(resp))
-  }, error = function(e) list(reached = FALSE, msg = conditionMessage(e)))
-
-  if (isTRUE(res$reached))
-    return(list(ok = TRUE, code = "OK", status = res$status, reason = NULL))
-
-  list(ok = FALSE, code = "UNREACHABLE",
-       reason = paste0(
-         "api.anthropic.com could not be reached (", res$msg, "). The pipeline ",
-         "works normally; the AI assistant will not. On HPC this usually means ",
-         "the compute node has no outbound internet."))
-}
 
 
 # ── Shared chat core ─────────────────────────────────────────────────────────
@@ -305,6 +275,17 @@ gs4pb_api_reachable <- function(timeout_sec = 5) {
 # (for ns() and sendCustomMessage) and its local staged-image reactiveVal.
 # `actx` (agent_ctx from agent_tools.R) is needed only for the L2 approval
 # flow; without it the widgets still chat, they just cannot approve anything.
+# How many app-generated turns in a row before automatic follow-ups pause.
+# This is a different scope from the per-request tool budget in agent_tools.R
+# and it has to be: the per-request counter resets on every request, and the
+# trampoline creates a request per event, so it can never bound the trampoline
+# itself.
+gs4pb_max_auto_turns <- function() {
+  x <- suppressWarnings(as.integer(
+    Sys.getenv("GS4PB_CHAT_MAX_AUTO_TURNS", unset = "")))
+  if (is.na(x) || x < 1L) 12L else x
+}
+
 makeChatCore <- function(session, ps, staged_img, actx = NULL) {
 
   # Index of the last turn this widget has rendered. Each widget tracks its own,
@@ -454,8 +435,36 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
     q <- shiny::isolate(ps$chat_queue)
     if (is.null(q)) {                    # a caller that skipped initSharedChat
       q <- new.env(parent = emptyenv()); q$busy <- FALSE; q$pending <- list()
+      q$auto_turns <- 0L
       ps$chat_queue <- q
     }
+
+    # The trampoline is where the loop can actually run away: a plan or
+    # approval outcome is re-injected as a synthetic user turn, each of which
+    # starts a fresh request with a fresh tool budget. Nothing bounded how many
+    # times that could happen — a model that keeps producing events for itself
+    # had only the session's lifetime as a limit.
+    #
+    # A turn the human actually typed always resets the count; only
+    # app-generated ones accumulate.
+    if (identical(kind, "user")) {
+      q$auto_turns <- 0L
+    } else {
+      lim <- gs4pb_max_auto_turns()
+      if ((q$auto_turns %||% 0L) >= lim) {
+        push_turn(list(role = "assistant", content = paste0(
+          "*Paused automatic follow-ups after ", lim, " app-generated turns in ",
+          "a row. Any running plan and its jobs are unaffected, and every event ",
+          "is still recorded in the Run Log. Send me a message when you want me ",
+          "to pick up again.*")))
+        # Running after() matters: it is what clears the "Assistant is
+        # responding" notification, which would otherwise stay up for good.
+        if (is.function(after)) tryCatch(after(), error = function(e) NULL)
+        return(invisible(0L))
+      }
+      q$auto_turns <- (q$auto_turns %||% 0L) + 1L
+    }
+
     q$pending[[length(q$pending) + 1L]] <- list(
       body = body, img = img, after = after, kind = kind, run = run_request)
     if (!isTRUE(q$busy)) start_next(q)
@@ -490,6 +499,11 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
   }
 
   run_request <- function(item, done) {
+    # One request, one tool-call budget. Reset here rather than in dispatch()
+    # because a queued item may wait while another request is in flight, and
+    # the counter has to belong to the request that is actually running.
+    if (!is.null(actx)) gate_turn_reset(actx)
+
     full <- paste0(buildPipelineContext(ps), "\n\n", item$body)
     img  <- item$img
     after <- item$after
@@ -504,7 +518,7 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
     on_error <- function(e) {
       showNotification(paste("AI error:", conditionMessage(e)), type = "error", duration = 8)
       push_turn(list(role    = "assistant",
-                     content = paste0("*Error communicating with Claude:* ",
+                     content = paste0("*Error communicating with the AI provider:* ",
                                       conditionMessage(e))))
       finish()
     }
@@ -540,7 +554,8 @@ makeChatCore <- function(session, ps, staged_img, actx = NULL) {
       timeout <- promises::promise(function(resolve, reject) {
         later::later(function() reject(simpleError(paste0(
           "no response after ", round(secs), " seconds. The request may still ",
-          "be running; try again, or check that api.anthropic.com is reachable."
+          "be running; try again, or open the Assistant Model panel to check ",
+          "which provider and endpoint are in use."
         ))), delay = secs)
       })
 
@@ -855,28 +870,205 @@ gs4pb_agent_css <- function() tags$style(HTML("
 "))
 
 
+# ── Assistant page styling ───────────────────────────────────────────────────
+# Scoped to this page's own classes and to #shiny-tab-ai_chat so nothing here
+# reaches the pipeline tabs, which keep the app's existing look. The panels are
+# black and dark grey; the remaining accents inside them use the dashboard's
+# own palette (#3c8dbc primary, #00a65a success, #f39c12 warning).
+gs4pb_assistant_css <- function() tags$style(HTML("
+  /* Panel headers. shinydashboard colours a box by its status, and the only
+     two statuses on this page that are not already black were success (green,
+     the chat) and warning (orange, the autonomy selector). Both are restated
+     here in black and dark grey.
+
+     Everything is scoped to #shiny-tab-ai_chat because success and warning
+     boxes are used elsewhere in the app, where the dashboard's own colours
+     still apply. The black matches .box.box-primary, which app.R already
+     overrides to black, so the four panels in this column now read as one set. */
+  #shiny-tab-ai_chat .box.box-success { border-top-color: #000 !important; }
+  #shiny-tab-ai_chat .box.box-success > .box-header {
+    background-color: #000 !important;
+    color: #fff !important;
+    border-bottom: 2px solid #4a5055;
+  }
+  #shiny-tab-ai_chat .box.box-warning { border-top-color: #3d4347 !important; }
+  #shiny-tab-ai_chat .box.box-warning > .box-header {
+    background-color: #3d4347 !important;
+    color: #fff !important;
+    border-bottom: 2px solid #5a6166;
+  }
+  /* The collapse/expand control has to stay legible on a dark header. */
+  #shiny-tab-ai_chat .box.box-success > .box-header .btn-box-tool,
+  #shiny-tab-ai_chat .box.box-warning > .box-header .btn-box-tool {
+    color: #cfd4d8 !important;
+  }
+  #shiny-tab-ai_chat .box.box-success > .box-header .btn-box-tool:hover,
+  #shiny-tab-ai_chat .box.box-warning > .box-header .btn-box-tool:hover {
+    color: #fff !important;
+  }
+
+  /* Opening banner */
+  .gs4pb-intro {
+    display: flex; gap: 18px; align-items: stretch;
+    background: linear-gradient(135deg, #f4f8fb 0%, #eef4f8 100%);
+    border: 1px solid #d6e4ee; border-left: 4px solid #3c8dbc;
+    border-radius: 4px; padding: 14px 18px; margin-bottom: 14px;
+  }
+  .gs4pb-intro-main { flex: 1 1 auto; min-width: 0; }
+  .gs4pb-intro-main h3 {
+    margin: 0 0 6px 0; font-size: 18px; font-weight: 600; color: #2c5282;
+  }
+  .gs4pb-intro-main p { margin: 0 0 6px 0; font-size: 13px; color: #44515c; line-height: 1.55; }
+  /* The four steps are the panel's whole point now that the prose above them
+     is gone, so they are sized to be read rather than skimmed past. */
+  .gs4pb-intro-steps {
+    font-size: 15.5px !important; color: #2c5282 !important;
+    line-height: 1.9;
+  }
+  .gs4pb-intro-arrow { color: #8aa7bb; margin: 0 9px; }
+  .gs4pb-intro-side {
+    flex: 0 0 150px; display: flex; flex-direction: column;
+    justify-content: center; align-items: stretch; gap: 8px;
+    border-left: 1px solid #d6e4ee; padding-left: 16px;
+  }
+  .gs4pb-intro-btn { white-space: normal; }
+
+  /* Autonomy ladder */
+  .gs4pb-ladder { margin: 8px 0 4px 0; }
+  .gs4pb-rung {
+    display: flex; gap: 8px; align-items: flex-start;
+    padding: 5px 7px; border-radius: 3px; border-left: 3px solid transparent;
+    opacity: 0.62;
+  }
+  .gs4pb-rung + .gs4pb-rung { margin-top: 2px; }
+  .gs4pb-rung-on {
+    opacity: 1; background: #fdf6e6; border-left-color: #f39c12;
+  }
+  .gs4pb-rung-tag {
+    flex: 0 0 26px; font-weight: 700; font-size: 12px; color: #8a7a5c;
+    padding-top: 1px;
+  }
+  .gs4pb-rung-on .gs4pb-rung-tag { color: #c87f0a; }
+  .gs4pb-rung-body { flex: 1 1 auto; min-width: 0; }
+  .gs4pb-rung-title { font-size: 12.5px; font-weight: 600; color: #3b4651; }
+  .gs4pb-rung-desc { font-size: 11px; color: #6c7a86; line-height: 1.45; }
+  /* Only the level in force needs its full explanation on screen. */
+  .gs4pb-rung:not(.gs4pb-rung-on) .gs4pb-rung-desc { display: none; }
+  .gs4pb-autonomy-hint {
+    margin: 8px 0 0 0; font-size: 11.5px; color: #6c7a86; line-height: 1.5;
+    border-top: 1px solid #eee; padding-top: 7px;
+  }
+
+  /* Before Planning checklist */
+  .gs4pb-setup-row {
+    display: flex; align-items: baseline; gap: 7px;
+    font-size: 12.5px; padding: 3px 0;
+  }
+  .gs4pb-setup-mark { flex: 0 0 14px; }
+  .gs4pb-setup-ok   .gs4pb-setup-mark { color: #00a65a; }
+  .gs4pb-setup-todo .gs4pb-setup-mark { color: #c6ccd2; }
+  .gs4pb-setup-label { flex: 0 0 auto; color: #3b4651; font-weight: 600; }
+  .gs4pb-setup-value {
+    flex: 1 1 auto; min-width: 0; text-align: right;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .gs4pb-setup-ok   .gs4pb-setup-value { color: #2c5282; }
+  .gs4pb-setup-todo .gs4pb-setup-value { color: #a0a8af; font-style: italic; }
+  .gs4pb-setup-ready {
+    margin: 8px 0 6px 0; font-size: 11.5px; color: #2b7a4b; line-height: 1.5;
+  }
+  .gs4pb-setup-hint {
+    margin: 8px 0 6px 0; font-size: 11.5px; color: #6c7a86; line-height: 1.5;
+  }
+  .gs4pb-setup-link { font-size: 12.5px; }
+  .gs4pb-setup-links { display: flex; gap: 14px; flex-wrap: wrap; }
+  .gs4pb-credits { font-size: 12px; color: #6c7a86; margin: 2px 0; }
+  .gs4pb-have-results { margin-bottom: 2px; }
+
+  /* The Troubleshooting grouping in the sidebar at L3/L4.
+     AdminLTE's own .sidebar-menu > li.header clips its text with nowrap +
+     ellipsis, which cut the second line off, hence the overrides. */
+  .gs4pb-ts-header {
+    display: none;
+    padding: 13px 15px 5px 15px !important;
+    border-top: 1px solid #39434d; margin-top: 6px;
+    white-space: normal !important; overflow: visible !important;
+    text-overflow: clip !important;
+  }
+  .gs4pb-ts-header .gs4pb-ts-title {
+    display: block; color: #8c9aa6; font-size: 10.5px; font-weight: 700;
+    letter-spacing: 0.08em; text-transform: uppercase; line-height: 1.3;
+  }
+  .gs4pb-ts-header .gs4pb-ts-sub {
+    display: block; color: #6b7883; font-size: 10px;
+    font-style: italic; line-height: 1.35; margin-top: 1px;
+  }
+  .gs4pb-ts-grouped > a {
+    padding-left: 24px !important;
+    border-left: 2px solid #4b5560;
+  }
+
+  @media (max-width: 991px) {
+    .gs4pb-intro { flex-direction: column; }
+    .gs4pb-intro-side {
+      flex: 0 0 auto; border-left: none; padding-left: 0;
+      border-top: 1px solid #d6e4ee; padding-top: 10px;
+      flex-direction: row; justify-content: space-between; align-items: center;
+    }
+  }
+"))
+
+
 # ── Full-page AI Assistant tab ────────────────────────────────────────────────
 
-chatModuleUI <- function(id) {
+# setup_panels: pre-built tags dropped into the side column under Assistant
+# Autonomy. They arrive already built because they carry main-UI input ids
+# (workflow_select, directory) that the server reads unnamespaced; anything
+# this function created with ns() would be prefixed and stop matching.
+chatModuleUI <- function(id, setup_panels = NULL) {
   ns <- NS(id)
   tagList(
+    gs4pb_assistant_css(),
+    # The landing page of the agentic build. Two things have to be obvious on
+    # arrival: how much the assistant is allowed to do, and that it needs a
+    # workflow and an output directory before it can plan anything. Hence the
+    # banner above the two columns rather than a line of help text inside one.
+    uiOutput(ns("intro_banner")),
     fluidRow(
       column(4,
         box(
           width = 12, title = "Assistant Autonomy",
-          solidHeader = TRUE, status = "warning", collapsible = TRUE,
+          solidHeader = TRUE, status = "warning",
           selectInput(
             ns("autonomy_level"), label = NULL,
             choices  = setNames(GS4PB_AUTONOMY_LEVELS,
                                 unname(GS4PB_AUTONOMY_LABELS[GS4PB_AUTONOMY_LEVELS])),
             selected = "L1", width = "100%"
           ),
+          # The whole ladder, not just the level in force: the point the user
+          # needs is what the next rung would add, and a one-line description of
+          # the current level alone never conveyed that.
+          uiOutput(ns("autonomy_ladder")),
           uiOutput(ns("autonomy_note"))
         ),
+        # Steps 2 and 3, directly under step 1.
+        setup_panels,
+        # "Before Planning" moved into the intro panel above, next to the four
+        # steps it belongs with. "Pipeline Status" is gone: the run log below
+        # says what actually happened, and the stage was being reported in
+        # three places at once.
+        #
+        # Which model is answering, on whose account, at which endpoint.
+        # Collapsed by default: a breeder never needs it, and whoever deployed
+        # the container needs it exactly once, on the first boot. It is also
+        # the only place that says whether the key was found — deliberately
+        # separate from "Before Planning", which lists things the user can act
+        # on.
         box(
-          width = 12, title = "Pipeline Status",
-          solidHeader = TRUE, status = "primary",
-          uiOutput(ns("status_card"))
+          width = 12, title = "Assistant Model",
+          solidHeader = TRUE, status = "info",
+          collapsible = TRUE, collapsed = TRUE,
+          uiOutput(ns("provider_card"))
         ),
         # What the assistant and the user actually did this session — the
         # answer to "what just ran?" without scrolling the transcript.
@@ -890,22 +1082,12 @@ chatModuleUI <- function(id) {
       ),
       column(8,
         box(
-          width = 12, title = "GS4PB AI Assistant (Claude)",
+          # No provider in the title: a box title is static UI, and the
+          # provider is now a runtime setting. It is reported, live, in the
+          # Assistant Model panel instead.
+          width = 12, title = "GS4PB Agentic AI Assistant",
           solidHeader = TRUE, status = "success",
-          # Minimize back to floating widget
-          tags$div(style = "text-align:right; margin-bottom:6px;",
-            tags$button(
-              HTML("&#8600; Minimize to float"),
-              title = "Collapse to floating chat widget",
-              class = "btn btn-xs btn-default",
-              onclick = paste0(
-                "$('[data-value=\"home\"]').click();",
-                "document.getElementById('gs4pb-float-panel').style.display='flex';",
-                "document.getElementById('gs4pb-float-btn').style.display='none';"
-              )
-            )
-          ),
-          shinychat::chat_ui(ns("chat"), height = "520px"),
+          shinychat::chat_ui(ns("chat"), height = "560px"),
           # L2 proposals awaiting a decision (empty when there are none)
           gs4pb_agent_css(),
           uiOutput(ns("approvals")),
@@ -921,32 +1103,10 @@ chatModuleUI <- function(id) {
             ),
             uiOutput(ns("chat_img_preview"))
           ),
-          hr(),
-          tags$strong("SE: Single-Trait shortcuts:"),
-          fluidRow(
-            column(12,
-              actionButton(ns("ask_vcf"),     "VCF stats",              class = "btn-xs btn-info", style = "margin:2px"),
-              actionButton(ns("ask_filt"),    "Filtering summary",      class = "btn-xs btn-info", style = "margin:2px"),
-              actionButton(ns("ask_cv_se"),   "Interpret SE:ST CV",     class = "btn-xs btn-info", style = "margin:2px"),
-              actionButton(ns("ask_gebv_se"), "Rank SE:ST GEBVs",       class = "btn-xs btn-info", style = "margin:2px")
-            )
-          ),
-          tags$strong("SE: Multi-Trait shortcuts:"),
-          fluidRow(
-            column(12,
-              actionButton(ns("ask_cv_mt"),      "Interpret SE:MT CV",  class = "btn-xs btn-danger", style = "margin:2px"),
-              actionButton(ns("ask_gebv_mt_se"), "Rank SE:MT GEBVs",    class = "btn-xs btn-danger", style = "margin:2px")
-            )
-          ),
-          tags$strong("Multi-Env shortcuts:"),
-          fluidRow(
-            column(12,
-              actionButton(ns("ask_me_merge"), "ME merge stats",     class = "btn-xs btn-warning", style = "margin:2px"),
-              actionButton(ns("ask_cv_me"),    "Interpret ME CV",    class = "btn-xs btn-warning", style = "margin:2px"),
-              actionButton(ns("ask_gebv_me"),  "Rank ME GEBVs",      class = "btn-xs btn-warning", style = "margin:2px"),
-              actionButton(ns("ask_next"),     "What next?",         class = "btn-xs btn-success", style = "margin:2px")
-            )
-          ),
+          # The per-result shortcut buttons are gone. They were a menu of
+          # questions to pick from, which is the wrong shape for a build whose
+          # premise is that the user says what they want in their own words and
+          # the assistant plans it.
           hr(),
           tags$div(style = "display:flex; gap:6px; align-items:center;",
             actionButton(ns("export_md"),   icon("file-alt"),
@@ -956,18 +1116,9 @@ chatModuleUI <- function(id) {
                          label = "Export as HTML",
                          class = "btn-sm btn-default")
           ),
-          tags$div(
-            style = "margin-top:12px; padding:8px 12px; background-color:#f8f9fa; border-left:3px solid #adb5bd; border-radius:3px;",
-            tags$p(
-              style = "margin:0; font-size:11px; color:#6c757d; line-height:1.6;",
-              icon("shield-alt", style = "margin-right:4px;"),
-              tags$strong("Data Privacy: "),
-              "Your uploaded files (VCF, phenotype, coordinates) ",
-              tags$strong("never leave this app."),
-              " Only pipeline summary statistics (e.g., sample counts, marker counts, CV accuracy) and your chat messages are sent to the Claude API.",
-              " Per Anthropic\u2019s API policy, this data is not used to train Claude."
-            )
-          )
+          # Rendered, not static. The one claim here that must never be stale
+          # is where the data goes, and that is now a runtime setting.
+          uiOutput(ns("privacy_note"))
         )
       )
     )
@@ -984,6 +1135,14 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
       req(input$chat_img_upload)
       f    <- input$chat_img_upload
       mime <- mime_from_ext(f$datapath)
+      # Refuse rather than guess a type — see mime_from_ext().
+      if (is.null(mime)) {
+        showNotification(
+          paste0("Could not attach ", f$name,
+                 ": only PNG, JPEG, GIF and WebP images are supported."),
+          type = "warning", duration = 8)
+        return(invisible(NULL))
+      }
       b64  <- base64enc::base64encode(f$datapath)
       staged_img(list(mime = mime, b64 = b64, filename = f$name))
     })
@@ -1066,63 +1225,253 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
                          type = "error", duration = 8))
     })
 
+    # Which model is answering, on whose account, at which endpoint. Rows come
+    # from gs4pb_provider_status() in provider.R, which returns plain data and
+    # has no access to a key value — see the note there.
+    output$provider_card <- renderUI({
+      cfg <- ps$chat_provider %||% gs4pb_provider_config()
+      rows <- gs4pb_provider_status(cfg, ps$chat_probe, ps$agent_prompt_ok)
+
+      tagList(
+        lapply(rows, function(r) tags$div(
+          class = paste("gs4pb-setup-row",
+                        if (isTRUE(r$ok)) "gs4pb-setup-ok" else "gs4pb-setup-todo"),
+          tags$span(class = "gs4pb-setup-mark",
+                    if (isTRUE(r$ok)) icon("check-circle") else icon("circle", class = "far")),
+          tags$span(class = "gs4pb-setup-label", r$label),
+          tags$span(class = "gs4pb-setup-value", r$value)
+        )),
+        if (!isTRUE(cfg$ok))
+          tags$p(class = "gs4pb-setup-hint", cfg$reason),
+        # Settings that were set but will have no effect. Silence here is how
+        # a deployer loses an afternoon.
+        lapply(cfg$warnings, function(w)
+          tags$p(class = "gs4pb-setup-hint",
+                 tags$small(class = "text-warning", icon("exclamation-triangle"), " ", w)))
+      )
+    })
+
+    # What leaves this app, and where it goes. Rendered rather than static
+    # because the destination is now a deployment setting: the old text named
+    # Anthropic's training policy, which is a claim we cannot make on behalf of
+    # whichever provider someone else configures.
+    output$privacy_note <- renderUI({
+      cfg <- ps$chat_provider %||% gs4pb_provider_config()
+      dest <- if (!is.na(cfg$endpoint))
+        paste0(cfg$label, " (", cfg$endpoint, ")") else cfg$label
+
+      # Shown open the first time the assistant page is opened in a session,
+      # then folded away so it is there to check rather than in the way.
+      #
+      # The dependency on active_tab() is what makes that work: it re-renders
+      # on every arrival at the page, so the second visit reads the flag as
+      # already set and comes back collapsed. Without it the output would
+      # simply never re-run and would stay open for the whole session.
+      tab  <- active_tab()
+      seen <- isTRUE(shiny::isolate(ps$privacy_seen))
+      if (identical(tab, "ai_chat") && !seen)
+        shiny::isolate(ps$privacy_seen <- TRUE)
+
+      box(
+        width = 12, collapsible = TRUE, collapsed = seen,
+        status = "warning",
+        title = tagList(icon("shield-alt"), " Data Privacy"),
+        tags$p(
+          style = "margin:0; font-size:11px; color:#6c757d; line-height:1.6;",
+          "Your uploaded files (VCF, phenotype, coordinates) ",
+          tags$strong("never leave this app."),
+          " Each turn sends the configured AI provider: pipeline summary",
+          " statistics (e.g. sample counts, marker counts, CV accuracy), your",
+          " chat messages, the assistant's own instructions and tool",
+          " definitions, and — if you ask about a plot, or have one open on",
+          " the ME GP tab — that plot as an image. Nothing else.",
+          tags$br(),
+          "Currently configured: ", tags$strong(dest), ". ",
+          if (isTRUE(cfg$local_endpoint))
+            tags$span(style = "color:#2d7a4f;",
+                      "That endpoint is on your own network, so nothing is sent",
+                      " to a third party.")
+          else
+            tags$span("How that provider stores, retains or trains on what it",
+                      " receives is governed by its own terms; this app makes no",
+                      " claim about it. If your data must not leave your network,",
+                      " configure a local provider (ollama, vllm, or",
+                      " openai_compatible pointed at your own endpoint).")
+        )
+      )
+    })
+
     output$autonomy_note <- renderUI({
       lvl <- ps$autonomy_level %||% "L1"
-      reach <- gs4pb_api_reachable()
+      # Was gs4pb_api_reachable() — a blocking HTTP GET of up to five seconds,
+      # on the Shiny main thread, inside renderUI. It re-ran on every autonomy
+      # change, so on a compute node with no outbound internet (the very case
+      # it was written for) it stalled the UI for five seconds each time.
+      # The endpoint probe now runs once at startup and is reported in the
+      # Assistant Model panel; what belongs here is the instant, local check.
+      reason <- ps$chat_unavailable_reason
       tagList(
-        tags$p(tags$small(GS4PB_AUTONOMY_DESCRIPTIONS[[lvl]])),
-        if (!isTRUE(reach$ok))
+        if (lvl %in% c("L3", "L4"))
+          tags$p(class = "gs4pb-autonomy-hint",
+                 icon("tasks"),
+                 " At this level the pipeline tabs move under",
+                 tags$strong(" TROUBLESHOOTING"),
+                 " in the sidebar. You do not need them — they are there to",
+                 " see what was done.")
+        else
+          tags$p(class = "gs4pb-autonomy-hint",
+                 icon("hand-pointer"),
+                 " At this level you drive the pipeline tabs yourself. Raise the",
+                 " level to L3 to have a plan drafted and run for you."),
+        if (!is.null(reason) && nzchar(reason) && is.null(ps$chat_client))
           tags$p(tags$small(class = "text-danger",
-                            tags$strong("Assistant unavailable: "), reach$reason))
+                            tags$strong("Assistant unavailable: "), reason))
       )
     })
 
-    # Status card
-    output$status_card <- renderUI({
-      stage <- ps$current_stage
-      stage_labels <- list(
-        not_started  = list(label = "Not started",               color = "text-muted"),
-        vcf_loaded   = list(label = "VCF loaded",                color = "text-info"),
-        filtered     = list(label = "Filter 1 applied",          color = "text-info"),
-        filtered_2   = list(label = "Filter 2 applied",          color = "text-info"),
-        imputed      = list(label = "Imputed",                   color = "text-primary"),
-        se_merged    = list(label = "SE: Merged (Geno+Pheno)",   color = "text-primary"),
-        me_merged    = list(label = "ME: Merged (Geno+Pheno)",   color = "text-primary"),
-        cv_done      = list(label = "SE:ST CV complete",         color = "text-success"),
-        me_cv_done   = list(label = "ME CV complete",            color = "text-success"),
-        mt_cv_done   = list(label = "SE:MT CV complete",         color = "text-success"),
-        gebv_done       = list(label = "SE:ST GEBVs predicted",  color = "text-success"),
-        se_mt_gebv_done = list(label = "SE:MT GEBVs predicted",  color = "text-success"),
-        me_gebv_done    = list(label = "ME GEBVs predicted",     color = "text-success")
+    # ── The autonomy ladder ───────────────────────────────────────────────────
+    # All five rungs at once, with the one in force marked. A single sentence
+    # about the current level never answered the question the user actually has,
+    # which is what changes if they move up or down.
+    output$autonomy_ladder <- renderUI({
+      cur <- ps$autonomy_level %||% "L1"
+      tags$div(
+        class = "gs4pb-ladder",
+        lapply(GS4PB_AUTONOMY_LEVELS, function(lvl) {
+          active <- identical(lvl, cur)
+          tags$div(
+            class = paste("gs4pb-rung", if (active) "gs4pb-rung-on" else ""),
+            tags$div(class = "gs4pb-rung-tag", lvl),
+            tags$div(
+              class = "gs4pb-rung-body",
+              tags$div(class = "gs4pb-rung-title",
+                       sub("^L[0-9] - ", "", GS4PB_AUTONOMY_LABELS[[lvl]])),
+              tags$div(class = "gs4pb-rung-desc",
+                       GS4PB_AUTONOMY_DESCRIPTIONS[[lvl]])
+            )
+          )
+        })
       )
-      info <- stage_labels[[stage]]
-      if (is.null(info)) info <- list(label = stage, color = "text-muted")
+    })
 
-      wf_label <- if (identical(ps$workflow_selected, "SE")) "Single-Environment (SE)" else
-                  if (identical(ps$workflow_selected, "ME")) "Multi-Environment (ME)" else
-                  "Not selected"
+    # ── What the assistant needs before it can plan ───────────────────────────
+    # All three live on other tabs, so this is both the readout and the way to
+    # get there. Without it the assistant's "choose a workflow first" was a dead
+    # end: nothing on this page said where.
+    output$setup_card <- renderUI({
+      wf      <- ps$workflow_selected
+      out_dir <- ps$output_dir
+      wf_ok   <- !is.null(wf) && nzchar(wf)
+      dir_ok  <- !is.null(out_dir) && nzchar(out_dir)
+      # The genotype upload is the third prerequisite and the only one the
+      # assistant can never do itself, so it belongs on the same checklist.
+      vcf_ok  <- !is.null(ps$vcf_stats)
+
+      row <- function(ok, label, value) tags$div(
+        class = paste("gs4pb-setup-row", if (ok) "gs4pb-setup-ok" else "gs4pb-setup-todo"),
+        tags$span(class = "gs4pb-setup-mark",
+                  if (ok) icon("check-circle") else icon("circle", class = "far")),
+        tags$span(class = "gs4pb-setup-label", label),
+        tags$span(class = "gs4pb-setup-value", value)
+      )
+
       tagList(
-        tags$p(tags$strong("Stage: "), tags$span(info$label, class = info$color)),
-        tags$p(tags$strong("Workflow: "), tags$span(wf_label,
-          class = if (is.null(ps$workflow_selected)) "text-muted" else "text-primary")),
-        if (!is.null(ps$traits_selected))
-          tags$p(tags$strong("Traits: "), paste(ps$traits_selected, collapse = ", ")),
-        if (!is.null(ps$gp_model))
-          tags$p(tags$strong("Model: "), ps$gp_model),
-        if (!is.null(ps$se_cv_results))
-          tags$p(tags$span("SE:ST CV", class="label label-info"), " ready — click shortcut to interpret"),
-        if (!is.null(ps$se_gebv_results))
-          tags$p(tags$span("SE:ST GEBVs", class="label label-info"), " ready — click shortcut to rank"),
-        if (!is.null(ps$mt_cv_results))
-          tags$p(tags$span("SE:MT CV", class="label label-danger"), " ready — click shortcut to interpret"),
-        if (!is.null(ps$se_mt_gebv_results))
-          tags$p(tags$span("SE:MT GEBVs", class="label label-danger"), " ready — click shortcut to rank"),
-        if (!is.null(ps$me_cv_results))
-          tags$p(tags$span("ME CV", class="label label-warning"), " ready — click shortcut to interpret"),
-        if (!is.null(ps$output_dir))
-          tags$p(tags$strong("Output dir: "), tags$small(ps$output_dir))
+        row(wf_ok, "Workflow",
+            if (wf_ok) switch(wf, SE = "Single-Environment", ME = "Multi-Environment", wf)
+            else "not chosen"),
+        row(dir_ok, "Output directory",
+            if (dir_ok) basename(out_dir) else "not set"),
+        row(vcf_ok, "Genotypes", if (vcf_ok) "loaded" else "not uploaded"),
+        if (wf_ok && dir_ok && vcf_ok)
+          tags$p(class = "gs4pb-setup-ready",
+                 "Ready. Tell the assistant what you want to analyse and ask it",
+                 " to plan the run.")
+        else
+          tags$p(class = "gs4pb-setup-hint",
+                 "The assistant needs all three before it can plan a run."),
+        tags$div(
+          class = "gs4pb-setup-links",
+          # The "Home" link is gone: workflow and output directory are set on
+          # this page now, so it would have led away from the two boxes just
+          # above this checklist.
+          actionLink(session$ns("open_upload"),
+                     label = tagList(icon("upload"), " Upload Data"),
+                     class = "gs4pb-setup-link")
+        )
       )
     })
+
+    observeEvent(input$open_setup, { ps$goto_setup(Sys.time()) })
+    # Reuses the existing nav queue rather than a second one: app.R already
+    # applies a tab name from here with its own session handle.
+    observeEvent(input$open_upload,
+                 { ps$nav_request(list(tab = "loadGeno", at = Sys.time())) })
+
+    # ── The opening banner ────────────────────────────────────────────────────
+    # Shown until the user has set up and started talking, then it stops taking
+    # space. This is the only place that explains what the assistant is for, so
+    # it says it in two lines rather than a paragraph nobody reads.
+    output$intro_banner <- renderUI({
+      # Deliberately a reactive read, not isolate(): the banner has to retire
+      # itself once the conversation is under way.
+      turns <- tryCatch(length(ps$chat_history()), error = function(e) 0L)
+      # No read of ps$autonomy_level any more: the level badge moved out of
+      # this banner, so the banner no longer re-renders on every level change.
+      #
+      # It now also carries the Before Planning checklist, so retiring purely
+      # on turn count would take the checklist with it — and the welcome
+      # exchange alone is two turns, so a user still mid-setup could lose it
+      # after one question. Retire only once the three prerequisites are met.
+      ready <- !is.null(ps$workflow_selected) && nzchar(ps$workflow_selected) &&
+               !is.null(ps$output_dir) && nzchar(ps$output_dir) &&
+               !is.null(ps$vcf_stats)
+      if (turns > 4L && ready) return(NULL)
+      # Collapsible, because it is the longest thing on the page and a user who
+      # already knows the four steps should be able to fold it away rather than
+      # scroll past it. The heading moves to the box title so it is not said
+      # twice. It still retires itself after four turns.
+      box(
+        width = 12, collapsible = TRUE, collapsed = FALSE,
+        solidHeader = TRUE, status = "primary",
+        title = tagList(icon("robot"), " Plan your analysis with the assistant"),
+      tags$div(
+        class = "gs4pb-intro",
+        tags$div(
+          class = "gs4pb-intro-main",
+          # The four steps lead, with no prose above them. What was here said
+          # again what the box title, the autonomy ladder and the assistant's
+          # own first message all say already.
+          # Autonomy first, then setup, then upload, then the ask. Step 2 no
+          # longer says "Home": the workflow and output-directory panels moved
+          # onto this page, so sending the user to Home would send them away
+          # from the controls they need.
+          tags$p(class = "gs4pb-intro-steps",
+                 tags$strong("1."), " Set the autonomy level",
+                 tags$span(class = "gs4pb-intro-arrow", "→"),
+                 tags$strong("2."), " Workflow and output directory",
+                 tags$span(class = "gs4pb-intro-arrow", "→"),
+                 tags$strong("3."), " Upload Data: your VCF and phenotypes",
+                 tags$span(class = "gs4pb-intro-arrow", "→"),
+                 tags$strong("4."), " Describe the analysis and approve the plan"),
+          # The checklist for steps 1 and 2, directly under them. A uiOutput
+          # nested inside a renderUI binds normally once inserted.
+          uiOutput(session$ns("setup_card"))
+        ),
+        tags$div(
+          class = "gs4pb-intro-side",
+          # The level badge lived here and is gone: the Assistant Autonomy box
+          # in the left column already shows the level, and the whole ladder
+          # with it, so this was a second answer to a question nobody had asked
+          # twice.
+          actionLink(session$ns("open_setup_banner"),
+                     label = tagList(icon("home"), " Home"),
+                     class = "btn btn-sm btn-primary gs4pb-intro-btn")
+        )
+      )
+      )
+    })
+
+    observeEvent(input$open_setup_banner, { ps$goto_setup(Sys.time()) })
 
     # ── Navigate to AI tab: replay history then trigger welcome if first time ─
     tab_welcome_done <- FALSE
@@ -1142,51 +1491,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
       do_tab_open()
     }, ignoreNULL = TRUE, ignoreInit = TRUE)
 
-    # ── Shortcut buttons ──────────────────────────────────────────────────────
-    # Route through update_chat_user_input so the browser creates the user
-    # bubble + spinner placeholder before send_message fills it.
-    observeEvent(input$ask_vcf,
-      shinychat::update_chat_user_input("chat",
-        value  = "Please explain my genotype QC results from the VCF file in plain language.",
-        submit = TRUE))
-    observeEvent(input$ask_filt,
-      shinychat::update_chat_user_input("chat",
-        value  = "Summarise the effect of my genotype filtering steps. Did I lose a lot of markers or individuals?",
-        submit = TRUE))
-    observeEvent(input$ask_cv_se,
-      shinychat::update_chat_user_input("chat",
-        value  = "Interpret my single-environment single-trait (SE:ST) cross-validation predictive ability results. Which model performed best? Is it good enough for selection?",
-        submit = TRUE))
-    observeEvent(input$ask_gebv_se,
-      shinychat::update_chat_user_input("chat",
-        value  = "List and interpret my top-ranked single-environment single-trait (SE:ST) GEBV predictions. Flag any lines with low reliability scores.",
-        submit = TRUE))
-    observeEvent(input$ask_gebv_mt_se,
-      shinychat::update_chat_user_input("chat",
-        value  = "List and interpret my top-ranked single-environment multi-trait (SE:MT) GEBV predictions. Compare performance across traits and flag any lines with low reliability scores. Does the multi-trait model change the ranking compared to single-trait predictions?",
-        submit = TRUE))
-    observeEvent(input$ask_me_merge,
-      shinychat::update_chat_user_input("chat",
-        value  = "Describe the multi-environment merged dataset. How many genotypes and environments are in the merged table?",
-        submit = TRUE))
-    observeEvent(input$ask_cv_me,
-      shinychat::update_chat_user_input("chat",
-        value  = "Interpret my multi-environment cross-validation results. Explain the CV scheme used and what the predictive ability means for each environment.",
-        submit = TRUE))
-    observeEvent(input$ask_gebv_me,
-      shinychat::update_chat_user_input("chat",
-        value  = "List and interpret my top-ranked multi-environment GEBV predictions. Which genotypes perform consistently well across environments?",
-        submit = TRUE))
-    observeEvent(input$ask_next,
-      shinychat::update_chat_user_input("chat",
-        value  = "Based on the current pipeline stage, what should I do next?",
-        submit = TRUE))
-    observeEvent(input$ask_cv_mt,
-      shinychat::update_chat_user_input("chat",
-        value  = "Interpret my single-environment multi-trait (SE:MT) cross-validation predictive ability results. Explain the CV scheme used (CV1 or CV2), what the correlations mean for each trait, and whether borrowing information across traits improves predictive ability compared to single-trait models.",
-        submit = TRUE))
-
-    # Handle user messages (direct typing AND shortcut button routing)
+    # Handle user messages
     observeEvent(input$chat_user_input, {
       req(nchar(trimws(input$chat_user_input)) > 0)
       send_message(input$chat_user_input)
@@ -1360,15 +1665,7 @@ floatingChatUI <- function(id) {
       # L2 proposals awaiting a decision (empty when there are none)
       gs4pb_agent_css(),
       uiOutput(ns("approvals"), class = "gs4pb-float-approvals"),
-      # Shortcut bar
-      tags$div(
-        class = "gs4pb-float-shortcuts",
-        actionButton(ns("ask_next"),       icon("arrow-right"), class = "btn-xs btn-default", style = "margin:2px", title = "What next?"),
-        actionButton(ns("ask_cv_se"),      "SE:ST CV",          class = "btn-xs btn-info",    style = "margin:2px"),
-        actionButton(ns("ask_cv_me"),      "ME CV",             class = "btn-xs btn-warning", style = "margin:2px"),
-        actionButton(ns("ask_gebv_se"),    "SE:ST GEBVs",       class = "btn-xs btn-info",    style = "margin:2px"),
-        actionButton(ns("ask_gebv_me"),    "ME GEBVs",          class = "btn-xs btn-warning", style = "margin:2px")
-      ),
+      # No shortcut bar: the full page dropped its canned questions too.
       # ── Image upload strip (floating) ───────────────────────────────────
       tags$div(
         style = "padding:4px 8px; border-top:1px solid #eee; background:#fafafa; display:flex; align-items:flex-start; gap:6px;",
@@ -1395,6 +1692,14 @@ floatingChatServer <- function(id, ps, actx = NULL) {
       req(input$float_img_upload)
       f    <- input$float_img_upload
       mime <- mime_from_ext(f$datapath)
+      # Refuse rather than guess a type — see mime_from_ext().
+      if (is.null(mime)) {
+        showNotification(
+          paste0("Could not attach ", f$name,
+                 ": only PNG, JPEG, GIF and WebP images are supported."),
+          type = "warning", duration = 8)
+        return(invisible(NULL))
+      }
       b64  <- base64enc::base64encode(f$datapath)
       staged_img(list(mime = mime, b64 = b64, filename = f$name))
     })
@@ -1436,22 +1741,6 @@ floatingChatServer <- function(id, ps, actx = NULL) {
       }
     }, ignoreInit = TRUE)
 
-    # Shortcut buttons — route through update_chat_user_input for placeholder
-    observeEvent(input$ask_next,
-      shinychat::update_chat_user_input("chat",
-        value = "Based on the current pipeline stage, what should I do next?", submit = TRUE))
-    observeEvent(input$ask_cv_se,
-      shinychat::update_chat_user_input("chat",
-        value = "Interpret my single-environment single-trait (SE:ST) cross-validation predictive ability results. Which model performed best? Is it good enough for selection?", submit = TRUE))
-    observeEvent(input$ask_cv_me,
-      shinychat::update_chat_user_input("chat",
-        value = "Interpret my multi-environment cross-validation results. Explain the CV scheme used and what the predictive ability means for each environment.", submit = TRUE))
-    observeEvent(input$ask_gebv_se,
-      shinychat::update_chat_user_input("chat",
-        value = "List and interpret my top-ranked single-environment single-trait (SE:ST) GEBV predictions. Flag any lines with low reliability scores.", submit = TRUE))
-    observeEvent(input$ask_gebv_me,
-      shinychat::update_chat_user_input("chat",
-        value = "List and interpret my top-ranked multi-environment GEBV predictions. Which genotypes perform consistently well across environments?", submit = TRUE))
 
     observeEvent(input$chat_user_input, {
       req(nchar(trimws(input$chat_user_input)) > 0)

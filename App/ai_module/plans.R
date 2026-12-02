@@ -21,7 +21,13 @@ GS4PB_PLAN_STATUS <- c(
   "abandoned"   # the session ended while it was live; jobs may still finish
 )
 GS4PB_PLAN_STEP_STATUS <- c("pending", "running", "done", "failed", "skipped")
-GS4PB_PLAN_MAX_STEPS   <- 6L
+# The whole pipeline, not an arbitrary slice of it. 17 of the 18 registry steps
+# are agent-runnable (load_vcf is the user's own upload), so a plan can now
+# cover every step the assistant is allowed to start. Six was a conservative
+# opening limit that stopped a legitimate end-to-end plan from being proposed
+# at all; the real brakes are the compute budget, the session deadline and the
+# DUPLICATE_HEAVY check, all of which still apply per step.
+GS4PB_PLAN_MAX_STEPS   <- 17L
 
 # ── Construction ─────────────────────────────────────────────────────────────
 # `steps` is what the model supplies: a list of list(step_id, overrides,

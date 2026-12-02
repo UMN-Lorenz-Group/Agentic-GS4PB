@@ -19,10 +19,17 @@ App/.RData
 .claude/
 App/.claude/
 # Secrets — MUST NOT be baked into the image.
-# COPY App/ /srv/shiny-server/ would otherwise embed a live ANTHROPIC_API_KEY
-# readable by anyone who pulls the image. Pass the key at runtime instead:
-#   docker run -e ANTHROPIC_API_KEY=... -e GS4PB_CHAT_MODEL=claude-opus-4-8 ...
+# COPY App/ /srv/shiny-server/ would otherwise embed a live API key readable by
+# anyone who pulls the image. Pass credentials at runtime instead:
+#   docker run --env-file .env ...
+# The provider is configurable; .env.example lists every variable and
+# README.md has a worked example per provider.
 **/.Renviron
 **/.env
+# .env.txt and friends: `**/.env` does not match them, and a text editor on
+# Windows produces exactly that name. One turned up at the repo root holding a
+# live gateway key, so without this line `COPY . .` would bake it into the image.
+**/.env.*
+!.env.example
 **/.Env
 !App/renv/.Renviron
