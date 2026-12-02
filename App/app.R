@@ -53,7 +53,10 @@ ps_json_path <- tempfile(fileext = ".json")
 custom_css <- tags$style(HTML("
 
    /* ── Home page ── */
-   .gs4pb-home-lede { font-size: 14.5px; line-height: 1.6; color: #35414b; }
+   .gs4pb-home-lede {
+     font-size: 14.5px; line-height: 1.6; color: #35414b;
+     text-align: center;
+   }
    .gs4pb-home-h {
      margin: 18px 0 8px 0; font-size: 15px; font-weight: 600; color: #2c5282;
      border-bottom: 1px solid #e3eaf0; padding-bottom: 5px;
@@ -65,6 +68,45 @@ custom_css <- tags$style(HTML("
    .gs4pb-back-strip { margin: 0 0 12px 0; }
    .gs4pb-setup-back { margin: 2px 0 14px 0; }
 
+   /* ── AI Instructions (Home side panel) ── */
+   /* A narrow column, so the variable names sit on their own line above the
+      description rather than beside it; a two-column table would wrap every
+      cell to one word. */
+   .gs4pb-ai-instr-lede { font-size: 13px; line-height: 1.55; color: #35414b; }
+   .gs4pb-ai-instr { margin: 10px 0 0 0; }
+   .gs4pb-ai-instr dt { margin-top: 9px; font-weight: 600; }
+   .gs4pb-ai-instr dt:first-child { margin-top: 0; }
+   .gs4pb-ai-instr dd {
+     margin: 2px 0 0 0; font-size: 12.5px; line-height: 1.5; color: #4a5a68;
+   }
+   /* nowrap, not break-all: a variable name split across two lines reads as
+      two different names (google_gem / ini). They are short enough to fit the
+      column, and the line breaks at the spaces around them instead.
+      No padded pill inline either: the side padding reads as a space before
+      the following comma, as in 'openai , google_gemini'. */
+   .gs4pb-ai-instr code, .gs4pb-ai-instr-note code, .gs4pb-ai-instr-lede code {
+     font-size: 11.5px; padding: 0; background: none; color: #1f4e6b;
+     white-space: nowrap; font-weight: 600;
+   }
+   .gs4pb-ai-instr dt code {
+     padding: 1px 5px; background: #eef4f8; border-radius: 3px;
+   }
+   /* Copyable blocks. white-space: pre with overflow-x so the run command keeps
+      its shape in a narrow column rather than reflowing into prose. */
+   .gs4pb-ai-instr-cap {
+     margin: 13px 0 0 0; font-size: 10.5px; font-weight: 700; color: #7b8894;
+     text-transform: uppercase; letter-spacing: .06em;
+   }
+   .gs4pb-ai-instr-pre {
+     margin: 5px 0 0 0; padding: 8px 9px; background: #f6f9fb;
+     border: 1px solid #dfe8ef; border-radius: 4px; color: #1f4e6b;
+     font-size: 10.5px; line-height: 1.6; white-space: pre; overflow-x: auto;
+   }
+   .gs4pb-ai-instr-note {
+     margin-top: 12px; padding-top: 9px; border-top: 1px solid #e3eaf0;
+     font-size: 12.5px; line-height: 1.5; color: #4a5a68;
+   }
+
    /* ── Workflow split diagram ── */
    .gs4pb-diagram { margin: 14px 0 2px 0; }
    .gs4pb-diagram svg { width: 100%; height: auto; display: block; }
@@ -73,6 +115,10 @@ custom_css <- tags$style(HTML("
    .gs4pb-dg-se     { fill: #f4f8fb; stroke: #cfe0ec; }
    .gs4pb-dg-me     { fill: #f0f9f4; stroke: #c6e5d4; }
    .gs4pb-dg-final  { fill: #fdf6e6; stroke: #f0c070; }
+   /* Optional side analyses. Pink-orange rather than the shared blue, because
+      the pipeline runs straight past this node if you skip it. */
+   .gs4pb-dg-optional { fill: #fdeadd; stroke: #f0ab7e; }
+   .gs4pb-dg-opttxt   { fill: #8a4718; }
    .gs4pb-dg-steptxt {
      font-family: inherit; font-size: 13px; fill: #35414b; text-anchor: middle;
    }
@@ -253,6 +299,41 @@ custom_css <- tags$style(HTML("
 # A way back to the assistant from any page that exists because the user has to
 # do something themselves. Each gets its own input id so the three buttons do
 # not collide; they all mean the same thing to the server.
+# The two setup controls, side by side. They live on the assistant page rather
+# than Home, because that is where the user is when they need them.
+#
+# Built here in app.R and NOT inside chatModuleUI(), deliberately: these are
+# main-UI inputs. `workflow_select` and `directory` are read all over the
+# server by their bare ids, and anything emitted from inside the module would
+# be namespaced to `ai_chat_mod-...` and silently stop matching — the same trap
+# as shinyjs::click() without asis = TRUE.
+# Numbered 2 and 3 because Assistant Autonomy, directly above them in the same
+# side panel, is step 1.
+gs4pb_setup_panels <- function() tagList(
+  box(width = 12, title = "2. Select Workflow", solidHeader = TRUE, status = "primary",
+      selectizeInput(
+        inputId  = "workflow_select",
+        label    = NULL,
+        choices  = c("NULL" = "", "Single Environment (SE)" = "SE",
+                     "Multi Environment (ME)"  = "ME"),
+        selected = NULL,
+        options  = list(placeholder = "-- Select a workflow --"),
+        width    = "100%"
+      ),
+      tags$p(class = "gs4pb-setup-hint",
+             "Single Environment pools trials; Multi Environment models",
+             "genotype-by-environment effects per site-year.")
+  ),
+  box(width = 12, title = "3. Set Output Directory", solidHeader = TRUE, status = "primary",
+      shinyDirButton("directory", "Select Output Directory", "Please select a folder"),
+      tags$br(), tags$br(),
+      verbatimTextOutput("dir_path"),
+      tags$p(class = "gs4pb-setup-hint",
+             "Logs, result tables and plots are written here, and it is",
+             "where the assistant exports the transcript and run log.")
+  )
+)
+
 gs4pb_back_to_assistant <- function(id) tags$div(
   class = "gs4pb-back-strip",
   actionButton(id, label = tagList(icon("robot"), " Back to the AI Assistant"),
@@ -271,7 +352,8 @@ gs4pb_workflow_diagram <- function() {
   lx      <- 40            # left branch x
   rx      <- 420           # right branch x
   step_h  <- 32
-  step_y  <- c(206, 246, 286, 326)
+  # Shifted down by 54 when the optional-analysis node was added above the fork.
+  step_y  <- c(260, 300, 340, 380)
 
   se_steps <- c("Merge with SE phenotypes",
                 "Optimise training population (optional)",
@@ -292,12 +374,14 @@ gs4pb_workflow_diagram <- function() {
   tags$div(
     class = "gs4pb-diagram",
     tags$svg(
-      xmlns = "http://www.w3.org/2000/svg", viewBox = "0 0 760 470",
+      xmlns = "http://www.w3.org/2000/svg", viewBox = "0 0 760 524",
       role = "img", `aria-labelledby` = "gs4pb-dg-title gs4pb-dg-desc",
       tags$title(id = "gs4pb-dg-title", "Where the GS4PB workflow splits"),
       tags$desc(id = "gs4pb-dg-desc",
                 paste("Genotypes and phenotypes are uploaded, then markers and taxa",
-                      "are filtered and imputed. The pipeline then splits into a",
+                      "are filtered and imputed. Optional genetic data analysis —",
+                      "principal components and the genomic kinship matrix — can be",
+                      "run at that point. The pipeline then splits into a",
                       "Single Environment branch (merge with SE phenotypes, optional",
                       "training population optimisation, single or multi-trait",
                       "cross-validation, GEBVs) and a Multi Environment branch (merge",
@@ -322,22 +406,35 @@ gs4pb_workflow_diagram <- function() {
       tags$text(x = 380, y = 99, class = "gs4pb-dg-steptxt",
                 "Filter markers and taxa, then impute"),
 
-      # -- the fork --
-      tags$line(x1 = 380, y1 = 114, x2 = 380, y2 = 142, class = "gs4pb-dg-line"),
-      tags$line(x1 = 190, y1 = 142, x2 = 570, y2 = 142, class = "gs4pb-dg-line"),
-      tags$line(x1 = 190, y1 = 142, x2 = 190, y2 = 164,
+      # -- optional side analyses, before the split --
+      # On the main line because that is where they happen, but coloured and
+      # labelled as optional: the pipeline goes straight to the fork if you
+      # skip them.
+      tags$line(x1 = 380, y1 = 114, x2 = 380, y2 = 126,
                 class = "gs4pb-dg-line", `marker-end` = "url(#gs4pb-dg-arrow)"),
-      tags$line(x1 = 570, y1 = 142, x2 = 570, y2 = 164,
+      tags$rect(x = 230, y = 128, width = box_w, height = 40, rx = 5,
+                class = "gs4pb-dg-step gs4pb-dg-optional"),
+      tags$text(x = 380, y = 146, class = "gs4pb-dg-steptxt gs4pb-dg-opttxt",
+                "Genetic data analysis (optional)"),
+      tags$text(x = 380, y = 160, class = "gs4pb-dg-steptxt gs4pb-dg-opttxt",
+                "PC analysis · genomic kinship (G matrix)"),
+
+      # -- the fork --
+      tags$line(x1 = 380, y1 = 168, x2 = 380, y2 = 196, class = "gs4pb-dg-line"),
+      tags$line(x1 = 190, y1 = 196, x2 = 570, y2 = 196, class = "gs4pb-dg-line"),
+      tags$line(x1 = 190, y1 = 196, x2 = 190, y2 = 218,
+                class = "gs4pb-dg-line", `marker-end` = "url(#gs4pb-dg-arrow)"),
+      tags$line(x1 = 570, y1 = 196, x2 = 570, y2 = 218,
                 class = "gs4pb-dg-line", `marker-end` = "url(#gs4pb-dg-arrow)"),
 
       # -- branch headers --
-      tags$rect(x = lx, y = 166, width = box_w, height = 32, rx = 4,
+      tags$rect(x = lx, y = 220, width = box_w, height = 32, rx = 4,
                 class = "gs4pb-dg-head-se"),
-      tags$text(x = lx + box_w / 2, y = 187, class = "gs4pb-dg-branchtxt",
+      tags$text(x = lx + box_w / 2, y = 241, class = "gs4pb-dg-branchtxt",
                 "SINGLE ENVIRONMENT (SE)"),
-      tags$rect(x = rx, y = 166, width = box_w, height = 32, rx = 4,
+      tags$rect(x = rx, y = 220, width = box_w, height = 32, rx = 4,
                 class = "gs4pb-dg-head-me"),
-      tags$text(x = rx + box_w / 2, y = 187, class = "gs4pb-dg-branchtxt",
+      tags$text(x = rx + box_w / 2, y = 241, class = "gs4pb-dg-branchtxt",
                 "MULTI ENVIRONMENT (ME)"),
 
       # -- branch stages --
@@ -347,14 +444,14 @@ gs4pb_workflow_diagram <- function() {
              function(i) stepbox(rx, step_y[i], me_steps[i], "gs4pb-dg-me")),
 
       # -- rejoin --
-      tags$line(x1 = 190, y1 = 358, x2 = 190, y2 = 388, class = "gs4pb-dg-line"),
-      tags$line(x1 = 570, y1 = 358, x2 = 570, y2 = 388, class = "gs4pb-dg-line"),
-      tags$line(x1 = 190, y1 = 388, x2 = 570, y2 = 388, class = "gs4pb-dg-line"),
-      tags$line(x1 = 380, y1 = 388, x2 = 380, y2 = 412,
+      tags$line(x1 = 190, y1 = 412, x2 = 190, y2 = 442, class = "gs4pb-dg-line"),
+      tags$line(x1 = 570, y1 = 412, x2 = 570, y2 = 442, class = "gs4pb-dg-line"),
+      tags$line(x1 = 190, y1 = 442, x2 = 570, y2 = 442, class = "gs4pb-dg-line"),
+      tags$line(x1 = 380, y1 = 442, x2 = 380, y2 = 466,
                 class = "gs4pb-dg-line", `marker-end` = "url(#gs4pb-dg-arrow)"),
-      tags$rect(x = 280, y = 414, width = 200, height = 40, rx = 5,
+      tags$rect(x = 280, y = 468, width = 200, height = 40, rx = 5,
                 class = "gs4pb-dg-step gs4pb-dg-final"),
-      tags$text(x = 380, y = 439, class = "gs4pb-dg-steptxt gs4pb-dg-finaltxt",
+      tags$text(x = 380, y = 493, class = "gs4pb-dg-steptxt gs4pb-dg-finaltxt",
                 "Selection decision")
     )
   )
@@ -381,7 +478,14 @@ ui <- dashboardPage(skin="black",
                menuSubItem("Load Phenotypic Data (SE)", tabName = "phenotypic_data_se",
                            icon = icon("chart-bar")),
                menuSubItem("Load Phenotypic Data (ME)", tabName = "phenotypic_data_me",
-                           icon = icon("chart-bar"))
+                           icon = icon("chart-bar")),
+               # Enviromics belongs here for the same reason: it is an upload
+               # (location coordinates) plus a fetch the user initiates, not a
+               # processing step the assistant can run for them. It was under
+               # "Enviromics Data Processing" in the ME workflow, which put a
+               # user task inside the group that becomes Troubleshooting at L3.
+               menuSubItem("Get Enviromics Data", tabName = "EnvrData",
+                           icon = icon("cloud"))
       ),
 
       # Everything below is the manual pipeline. At L0-L2 it is how the work gets
@@ -426,8 +530,10 @@ ui <- dashboardPage(skin="black",
       menuItem("Multi-env GP Workflow",tabName = "ME Workflow", icon =icon("project-diagram"),
         menuItem("Merge Geno-Pheno Data", tabName = "geno_pheno_merge_me", icon = icon("code-branch")),
        
+        # "Get Enviromics Data" moved to Upload Data: it is the user's own
+        # upload-and-fetch step. What stays here is the processing the
+        # assistant can run.
         menuItem("Enviromics Data Processing", tabName = "enviromics", icon = icon("cloud"),
-                 menuSubItem("Get Enviromics Data",tabName="EnvrData",icon=icon("cloud")),
                  menuSubItem("Get Environmental Kinship",tabName="EnvK",icon=icon("cloud"))
         ),
         menuItem("Cross Validations", tabName = "cross_validations", icon = icon("check-circle"),
@@ -566,6 +672,9 @@ ui <- dashboardPage(skin="black",
         sidebarItem('Upload Data').toggle(anyWf);
         sidebarTab('phenotypic_data_se').toggle(wf === 'SE');
         sidebarTab('phenotypic_data_me').toggle(wf === 'ME');
+        // Enviromics is multi-environment only, so it follows the ME
+        // phenotype tab rather than being visible under SE.
+        sidebarTab('EnvrData').toggle(wf === 'ME');
 
         sidebarItem('Genotypic Data Processing').toggle(anyWf);
         sidebarItem('Single Env GP Workflow').toggle(wf === 'SE');
@@ -623,28 +732,63 @@ ui <- dashboardPage(skin="black",
                 status = "primary", collapsible = TRUE,
                 verbatimTextOutput("pipeline_welcome")
             ),
-            box(width = 12, title = "1. Select Workflow", solidHeader = TRUE, status = "primary",
-                selectizeInput(
-                  inputId  = "workflow_select",
-                  label    = NULL,
-                  choices  = c("NULL" = "", "Single Environment (SE)" = "SE",
-                               "Multi Environment (ME)"  = "ME"),
-                  selected = NULL,
-                  options  = list(placeholder = "-- Select a workflow --"),
-                  width    = "100%"
+            # How to point the assistant at a model. It sits under the pipeline
+            # instructions because it is the optional half of the app: the
+            # pipeline above runs whether or not any of this is set. Same four
+            # settings as step 3 of the README, so the two cannot drift.
+            box(width = 12, title = "AI Instructions", solidHeader = TRUE,
+                status = "primary", collapsible = TRUE,
+                tags$p(class = "gs4pb-ai-instr-lede", HTML(paste0(
+                  "The pipeline needs none of this. For an AI assistant ",
+                  "alongside it, bring your own model: three variables and a ",
+                  "key, in a file named <code>.env</code>."))),
+                tags$p(class = "gs4pb-ai-instr-cap", ".env"),
+                tags$pre(class = "gs4pb-ai-instr-pre", paste(
+                  "GS4PB_CHAT_PROVIDER=anthropic",
+                  "GS4PB_CHAT_MODEL=claude-opus-4-8",
+                  "ANTHROPIC_API_KEY=sk-ant-...",
+                  "# GS4PB_CHAT_BASE_URL=https://gw.example.edu",
+                  sep = "\n")),
+                # HTML() rather than a list of tags: htmltools puts each child
+                # on its own line, which HTML renders as a space, so a trailing
+                # tags$code() followed by "," comes out as "openai , google".
+                tags$dl(class = "gs4pb-ai-instr",
+                  tags$dt(tags$code("GS4PB_CHAT_PROVIDER")),
+                  tags$dd(HTML(paste0(
+                    "The service. <code>anthropic</code> is the default; also ",
+                    "<code>openai</code>, <code>google_gemini</code>, ",
+                    "<code>ollama</code>, or <code>openai_compatible</code> ",
+                    "for an institutional gateway or a self-hosted model."))),
+                  tags$dt(tags$code("GS4PB_CHAT_MODEL")),
+                  tags$dd("A model id, passed through verbatim. Required for every provider except Anthropic."),
+                  tags$dt(HTML("Your key, in that provider's own variable")),
+                  tags$dd(HTML(paste0(
+                    "<code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, ",
+                    "<code>GOOGLE_API_KEY</code>, or <code>GS4PB_CHAT_API_KEY</code> ",
+                    "for any of them."))),
+                  tags$dt(tags$code("GS4PB_CHAT_BASE_URL")),
+                  tags$dd(HTML(paste0(
+                    "The endpoint. Only for <code>openai_compatible</code> and ",
+                    "local models; leave it out otherwise.")))
                 ),
-                tags$p(class = "gs4pb-setup-hint",
-                       "Single Environment pools trials; Multi Environment models",
-                       "genotype-by-environment effects per site-year.")
+                tags$p(class = "gs4pb-ai-instr-cap", "Then start the container"),
+                tags$pre(class = "gs4pb-ai-instr-pre", paste(
+                  "docker run --env-file .env \\",
+                  "  -p 3838:3838 \\",
+                  "  umnlorenzgroup/gs4pb:agentic-latest",
+                  sep = "\n")),
+                # The reader is inside a container that has already started, so
+                # the thing worth saying here, and not in the README, is that
+                # none of this takes effect until the next one.
+                tags$p(class = "gs4pb-ai-instr-note", HTML(paste0(
+                  "Read once at start-up, so a change means a fresh ",
+                  "<code>docker run</code>. The <strong>Assistant Model</strong> ",
+                  "panel on the assistant page shows what is live in ",
+                  "<em>this</em> container and whether your key was found, ",
+                  "never the key itself.")))
             ),
-            box(width = 12, title = "2. Set Output Directory", solidHeader = TRUE, status = "primary",
-                shinyDirButton("directory", "Select Output Directory", "Please select a folder"),
-                tags$br(), tags$br(),
-                verbatimTextOutput("dir_path"),
-                tags$p(class = "gs4pb-setup-hint",
-                       "Logs, result tables and plots are written here, and it is",
-                       "where the assistant exports the transcript and run log.")
-            ),
+            # "1. Select Workflow" and "2. Set Output Directory" moved to the
+            # assistant page — see gs4pb_setup_panels() and the ai_chat tabItem.
             tags$div(
               class = "gs4pb-setup-back",
               actionButton("back_to_assistant",
@@ -656,10 +800,14 @@ ui <- dashboardPage(skin="black",
             box(width = 12, title = "About GS4PB", solidHeader = TRUE, status = "primary",
                 collapsible = TRUE,
                 tags$p(class = "gs4pb-home-lede",
-                       "GS4PB implements a genomic selection pipeline, from data",
-                       "management through to selection decisions based on genome",
-                       "estimated breeding values."),
+                       "GS4PB implements a genomic selection pipeline to go from",
+                       "data upload to genomic predictions for selection decisions."),
+                # Heading and its rule above the diagram, so "The two workflows"
+                # introduces both the picture and the descriptions under it.
+                # The picture shows the fork; the text below says which side to
+                # take, which is why it follows rather than precedes it.
                 tags$h4(class = "gs4pb-home-h", "The two workflows"),
+                gs4pb_workflow_diagram(),
                 tags$p(
                   tags$strong("Single Environment (SE)"), " treats the phenotypes as",
                   " one environment. Trials are pooled into a single value per line,",
@@ -674,8 +822,7 @@ ui <- dashboardPage(skin="black",
                   " on average."),
                 tags$p(class = "gs4pb-home-note",
                        "Both share the same genotype preparation; they diverge once",
-                       "genotypes are merged with phenotypes."),
-                gs4pb_workflow_diagram()
+                       "genotypes are merged with phenotypes.")
             ),
             tags$p(class = "gs4pb-credits",
                    tags$strong("Contributors: "),
@@ -1425,7 +1572,9 @@ ui <- dashboardPage(skin="black",
 	    
       tabItem(
         tabName = "EnvrData",
-        
+        # Now an Upload Data page, so it carries the same way back as its
+        # siblings there.
+        gs4pb_back_to_assistant("back_envr"),
         fluidRow(
           column(4,
             box(width = 12, title = "Enviromics Data Collection", solidHeader = TRUE, status = "primary",
@@ -2263,8 +2412,13 @@ ui <- dashboardPage(skin="black",
 				  
 				  tags$br(),
 		          box(width=12,title="Bayesian MCMC Parameters",solidHeader=T,status="primary",collapsible = TRUE,collapsed = TRUE,	
-                       numericInput(inputId="b_Iter_MEGP",label = "Enter No. of iterations ",value=10000,min=1000,max=100000),
-		               numericInput(inputId="b_Burnin_MEGP",label = "Enter No. of burnin iterations",value=2000,min=100,max=50000),
+                       # Demo defaults. 10000/2000 put a PYT23-sized ME GP at
+                       # roughly twenty minutes, which is too long to show.
+                       # These are the lowest the inputs allow; raise them for
+                       # real work — 90 retained samples at thin = 10 is enough
+                       # to see the shape of a prediction, not to report one.
+                       numericInput(inputId="b_Iter_MEGP",label = "Enter No. of iterations ",value=1000,min=1000,max=100000),
+		               numericInput(inputId="b_Burnin_MEGP",label = "Enter No. of burnin iterations",value=100,min=100,max=50000),
 		               numericInput(inputId="b_Thin_MEGP",label = "Thinning length",value=10,min=1,max=100),  
 					   numericInput(inputId="b_Tol_MEGP",label = "Tolerance level for eigen value filtering",value=1e-10,min=1e-20,max=1), 					   
 					   numericInput(inputId="b_R2_MEGP",label = "R2 - Proportion of variance",value=0.5,min=0,max=1),
@@ -2357,7 +2511,10 @@ ui <- dashboardPage(skin="black",
 		  ),
       
 	 tabItem("ai_chat",
-        chatModuleUI("ai_chat_mod")
+        # The panels are passed in rather than placed here, so they land inside
+        # the module's side column. They are still BUILT out here, which is the
+        # point: ids made inside the module would be namespaced.
+        chatModuleUI("ai_chat_mod", setup_panels = gs4pb_setup_panels())
      )
 	 		   #FR
     )
@@ -3121,7 +3278,8 @@ server <- function(input,output,session){
   # visible — no longer true for menus hidden until a workflow is chosen.
   # Home and each Upload Data page carry their own button back to the
   # assistant; they are separate inputs only so the ids do not collide.
-  lapply(c("back_to_assistant", "back_geno", "back_pheno_se", "back_pheno_me"),
+  lapply(c("back_to_assistant", "back_geno", "back_pheno_se", "back_pheno_me",
+           "back_envr"),
          function(btn) observeEvent(input[[btn]], {
            updateTabItems(session, "sidebarMenu", "ai_chat")
          }))
@@ -4520,9 +4678,32 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
           paste0("Variance explained (%) by PC: ",
                  paste(paste0("PC", seq_along(pct), "=", pct, "%"), collapse=", "))
         ), collapse="\n")
+      # Written alongside every other result, not just drawn on screen.
+      ps$pc_plot_path <- gs4pb_save_plot(pcaGGPlot(), "PC_Analysis_PC1_PC2.png")
       !is.null(res) && length(d) > 0
     }))
   })
+
+  # ── Saving the genetic-analysis plots ───────────────────────────────────────
+  # PC analysis and the kinship plots were screen-only: everything else in the
+  # pipeline writes to the output directory, and these two did not, so a run
+  # exported from a container lost them entirely.
+  #
+  # Takes either a ggplot (printed) or a function that draws (ASRgenomics'
+  # heatmap draws to the device rather than returning an object). Silent on
+  # failure by design: a plot that cannot be written must never take down the
+  # step that produced it.
+  gs4pb_save_plot <- function(x, filename, width = 1400, height = 1100, res = 140) {
+    dir <- outResults_Dir()
+    if (is.null(dir) || !nzchar(dir)) return(invisible(NULL))
+    fp <- file.path(dir, filename)
+    tryCatch({
+      grDevices::png(fp, width = width, height = height, res = res, bg = "white")
+      on.exit(grDevices::dev.off(), add = TRUE)
+      if (is.function(x)) x() else print(x)
+      fp
+    }, error = function(e) NULL)
+  }
 
   pcaDF <- reactive({
     req(pcaResult())
@@ -4542,7 +4723,9 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
     }
   })
 
-  output$pcaPlot <- renderPlot({
+  # The plot itself, as an object, so the screen and the saved PNG are built
+  # from one definition and cannot drift apart.
+  pcaGGPlot <- reactive({
     req(pcaDF())
     df     <- pcaDF()
     hasGrp <- "Group" %in% colnames(df)
@@ -4564,7 +4747,9 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
         legend.title    = element_text(size=18, face="bold"),
         plot.background = element_rect(fill="white")
       )
-  }, bg="white")
+  })
+
+  output$pcaPlot <- renderPlot({ pcaGGPlot() }, bg = "white")
 
   output$pcaTable <- renderDT({
     req(pcaDF())
@@ -7708,6 +7893,8 @@ output$emCVRME <- renderTable({
     withProgress(message = "Running Kinship Diagnostics...", value = 0, {
       kinDiagResult(getKinshipDiag(kinGmatResult()$G, duplicate.thr = input$kinDupThr))
     })
+    gs4pb_save_plot(kinDiagResult()$plot.diag,    "Kinship_Diagonal.png")
+    gs4pb_save_plot(kinDiagResult()$plot.offdiag, "Kinship_OffDiagonal.png")
   }))
 
   output$kinDiagMsg     <- renderText({ req(kinDiagResult()); kinDiagResult()$msg })
@@ -7807,6 +7994,10 @@ output$emCVRME <- renderTable({
     withProgress(message = "Generating Kinship Heatmap...", value = 0, {
       kinHeatmapResult(G)
     })
+    # A function, not an object: kinship.heatmap() draws to the device and
+    # returns nothing useful to print.
+    gs4pb_save_plot(function() ASRgenomics::kinship.heatmap(G),
+                    "Kinship_Heatmap.png", width = 1600, height = 1500)
   })
 
   output$kinHeatmap <- renderPlot({
@@ -7822,6 +8013,9 @@ output$emCVRME <- renderTable({
     withProgress(message = "Running Kinship PCA...", value = 0, {
       kinPCAResult(getKinshipPCA(G, ncp = input$kinNcp))
     })
+    r <- kinPCAResult()
+    gs4pb_save_plot(r$plot.scree, "Kinship_PCA_Scree.png")
+    gs4pb_save_plot(r$plot.pca %||% r$plot.ind, "Kinship_PCA.png")
   }))
 
   output$kinPCAScree <- renderPlot({

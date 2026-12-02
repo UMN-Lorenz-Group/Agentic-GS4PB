@@ -919,18 +919,18 @@ gs4pb_assistant_css <- function() tags$style(HTML("
     margin: 0 0 6px 0; font-size: 18px; font-weight: 600; color: #2c5282;
   }
   .gs4pb-intro-main p { margin: 0 0 6px 0; font-size: 13px; color: #44515c; line-height: 1.55; }
-  .gs4pb-intro-steps { font-size: 12.5px !important; color: #2c5282 !important; }
-  .gs4pb-intro-arrow { color: #8aa7bb; margin: 0 7px; }
+  /* The four steps are the panel's whole point now that the prose above them
+     is gone, so they are sized to be read rather than skimmed past. */
+  .gs4pb-intro-steps {
+    font-size: 15.5px !important; color: #2c5282 !important;
+    line-height: 1.9;
+  }
+  .gs4pb-intro-arrow { color: #8aa7bb; margin: 0 9px; }
   .gs4pb-intro-side {
     flex: 0 0 150px; display: flex; flex-direction: column;
     justify-content: center; align-items: stretch; gap: 8px;
     border-left: 1px solid #d6e4ee; padding-left: 16px;
   }
-  .gs4pb-intro-level { text-align: center; line-height: 1.2; }
-  .gs4pb-intro-level > span {
-    display: block; font-size: 22px; font-weight: 700; color: #3c8dbc;
-  }
-  .gs4pb-intro-level > small { display: block; color: #6c7a86; font-size: 11px; }
   .gs4pb-intro-btn { white-space: normal; }
 
   /* Autonomy ladder */
@@ -1021,7 +1021,11 @@ gs4pb_assistant_css <- function() tags$style(HTML("
 
 # ── Full-page AI Assistant tab ────────────────────────────────────────────────
 
-chatModuleUI <- function(id) {
+# setup_panels: pre-built tags dropped into the side column under Assistant
+# Autonomy. They arrive already built because they carry main-UI input ids
+# (workflow_select, directory) that the server reads unnamespaced; anything
+# this function created with ns() would be prefixed and stop matching.
+chatModuleUI <- function(id, setup_panels = NULL) {
   ns <- NS(id)
   tagList(
     gs4pb_assistant_css(),
@@ -1047,16 +1051,13 @@ chatModuleUI <- function(id) {
           uiOutput(ns("autonomy_ladder")),
           uiOutput(ns("autonomy_note"))
         ),
-        box(
-          width = 12, title = "Before Planning",
-          solidHeader = TRUE, status = "primary",
-          uiOutput(ns("setup_card"))
-        ),
-        box(
-          width = 12, title = "Pipeline Status",
-          solidHeader = TRUE, status = "primary", collapsible = TRUE,
-          uiOutput(ns("status_card"))
-        ),
+        # Steps 2 and 3, directly under step 1.
+        setup_panels,
+        # "Before Planning" moved into the intro panel above, next to the four
+        # steps it belongs with. "Pipeline Status" is gone: the run log below
+        # says what actually happened, and the stage was being reported in
+        # three places at once.
+        #
         # Which model is answering, on whose account, at which endpoint.
         # Collapsed by default: a breeder never needs it, and whoever deployed
         # the container needs it exactly once, on the first boot. It is also
@@ -1246,10 +1247,7 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
         # a deployer loses an afternoon.
         lapply(cfg$warnings, function(w)
           tags$p(class = "gs4pb-setup-hint",
-                 tags$small(class = "text-warning", icon("exclamation-triangle"), " ", w))),
-        tags$p(class = "gs4pb-setup-hint",
-               tags$small("Set with GS4PB_CHAT_PROVIDER, GS4PB_CHAT_MODEL and ",
-                          "GS4PB_CHAT_BASE_URL at run time. See .env.example."))
+                 tags$small(class = "text-warning", icon("exclamation-triangle"), " ", w)))
       )
     })
 
@@ -1262,13 +1260,24 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
       dest <- if (!is.na(cfg$endpoint))
         paste0(cfg$label, " (", cfg$endpoint, ")") else cfg$label
 
-      tags$div(
-        style = paste("margin-top:12px; padding:8px 12px; background-color:#f8f9fa;",
-                      "border-left:3px solid #adb5bd; border-radius:3px;"),
+      # Shown open the first time the assistant page is opened in a session,
+      # then folded away so it is there to check rather than in the way.
+      #
+      # The dependency on active_tab() is what makes that work: it re-renders
+      # on every arrival at the page, so the second visit reads the flag as
+      # already set and comes back collapsed. Without it the output would
+      # simply never re-run and would stay open for the whole session.
+      tab  <- active_tab()
+      seen <- isTRUE(shiny::isolate(ps$privacy_seen))
+      if (identical(tab, "ai_chat") && !seen)
+        shiny::isolate(ps$privacy_seen <- TRUE)
+
+      box(
+        width = 12, collapsible = TRUE, collapsed = seen,
+        status = "warning",
+        title = tagList(icon("shield-alt"), " Data Privacy"),
         tags$p(
           style = "margin:0; font-size:11px; color:#6c757d; line-height:1.6;",
-          icon("shield-alt", style = "margin-right:4px;"),
-          tags$strong("Data Privacy: "),
           "Your uploaded files (VCF, phenotype, coordinates) ",
           tags$strong("never leave this app."),
           " Each turn sends the configured AI provider: pipeline summary",
@@ -1382,9 +1391,9 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
                  "The assistant needs all three before it can plan a run."),
         tags$div(
           class = "gs4pb-setup-links",
-          actionLink(session$ns("open_setup"),
-                     label = tagList(icon("home"), " Home"),
-                     class = "gs4pb-setup-link"),
+          # The "Home" link is gone: workflow and output directory are set on
+          # this page now, so it would have led away from the two boxes just
+          # above this checklist.
           actionLink(session$ns("open_upload"),
                      label = tagList(icon("upload"), " Upload Data"),
                      class = "gs4pb-setup-link")
@@ -1406,100 +1415,63 @@ chatModuleServer <- function(id, ps, active_tab = reactive(NULL), actx = NULL) {
       # Deliberately a reactive read, not isolate(): the banner has to retire
       # itself once the conversation is under way.
       turns <- tryCatch(length(ps$chat_history()), error = function(e) 0L)
-      cur   <- ps$autonomy_level %||% "L1"
-      if (turns > 4L) return(NULL)
+      # No read of ps$autonomy_level any more: the level badge moved out of
+      # this banner, so the banner no longer re-renders on every level change.
+      #
+      # It now also carries the Before Planning checklist, so retiring purely
+      # on turn count would take the checklist with it — and the welcome
+      # exchange alone is two turns, so a user still mid-setup could lose it
+      # after one question. Retire only once the three prerequisites are met.
+      ready <- !is.null(ps$workflow_selected) && nzchar(ps$workflow_selected) &&
+               !is.null(ps$output_dir) && nzchar(ps$output_dir) &&
+               !is.null(ps$vcf_stats)
+      if (turns > 4L && ready) return(NULL)
+      # Collapsible, because it is the longest thing on the page and a user who
+      # already knows the four steps should be able to fold it away rather than
+      # scroll past it. The heading moves to the box title so it is not said
+      # twice. It still retires itself after four turns.
+      box(
+        width = 12, collapsible = TRUE, collapsed = FALSE,
+        solidHeader = TRUE, status = "primary",
+        title = tagList(icon("robot"), " Plan your analysis with the assistant"),
       tags$div(
         class = "gs4pb-intro",
         tags$div(
           class = "gs4pb-intro-main",
-          tags$h3(icon("robot"), " Plan your analysis with the assistant"),
-          tags$p("Say what you are trying to find out — which lines to advance,",
-                 " how well a trait predicts, whether genotype-by-environment",
-                 " effects matter — and the assistant drafts the pipeline steps",
-                 " for it. You approve the plan once; it runs the steps, reports",
-                 " each one, and stops at anything it did not expect."),
+          # The four steps lead, with no prose above them. What was here said
+          # again what the box title, the autonomy ladder and the assistant's
+          # own first message all say already.
+          # Autonomy first, then setup, then upload, then the ask. Step 2 no
+          # longer says "Home": the workflow and output-directory panels moved
+          # onto this page, so sending the user to Home would send them away
+          # from the controls they need.
           tags$p(class = "gs4pb-intro-steps",
-                 tags$strong("1."), " Home: workflow and output directory",
+                 tags$strong("1."), " Set the autonomy level",
                  tags$span(class = "gs4pb-intro-arrow", "→"),
-                 tags$strong("2."), " Upload Data: your VCF and phenotypes",
+                 tags$strong("2."), " Workflow and output directory",
                  tags$span(class = "gs4pb-intro-arrow", "→"),
-                 tags$strong("3."), " Set the autonomy level",
+                 tags$strong("3."), " Upload Data: your VCF and phenotypes",
                  tags$span(class = "gs4pb-intro-arrow", "→"),
-                 tags$strong("4."), " Describe the analysis and approve the plan")
+                 tags$strong("4."), " Describe the analysis and approve the plan"),
+          # The checklist for steps 1 and 2, directly under them. A uiOutput
+          # nested inside a renderUI binds normally once inserted.
+          uiOutput(session$ns("setup_card"))
         ),
         tags$div(
           class = "gs4pb-intro-side",
-          tags$div(class = "gs4pb-intro-level", tags$span(cur),
-                   tags$small(sub("^L[0-9] - ", "",
-                                  GS4PB_AUTONOMY_LABELS[[cur]]))),
+          # The level badge lived here and is gone: the Assistant Autonomy box
+          # in the left column already shows the level, and the whole ladder
+          # with it, so this was a second answer to a question nobody had asked
+          # twice.
           actionLink(session$ns("open_setup_banner"),
                      label = tagList(icon("home"), " Home"),
                      class = "btn btn-sm btn-primary gs4pb-intro-btn")
         )
       )
+      )
     })
 
     observeEvent(input$open_setup_banner, { ps$goto_setup(Sys.time()) })
-
-    # Status card
-    output$status_card <- renderUI({
-      stage <- ps$current_stage
-      stage_labels <- list(
-        not_started  = list(label = "Not started",               color = "text-muted"),
-        vcf_loaded   = list(label = "VCF loaded",                color = "text-info"),
-        filtered     = list(label = "Filter 1 applied",          color = "text-info"),
-        filtered_2   = list(label = "Filter 2 applied",          color = "text-info"),
-        imputed      = list(label = "Imputed",                   color = "text-primary"),
-        se_merged    = list(label = "SE: Merged (Geno+Pheno)",   color = "text-primary"),
-        me_merged    = list(label = "ME: Merged (Geno+Pheno)",   color = "text-primary"),
-        cv_done      = list(label = "SE:ST CV complete",         color = "text-success"),
-        me_cv_done   = list(label = "ME CV complete",            color = "text-success"),
-        mt_cv_done   = list(label = "SE:MT CV complete",         color = "text-success"),
-        gebv_done       = list(label = "SE:ST GEBVs predicted",  color = "text-success"),
-        se_mt_gebv_done = list(label = "SE:MT GEBVs predicted",  color = "text-success"),
-        me_gebv_done    = list(label = "ME GEBVs predicted",     color = "text-success")
-      )
-      info <- stage_labels[[stage]]
-      if (is.null(info)) info <- list(label = stage, color = "text-muted")
-
-      wf_label <- if (identical(ps$workflow_selected, "SE")) "Single-Environment (SE)" else
-                  if (identical(ps$workflow_selected, "ME")) "Multi-Environment (ME)" else
-                  "Not selected"
-      tagList(
-        tags$p(tags$strong("Stage: "), tags$span(info$label, class = info$color)),
-        tags$p(tags$strong("Workflow: "), tags$span(wf_label,
-          class = if (is.null(ps$workflow_selected)) "text-muted" else "text-primary")),
-        if (!is.null(ps$traits_selected))
-          tags$p(tags$strong("Traits: "), paste(ps$traits_selected, collapse = ", ")),
-        if (!is.null(ps$gp_model))
-          tags$p(tags$strong("Model: "), ps$gp_model),
-        # Results the assistant already holds. These used to end in "click
-        # shortcut to interpret", naming buttons that no longer exist; what the
-        # user needs to know is simply that asking about them will work.
-        local({
-          have <- c(
-            if (!is.null(ps$se_cv_results))      "SE:ST CV",
-            if (!is.null(ps$se_gebv_results))    "SE:ST GEBVs",
-            if (!is.null(ps$mt_cv_results))      "SE:MT CV",
-            if (!is.null(ps$se_mt_gebv_results)) "SE:MT GEBVs",
-            if (!is.null(ps$me_cv_results))      "ME CV",
-            if (!is.null(ps$me_gebv_results))    "ME GEBVs"
-          )
-          if (!length(have)) return(NULL)
-          tagList(
-            tags$p(class = "gs4pb-have-results",
-                   tags$strong("Results it can discuss: "),
-                   lapply(have, function(h)
-                     tags$span(h, class = "label label-info",
-                               style = "margin-right:4px;"))),
-            tags$p(tags$small(class = "text-muted",
-                              "Ask about any of these in your own words."))
-          )
-        }),
-        if (!is.null(ps$output_dir))
-          tags$p(tags$strong("Output dir: "), tags$small(ps$output_dir))
-      )
-    })
 
     # ── Navigate to AI tab: replay history then trigger welcome if first time ─
     tab_welcome_done <- FALSE
