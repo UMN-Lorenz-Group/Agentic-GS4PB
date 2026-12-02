@@ -26,5 +26,10 @@ App/.claude/
 # README.md has a worked example per provider.
 **/.Renviron
 **/.env
+# .env.txt and friends: `**/.env` does not match them, and a text editor on
+# Windows produces exactly that name. One turned up at the repo root holding a
+# live gateway key, so without this line `COPY . .` would bake it into the image.
+**/.env.*
+!.env.example
 **/.Env
 !App/renv/.Renviron
