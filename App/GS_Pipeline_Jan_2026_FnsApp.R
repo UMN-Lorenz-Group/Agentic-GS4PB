@@ -3308,6 +3308,21 @@ getGenoPC <- function(genoDF, nPCs = 2){
 	# Cap nPCs to matrix dimensions
 	nPCs <- min(nPCs, nrow(ZZ_centered) - 1, ncol(ZZ_centered) - 1)
 
+	# Total variance in the centred matrix, BEFORE any truncation.
+	#
+	# svds() returns only the top-k singular values, so sum(d^2) is the variance
+	# of the components that were kept, not of the data. Dividing by it made the
+	# reported fractions sum to 100% whatever k was: ask for 2 PCs and they were
+	# "100% of the variance", ask for 5 and those five were "100%" instead. The
+	# correct denominator is the sum of ALL squared singular values, which by
+	# the Frobenius identity is just the sum of squares of the centred matrix —
+	# no full SVD needed, O(n*p) and exact.
+	totalVar <- sum(ZZ_centered^2)
+
+	# The number of components that exist, so the caller can say "2 of 996"
+	# rather than implying the k it asked for is all there is.
+	nPCsTotal <- min(nrow(ZZ_centered) - 1L, ncol(ZZ_centered))
+
 	# SVD via RSpectra
 	pc <- RSpectra::svds(ZZ_centered, k = nPCs)
 
@@ -3317,7 +3332,13 @@ getGenoPC <- function(genoDF, nPCs = 2){
 	pcDF$Strain <- strainIDs
 	pcDF <- pcDF[, c("Strain", paste0("PC", seq_len(nPCs)))]
 
-	return(list(pcDF = pcDF, d = pc$d))
+	# varExp: fraction of TOTAL variance carried by each returned component.
+	# These sum to less than 1 whenever nPCs < nPCsTotal, which is the point.
+	varExp <- if (is.finite(totalVar) && totalVar > 0) (pc$d^2) / totalVar
+	          else rep(NA_real_, length(pc$d))
+
+	return(list(pcDF = pcDF, d = pc$d, totalVar = totalVar,
+	            nPCsTotal = nPCsTotal, varExp = varExp))
 }
 
 

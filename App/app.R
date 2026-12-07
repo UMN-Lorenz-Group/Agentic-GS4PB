@@ -4689,12 +4689,22 @@ output$messageGenoFilt1 <- renderStatsText(mssgGenoFilt1StatsOut)
       })
       res <- pcaResult()
       d   <- res$d
-      pct <- round(100 * d^2 / sum(d^2), 1)
+      # Fractions of TOTAL variance, from getGenoPC. The previous denominator
+      # was sum(d^2) over the returned components only, so the percentages
+      # always added to 100 no matter how many PCs were asked for — two PCs
+      # claimed the whole of the variation, and so did five.
+      pct <- round(100 * (res$varExp %||% rep(NA_real_, length(d))), 1)
+      cum <- if (all(is.finite(pct))) round(sum(pct), 1) else NA_real_
       ps$pc_results <- paste(
         c(paste0("Individuals: ", nrow(res$pcDF)),
-          paste0("PCs computed: ", length(d)),
+          paste0("PCs computed: ", length(d),
+                 if (!is.null(res$nPCsTotal))
+                   paste0(" of ", res$nPCsTotal, " possible") else ""),
           paste0("Variance explained (%) by PC: ",
-                 paste(paste0("PC", seq_along(pct), "=", pct, "%"), collapse=", "))
+                 paste(paste0("PC", seq_along(pct), "=", pct, "%"), collapse=", ")),
+          if (is.finite(cum))
+            paste0("Cumulative variance explained by these ", length(d),
+                   " PCs: ", cum, "% of the total")
         ), collapse="\n")
       # Written alongside every other result, not just drawn on screen.
       ps$pc_plot_path <- gs4pb_save_plot(pcaGGPlot(), "PC_Analysis_PC1_PC2.png")
