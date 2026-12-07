@@ -53,13 +53,27 @@ ps_json_path <- tempfile(fileext = ".json")
 custom_css <- tags$style(HTML("
 
    /* ── Home page ── */
+   /* The lede and the headings are sized to match the flowchart's own text.
+      The diagram is an SVG of viewBox width 760 whose labels are 13 units, and
+      it is drawn at width 100%, so its text lands on screen at
+      13 / 760 = 1.711% of the box width and grows with the window. A fixed px
+      cannot follow that: it matched at one width and looked small at every
+      other. 1.711cqw is the same fraction of the same box, so the two track
+      each other exactly. The clamp floor keeps prose readable in a narrow
+      column, where matching the diagram would mean 8px text, and the px rule
+      below is the fallback wherever container queries are unsupported. */
    .gs4pb-home-lede {
-     font-size: 14.5px; line-height: 1.6; color: #35414b;
+     font-size: 16px; line-height: 1.6; color: #35414b;
      text-align: center;
    }
    .gs4pb-home-h {
-     margin: 18px 0 8px 0; font-size: 15px; font-weight: 600; color: #2c5282;
+     margin: 18px 0 8px 0; font-size: 16px; font-weight: 600; color: #2c5282;
      border-bottom: 1px solid #e3eaf0; padding-bottom: 5px;
+   }
+   .gs4pb-home-about .box-body { container-type: inline-size; }
+   .gs4pb-home-about .gs4pb-home-lede,
+   .gs4pb-home-about .gs4pb-home-h {
+     font-size: clamp(15px, 1.711cqw, 24px);
    }
    .gs4pb-home-note {
      font-size: 12.5px; color: #6c7a86; font-style: italic; margin-top: 10px;
@@ -797,6 +811,9 @@ ui <- dashboardPage(skin="black",
             )
           ),
           column(8,
+            # The class goes on the column box so its .box-body can be the
+            # query container the lede and headings size themselves against.
+            tagAppendAttributes(class = "gs4pb-home-about",
             box(width = 12, title = "About GS4PB", solidHeader = TRUE, status = "primary",
                 collapsible = TRUE,
                 tags$p(class = "gs4pb-home-lede",
@@ -823,7 +840,7 @@ ui <- dashboardPage(skin="black",
                 tags$p(class = "gs4pb-home-note",
                        "Both share the same genotype preparation; they diverge once",
                        "genotypes are merged with phenotypes.")
-            ),
+            )),
             tags$p(class = "gs4pb-credits",
                    tags$strong("Contributors: "),
                    "Vishnu Ramasubramanian, Cleiton Wartha, Paolo Vitale, ",
