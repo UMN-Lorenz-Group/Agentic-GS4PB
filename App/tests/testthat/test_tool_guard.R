@@ -28,6 +28,7 @@ if (READY) {
   source(file.path(APP_ROOT, "ai_module", "run_log.R"))
   source(file.path(APP_ROOT, "ai_module", "autonomy.R"))
   source(file.path(APP_ROOT, "ai_module", "approvals.R"))
+  source(file.path(APP_ROOT, "ai_module", "profiler.R"))
   source(file.path(APP_ROOT, "ai_module", "job_manager.R"))
   source(file.path(APP_ROOT, "ai_module", "plans.R"))
   source(file.path(APP_ROOT, "ai_module", "plan_runner.R"))

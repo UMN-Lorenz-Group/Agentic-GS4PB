@@ -703,6 +703,19 @@ apiFilePaths <- function(outDir = ".") {
 withStepError <- function(what, expr) {
   sinkDepth <- sink.number()
 
+  ## Internal profiling (GS4PB_PROFILE), off by default and absent from the UI.
+  ## Not every step reaches the job manager: PC analysis, the kinship steps and
+  ## the filters all run inline in their observer, so the async RSS sampling in
+  ## jm_poll_once() never sees them. Every one of them passes through here, so
+  ## this one site covers them all without touching 24 observers.
+  prof_t0   <- NULL
+  prof_rss0 <- NA_real_
+  prof_on   <- exists("prof_enabled", mode = "function") && isTRUE(prof_enabled())
+  if (prof_on) {
+    prof_t0   <- Sys.time()
+    prof_rss0 <- prof_self_rss_mb()
+  }
+
   ## One handler, and the decision made after tryCatch has returned. Re-raising
   ## a silent error from inside a `shiny.silent.error =` handler does NOT skip
   ## the sibling `error =` handler of the same tryCatch — it runs too, and a
@@ -712,6 +725,22 @@ withStepError <- function(what, expr) {
                   error = function(e) list(ok = FALSE, cond = e))
 
   while (sink.number() > sinkDepth) sink()
+
+  ## Recorded for success and failure alike: a step that died after 40 minutes
+  ## is exactly the one worth knowing about. req() is excluded below, because a
+  ## not-ready observer did no work and would flood the profile with zeros.
+  if (prof_on && !(isFALSE(res$ok) && inherits(res$cond, "shiny.silent.error"))) {
+    tryCatch({
+      rss1 <- prof_self_rss_mb()
+      prof_record(gs4pb_profiler(), what,
+                  elapsed_sec   = as.numeric(difftime(Sys.time(), prof_t0, units = "secs")),
+                  peak_rss_mb   = NA_real_,
+                  delta_rss_mb  = if (is.finite(prof_rss0) && is.finite(rss1))
+                                    rss1 - prof_rss0 else NA_real_,
+                  predicted_min = prof_predicted_min(what),
+                  mode = "sync", ok = isTRUE(res$ok))
+    }, error = function(e) NULL)
+  }
 
   if (isTRUE(res$ok)) return(res$value)
   ## req()/validate() signal shiny.silent.error as ordinary "not ready yet"

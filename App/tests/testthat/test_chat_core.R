@@ -43,6 +43,7 @@ CHAT_CORE_READY <- local({
   source("ai_module/run_log.R")
   source("ai_module/autonomy.R")
   source("ai_module/approvals.R")
+  source("ai_module/profiler.R")
   source("ai_module/job_manager.R")
   source("ai_module/plans.R")
   source("ai_module/plan_runner.R")

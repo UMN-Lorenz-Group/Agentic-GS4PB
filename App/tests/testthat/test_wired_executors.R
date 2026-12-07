@@ -37,6 +37,7 @@ wx_find_root <- function(start = getwd(), max_up = 4) {
 WX_ROOT <- wx_find_root()
 if (!is.null(WX_ROOT)) {
   source(file.path(WX_ROOT, "ai_module", "action_registry.R"))
+  source(file.path(WX_ROOT, "ai_module", "profiler.R"))
   source(file.path(WX_ROOT, "ai_module", "job_manager.R"))
 }
 wx_skip <- function()

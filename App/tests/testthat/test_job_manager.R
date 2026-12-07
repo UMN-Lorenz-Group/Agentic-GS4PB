@@ -18,6 +18,7 @@ find_app_root <- function(start = getwd(), max_up = 4) {
 }
 
 APP_ROOT <- find_app_root()
+if (!is.null(APP_ROOT)) source(file.path(APP_ROOT, "ai_module", "profiler.R"))
 if (!is.null(APP_ROOT)) source(file.path(APP_ROOT, "ai_module", "job_manager.R"))
 skip_unless_jm <- function()
   if (is.null(APP_ROOT)) skip("could not locate App/ai_module/job_manager.R")

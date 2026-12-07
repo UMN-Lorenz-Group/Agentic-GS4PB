@@ -51,12 +51,28 @@ jm_fire_settle <- function(jm, job) {
 }
 
 jm_record <- function(jm, kind, job) {
-  if (is.null(jm$run_log)) return(invisible(NULL))
   end <- if (is.null(job$finished)) Sys.time() else job$finished
+  elapsed_sec <- as.numeric(difftime(end, job$started, units = "secs"))
+
+  # Profiling is a separate sink from the run log, and runs even when there is
+  # no run log attached: the run log is the user's record of what happened, the
+  # profile is a developer's record of what it cost.
+  if (prof_enabled()) {
+    tryCatch(
+      prof_record(gs4pb_profiler(), job$step,
+                  elapsed_sec   = elapsed_sec,
+                  peak_rss_mb   = job$peak_rss_mb,
+                  predicted_min = prof_predicted_min(job$step),
+                  mode = "async", ok = identical(job$status, "done"),
+                  samples = job$rss_samples %||% 0L, at = end),
+      error = function(e) NULL)
+  }
+
+  if (is.null(jm$run_log)) return(invisible(NULL))
   tryCatch(
     rl_append(jm$run_log, kind, ticket = job$ticket, step = job$step,
               params = job$params, reason = job$reason,
-              elapsed_min = as.numeric(difftime(end, job$started, units = "mins"))),
+              elapsed_min = elapsed_sec / 60),
     error = function(e) NULL)
   invisible(NULL)
 }
@@ -80,11 +96,17 @@ jm_submit <- function(jm, step, proc, temp_file = NULL,
                       on_done = NULL, classify = NULL, params = list()) {
   jm$seq <- jm$seq + 1L
   ticket <- paste0("job_", jm$seq)
+  # The worker's pid, for profiling. Test stubs expose no get_pid(), and a
+  # process can exit between r_bg() and here, so neither is an error.
+  pid <- tryCatch(
+    if (is.function(proc$get_pid)) as.integer(proc$get_pid()) else NA_integer_,
+    error = function(e) NA_integer_)
   jm$jobs[[ticket]] <- list(
     ticket = ticket, step = step, proc = proc, temp_file = temp_file,
     on_done = on_done, classify = classify, params = params,
     status = "running", started = Sys.time(), finished = NULL,
-    result = NULL, reason = NULL, settled = FALSE
+    result = NULL, reason = NULL, settled = FALSE,
+    pid = pid, peak_rss_mb = NA_real_, rss_samples = 0L
   )
   jm_bump(jm)
   ticket
@@ -113,7 +135,20 @@ jm_poll_once <- function(jm) {
     if (!identical(job$status, "running") || isTRUE(job$settled)) next
 
     alive <- tryCatch(job$proc$is_alive(), error = function(e) FALSE)
-    if (isTRUE(alive)) next
+    if (isTRUE(alive)) {
+      # Peak memory, sampled on the poll that is already running. Statistical,
+      # not exact: a spike shorter than the poll interval is missed, so treat
+      # the number as a floor on peak RSS rather than the peak itself.
+      if (prof_enabled() && is.finite(job$pid)) {
+        rss <- prof_rss_mb(job$pid)
+        if (is.finite(rss)) {
+          job$peak_rss_mb <- prof_max(job$peak_rss_mb, rss)
+          job$rss_samples <- (job$rss_samples %||% 0L) + 1L
+          jm$jobs[[ticket]] <- job
+        }
+      }
+      next
+    }
 
     # Exited. Collect the result; a worker that threw surfaces here.
     res <- tryCatch(list(ok = TRUE, value = job$proc$get_result()),

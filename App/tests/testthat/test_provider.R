@@ -27,9 +27,17 @@ if (!is.null(APP_ROOT)) source(file.path(APP_ROOT, "ai_module", "provider.R"))
 
 # Everything the resolver reads, cleared, so a test never inherits the
 # developer's own .Renviron.
+#
+# GS4PB_CHAT_CACHE is NA, not "": withr treats "" as "set it to empty" and NA
+# as "unset it". They differ wherever the resolver has a non-empty default —
+# Sys.getenv("GS4PB_CHAT_CACHE", unset = "5m") returns "" for a variable that
+# is set-but-empty, so "" asserted the opposite of what this list means. It
+# only shows on Linux; Windows drops an empty variable, which is why the
+# container caught it and a Windows run did not. Deliberately left as "" for
+# the rest: for those, set-empty and unset are the same thing to the resolver.
 BLANK <- c(
   GS4PB_CHAT_PROVIDER = "", GS4PB_CHAT_MODEL = "", GS4PB_CHAT_BASE_URL = "",
-  GS4PB_CHAT_API_KEY = "", GS4PB_CHAT_CACHE = "", GS4PB_CHAT_TEMPERATURE = "",
+  GS4PB_CHAT_API_KEY = "", GS4PB_CHAT_CACHE = NA, GS4PB_CHAT_TEMPERATURE = "",
   GS4PB_CHAT_MAX_TOKENS = "", ANTHROPIC_API_KEY = "", OPENAI_API_KEY = "",
   OPENAI_BASE_URL = "", GOOGLE_API_KEY = "", GEMINI_API_KEY = "",
   AZURE_OPENAI_API_KEY = "", OLLAMA_API_KEY = "", OPENROUTER_API_KEY = ""
